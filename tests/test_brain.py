@@ -1,0 +1,376 @@
+"""自研大脑 BrainService 与 MemoryStore / ToolBridge 测试。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+from data.plugins.astrbot_plugin_paper_gate.brain import BrainService, MemoryStore
+from data.plugins.astrbot_plugin_paper_gate.brain_api import (
+    _set_brain_service,
+    get_brain_service,
+)
+from data.plugins.astrbot_plugin_paper_gate.gate_engine import GateEngine
+
+from tests.conftest import FakeEvent
+
+
+class FakeEmbeddingProvider:
+    """固定维度的伪 Embedding 模型（可区分特定关键词方向）。"""
+
+    def __init__(self, dim: int = 8) -> None:
+        self._dim = dim
+        self.fail = False
+
+    def get_dim(self) -> int:
+        return self._dim
+
+    async def get_embedding(self, text: str) -> list[float]:
+        if self.fail:
+            raise RuntimeError("embedding service down")
+        return self._vec(text)
+
+    async def get_embeddings(self, texts: list[str]) -> list[list[float]]:
+        if self.fail:
+            raise RuntimeError("embedding service down")
+        return [self._vec(t) for t in texts]
+
+    def _vec(self, text: str) -> list[float]:
+        # 让包含“茶”或“茉莉”的向量靠近方向 A，“猫”靠近方向 B
+        if "茉莉" in text or "茶" in text:
+            base = [1.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        elif "猫" in text:
+            base = [0.0, 0.0, 1.0, 0.1, 0.0, 0.0, 0.0, 0.0]
+        else:
+            base = [0.1, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        return (base * ((self._dim + 7) // 8))[: self._dim]
+
+
+class FakeProvider:
+    """模拟对话模型 Provider（仅用于非管道 chat / 摘要压缩）。"""
+
+    def __init__(self, responses: list[str]) -> None:
+        self.responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+
+    async def text_chat(self, **kwargs: Any):
+        from astrbot.core.provider.entities import LLMResponse
+
+        self.calls.append(kwargs)
+        text = self.responses.pop(0) if self.responses else "默认回复"
+        return LLMResponse(role="assistant", completion_text=text)
+
+
+class FakeToolManager:
+    def __init__(self, tools: list[Any]) -> None:
+        self._tools = tools
+
+    def get_registered_tools(self) -> list[Any]:
+        return list(self._tools)
+
+
+class FakeMaster:
+    """轻量宿主替身，提供 BrainService / ToolBridge 需要的属性。"""
+
+    def __init__(self, config: dict[str, Any], tools: list[Any] | None = None) -> None:
+        self.config = config
+        self.engine = GateEngine()
+        self.logger = None
+        self.brain: BrainService | None = None
+
+        class _Ctx:
+            pass
+
+        ctx = _Ctx()
+        ctx.get_llm_tool_manager = lambda: FakeToolManager(tools or [])
+        ctx.provider_manager = type("PM", (), {"embedding_provider_insts": []})()
+        self.context = ctx
+
+    def _guard_flags(self) -> dict[str, Any]:
+        return {"admin_bypass": True, "protect_builtin_commands": True}
+
+
+def _default_cfg(**overrides: Any) -> dict[str, Any]:
+    cfg: dict[str, Any] = {
+        "brain": {
+            "enable": True,
+            "chat_provider_id": "",
+            "system_prompt": "你是白纸姐姐专属助手",
+            "max_context_chars": 8000,
+            "turn_timeout": 10,
+            "wrap_plugin_commands": False,
+        },
+        "memory": {
+            "enable_memory": True,
+            "short_term_turns": 20,
+            "summary_trigger_turns": 40,
+            "enable_long_term": True,
+            "embedding_provider_id": "",
+            "memory_top_k": 3,
+            "max_inject_chars": 1200,
+            "shared_scope": "per_group",
+            "auto_reflect": False,
+        },
+    }
+    for group, kv in overrides.items():
+        cfg[group].update(kv)
+    return cfg
+
+
+class TestMemoryStore:
+    async def test_short_term_isolation_and_persistence(self, tmp_path: Path) -> None:
+        store = MemoryStore(tmp_path / "mem", lambda: {}, lambda: _no_embedding())
+        await store.append_turn("umo:A", "你好A", "我是A的助手")
+        await store.append_turn("umo:B", "你好B", "我是B的助手")
+
+        assert len(store.get_short_entry("umo:A")["messages"]) == 2
+        ctx_a = store.get_short_contexts("umo:A")
+        assert ctx_a[0]["content"] == "你好A"
+
+        # 重新实例化验证落盘恢复
+        store2 = MemoryStore(tmp_path / "mem", lambda: {}, lambda: _no_embedding())
+        assert store2.get_short_entry("umo:A")["messages"][0]["content"] == "你好A"
+        assert await store2.clear_short("umo:A") is True
+        assert store2.get_short_entry("umo:A")["messages"] == []
+
+    async def test_summary_compression(self, tmp_path: Path) -> None:
+        cfg = {"enable_memory": True, "short_term_turns": 2, "summary_trigger_turns": 4}
+        store = MemoryStore(tmp_path / "m", lambda: cfg, lambda: _no_embedding())
+        for i in range(10):
+            await store.append_turn("u", f"问题{i}", f"回答{i}")
+
+        async def fake_chat(prompt: str, system_prompt: str) -> str:
+            assert "问题0" in prompt
+            return "早期讨论过的背景摘要"
+
+        compressed = await store.compress_if_needed("u", fake_chat)
+        assert compressed is True
+        entry = store.get_short_entry("u")
+        assert entry["summary"] == "早期讨论过的背景摘要"
+        assert len(entry["messages"]) == 4
+        # 摘要作为成对 user/assistant 前缀出现
+        ctxs = store.get_short_contexts("u")
+        assert ctxs[0]["role"] == "user"
+        assert "背景摘要" in ctxs[0]["content"]
+        assert ctxs[1]["role"] == "assistant"
+
+    async def test_long_term_vector_recall_and_reload(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 用中文目录名验证 bytes 序列化不受非 ASCII 路径影响
+        mem_dir = tmp_path / "中文目录测试" / "brain_memory"
+        emb = FakeEmbeddingProvider(dim=8)
+
+        async def _resolve_emb() -> FakeEmbeddingProvider:
+            return emb
+
+        store = MemoryStore(mem_dir, lambda: {"enable_long_term": True}, _resolve_emb)
+        await store.add(
+            "我喜欢喝茉莉花茶", scope_key="global", source_name="白纸", importance=3
+        )
+        await store.add(
+            "家里养了一只橘猫", scope_key="global", source_name="白纸", importance=2
+        )
+
+        # 重建实例从磁盘恢复 FAISS bytes 索引与 JSON 元数据
+        store2 = MemoryStore(mem_dir, lambda: {"enable_long_term": True}, _resolve_emb)
+        assert store2.stats()["vector_index_size"] == 2
+        results = await store2.search("想喝点茉莉花茶", scope_key="all", top_k=2)
+        assert len(results) == 2
+        assert results[0]["text"] == "我喜欢喝茉莉花茶"
+
+        # 删除其中一条后索引同步更新
+        mid = results[0]["id"]
+        assert await store2.delete(mid) is True
+        assert store2.stats()["long_term_count"] == 1
+
+    async def test_vector_fallback_and_empty_short_circuit(
+        self, tmp_path: Path
+    ) -> None:
+        emb = FakeEmbeddingProvider()
+        emb.fail = True
+
+        async def _resolve_emb() -> FakeEmbeddingProvider:
+            return emb
+
+        store = MemoryStore(tmp_path / "m", lambda: {}, _resolve_emb)
+        assert await store.search("茶", scope_key="all") == []  # 空库短路不抛错
+        await store.add("用户喜欢茉莉茶", scope_key="all")
+        res = await store.search("茉莉茶", scope_key="all", top_k=2)
+        assert len(res) == 1 and "茉莉" in res[0]["text"]
+
+    async def test_scope_isolation_and_platform_prefix(self, tmp_path: Path) -> None:
+        store = MemoryStore(
+            tmp_path / "m",
+            lambda: {"shared_scope": "per_group"},
+            lambda: _no_embedding(),
+        )
+        g1_u1 = FakeEvent(group_id="100", sender_id="1", platform="aiocqhttp")
+        g1_u2 = FakeEvent(group_id="100", sender_id="2", platform="aiocqhttp")
+        g2_u1 = FakeEvent(group_id="200", sender_id="1", platform="aiocqhttp")
+        tg_g = FakeEvent(group_id="100", sender_id="1", platform="telegram")
+
+        assert store.scope_key_for(g1_u1) == "group:aiocqhttp:100"
+        assert store.scope_key_for(g1_u2) == "group:aiocqhttp:100"  # 同群共享
+        assert store.scope_key_for(tg_g) == "group:telegram:100"  # 不同平台不串
+        assert store.scope_key_for(g2_u1) == "group:aiocqhttp:200"
+
+        await store.add("群100小秘密", event=g1_u1, source_name="成员1")
+        await store.add("全局公告", scope_key="global")
+        same_group_res = await store.search("小秘密", event=g1_u2, top_k=5)
+        # 群作用域可见范围 = 本群记忆 + global 全局记忆，群 100 的小秘密在列
+        assert any(m["text"] == "群100小秘密" for m in same_group_res)
+        tg_res = await store.search("小秘密", event=tg_g, top_k=5)
+        # 隔离边界：属于 group:aiocqhttp:100 的记忆绝不出现在 telegram 会话召回中
+        assert all(m["scope_key"] != "group:aiocqhttp:100" for m in tg_res)
+        # 群 200 的成员也看不到群 100 的小秘密
+        g2_res = await store.search("小秘密", event=g2_u1, top_k=5)
+        assert all(m["scope_key"] != "group:aiocqhttp:100" for m in g2_res)
+        global_res = await store.search("公告", event=tg_g, top_k=5)
+        assert len(global_res) == 1
+
+
+async def _no_embedding() -> None:
+    return None
+
+
+class TestBrainServiceAndTools:
+    async def test_build_request_and_hook_injection_and_finalize(
+        self, tmp_path: Path
+    ) -> None:
+        master = FakeMaster(_default_cfg())
+        brain = BrainService(master, data_dir=tmp_path / "brain")
+        master.brain = brain
+        await brain.memory.add(
+            "用户喜欢茉莉花茶", scope_key="global", source_name="白纸"
+        )
+
+        ev = FakeEvent("推荐点喝的", group_id="555", sender_id="777")
+        req = brain.build_request(ev, extra_system_prompt="附加规则")
+
+        assert req.conversation is None
+        assert "白纸姐姐专属助手" in req.system_prompt
+        assert "附加规则" in req.system_prompt
+        assert req.contexts == []
+        assert ev.get_extra("enable_streaming") is False
+        assert req.func_tool is not None
+        assert req.func_tool.get_tool("paper_gate_save_memory") is not None
+        assert req.func_tool.get_tool("paper_gate_search_memory") is not None
+
+        # on_llm_request 注入 mark_as_temp 片段
+        from astrbot.core.provider.entities import ProviderRequest
+
+        req2 = ProviderRequest(prompt="推荐点喝的", extra_user_content_parts=[])
+        await brain.on_llm_request(ev, req2)
+        assert len(req2.extra_user_content_parts) == 1
+        part = req2.extra_user_content_parts[0]
+        assert getattr(part, "_no_save", False) is True
+        assert "茉莉花茶" in part.text
+        assert "白纸" in part.text
+
+        # 非大脑回合（未打标记的事件）不注入
+        other_ev = FakeEvent("普通消息")
+        other_req = ProviderRequest(prompt="普通消息", extra_user_content_parts=[])
+        await brain.on_llm_request(other_ev, other_req)
+        assert other_req.extra_user_content_parts == []
+
+        # on_llm_response 跳过工具中间轮，只记录最终回复
+        from astrbot.core.provider.entities import LLMResponse
+
+        brain.on_llm_response(
+            ev,
+            LLMResponse(
+                role="assistant",
+                tools_call_name=["t"],
+                tools_call_ids=["1"],
+                tools_call_args=[{}],
+                completion_text="工具中",
+            ),
+        )
+        brain.on_llm_response(
+            ev, LLMResponse(role="assistant", completion_text="来杯茉莉花茶吧")
+        )
+        saved = await brain.finalize_turn(ev)
+        assert saved == "来杯茉莉花茶吧"
+        hist = brain.memory.get_short_entry(ev.unified_msg_origin)["messages"]
+        assert len(hist) == 2
+        assert hist[0]["content"] == "推荐点喝的"
+        assert hist[1]["content"] == "来杯茉莉花茶吧"
+
+        # 静默标记不写入历史
+        _ = brain.build_request(ev)
+        brain.on_llm_response(
+            ev, LLMResponse(role="assistant", completion_text="[不回]")
+        )
+        silent_out = await brain.finalize_turn(ev)
+        assert silent_out == ""
+        assert len(brain.memory.get_short_entry(ev.unified_msg_origin)["messages"]) == 2
+
+    async def test_max_inject_chars_limit(self, tmp_path: Path) -> None:
+        cfg = _default_cfg(memory={"max_inject_chars": 150})
+        master = FakeMaster(cfg)
+        brain = BrainService(master, data_dir=tmp_path / "b")
+        master.brain = brain
+        for i in range(8):
+            await brain.memory.add(f"很长的记忆内容第{i}号" * 5, scope_key="global")
+        ev = FakeEvent("查记忆")
+        req = brain.build_request(ev)
+        await brain.on_llm_request(ev, req)
+        total_chars = sum(len(p.text) for p in req.extra_user_content_parts)
+        assert 0 < total_chars <= 180  # 内容受 150 字符硬顶约束（加上极小缓冲）
+        _ = await brain.finalize_turn(ev, "ok")
+
+    async def test_tool_bridge_filters_banned_plugin_tools(
+        self, tmp_path: Path
+    ) -> None:
+        from astrbot.core.agent.tool import FunctionTool
+
+        t_good = FunctionTool(
+            name="good_tool",
+            description="good",
+            parameters={"type": "object", "properties": {}},
+            handler_module_path="data.plugins.good_plugin.main",
+        )
+        t_bad = FunctionTool(
+            name="bad_tool",
+            description="bad",
+            parameters={"type": "object", "properties": {}},
+            handler_module_path="data.plugins.bad_plugin.main",
+        )
+        master = FakeMaster(_default_cfg(), tools=[t_good, t_bad])
+        brain = BrainService(master, data_dir=tmp_path / "b")
+        master.brain = brain
+        master.engine.set_plugin_allowed("global", None, "bad_plugin", False)
+        ev = FakeEvent()
+        tools = brain.tools.collect_allowed_tools(ev)
+        assert tools.get_tool("good_tool") is not None
+        assert tools.get_tool("bad_tool") is None
+        assert tools.get_tool("paper_gate_save_memory") is not None
+        # 确认未修改传入工具的原 active 属性
+        assert t_bad.active is True
+
+    async def test_brain_api_service_locator(self, tmp_path: Path) -> None:
+        master = FakeMaster(_default_cfg())
+        brain = BrainService(master, data_dir=tmp_path / "b")
+        _set_brain_service(brain)
+        try:
+            assert get_brain_service() is brain
+        finally:
+            _set_brain_service(None)
+        assert get_brain_service() is None
+
+    async def test_memory_tools_call_roundtrip(self, tmp_path: Path) -> None:
+        master = FakeMaster(_default_cfg())
+        brain = BrainService(master, data_dir=tmp_path / "b")
+        master.brain = brain
+        ev = FakeEvent()
+        tools = brain.tools.collect_allowed_tools(ev)
+        save_tool = tools.get_tool("paper_gate_save_memory")
+        assert save_tool is not None
+        out = await save_tool.call(None, content="喜欢草莓蛋糕", importance=3)
+        assert "草莓蛋糕" in out
+        search_tool = tools.get_tool("paper_gate_search_memory")
+        assert search_tool is not None
+        found = await search_tool.call(None, query="草莓蛋糕")
+        assert "草莓蛋糕" in found

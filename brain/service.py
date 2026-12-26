@@ -1,0 +1,445 @@
+"""自研大脑服务门面（方案 C 核心）。
+
+核心职责：
+1. 构造显式受控的 ProviderRequest（自带人设、自维护短期历史、conversation=None），
+   复用 AstrBot 原生 Agent runtime 跑完整工具循环，同时绝不写原生会话历史库；
+2. 在 on_llm_request 钩子中只对带大脑回合标记的请求通过 mark_as_temp() 注入长期记忆；
+3. 管理回合最终回复的自研短期历史回写与手动/自动反思。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from astrbot.core.agent.message import TextPart
+from astrbot.core.provider.entities import LLMResponse, ProviderRequest
+
+from .memory import MemoryStore
+from .tools import ToolBridge
+
+_BRAIN_TURN_EXTRA_KEY = "_paper_gate_brain_turn"
+_SILENT_MARKERS = ("[不回]", "<refuse/>")
+
+
+class BrainService:
+    """统一大脑服务门面，挂载于 PaperGate.master.brain，并通过 ctx.brain 暴露给附属模块。"""
+
+    def __init__(
+        self,
+        master: Any,
+        *,
+        data_dir: Path | str | None = None,
+        logger: logging.Logger | Any | None = None,
+    ) -> None:
+        self.master = master
+        self.context = getattr(master, "context", None)
+        self.logger = (
+            logger
+            or getattr(master, "logger", None)
+            or logging.getLogger("paper_gate.brain")
+        )
+
+        self.memory = MemoryStore(
+            data_dir=self._default_memory_dir() if data_dir is None else data_dir,
+            config_getter=self._memory_cfg,
+            embedding_resolver=self._resolve_embedding_provider,
+            logger=self.logger,
+        )
+        self.tools = ToolBridge(master, logger=self.logger)
+        self._pending_turns: dict[str, dict[str, Any]] = {}
+        self._turn_lock = asyncio.Lock()
+        self._background_tasks: set[asyncio.Task[Any]] = set()
+
+    def _default_memory_dir(self) -> Path:
+        from astrbot.core.star.star_tools import StarTools
+
+        return StarTools.get_data_dir("paper_gate") / "brain_memory"
+
+    def _full_cfg(self) -> dict[str, Any]:
+        cfg = getattr(self.master, "config", None) or {}
+        return cfg if isinstance(cfg, dict) or hasattr(cfg, "get") else {}
+
+    def _brain_cfg(self) -> dict[str, Any]:
+        cfg = self._full_cfg().get("brain", {})
+        return cfg if isinstance(cfg, dict) else {}
+
+    def _memory_cfg(self) -> dict[str, Any]:
+        cfg = self._full_cfg().get("memory", {})
+        return cfg if isinstance(cfg, dict) else {}
+
+    def is_enabled(self) -> bool:
+        """返回当前大脑接管开关是否开启。"""
+        return bool(self._brain_cfg().get("enable", False))
+
+    def system_prompt(self, extra: str = "") -> str:
+        """组装自研人设提示词（基础人设在前，附加指令在后）。"""
+        base = str(
+            self._brain_cfg().get(
+                "system_prompt",
+                "你是白纸姐姐的专属智能助手。",
+            )
+        ).strip()
+        extra_clean = (extra or "").strip()
+        if extra_clean:
+            return f"{base}\n\n{extra_clean}"
+        return base
+
+    # ------------------------------------------------------------------
+    # 模型与嵌入解析
+    # ------------------------------------------------------------------
+    async def resolve_chat_provider(
+        self, event: Any | None = None, umo: str | None = None
+    ) -> Any | None:
+        """解析对话模型 Provider：优先 brain.chat_provider_id，留空用当前 UMO 默认模型。"""
+        pid = str(self._brain_cfg().get("chat_provider_id", "") or "").strip()
+        provider_mgr = getattr(self.context, "provider_manager", None)
+        if pid and provider_mgr is not None:
+            prov = await provider_mgr.get_provider_by_id(pid)
+            if prov is not None:
+                return prov
+            self.logger.warning(
+                "配置的对话模型 chat_provider_id=%s 不可用，回退默认模型", pid
+            )
+        if self.context is not None:
+            target_umo = umo or (
+                str(getattr(event, "unified_msg_origin", "") or "")
+                if event is not None
+                else ""
+            )
+            if hasattr(self.context, "get_using_provider_async"):
+                return await self.context.get_using_provider_async(target_umo or None)
+        return None
+
+    async def _resolve_embedding_provider(self) -> Any | None:
+        """解析记忆 Embedding 模型：显式 ID 优先，回退第一个已配置 embedding。"""
+        eid = str(self._memory_cfg().get("embedding_provider_id", "") or "").strip()
+        provider_mgr = getattr(self.context, "provider_manager", None)
+        if eid and provider_mgr is not None:
+            prov = await provider_mgr.get_provider_by_id(eid)
+            if prov is not None:
+                return prov
+        if self.context is not None and hasattr(
+            self.context, "get_all_embedding_providers"
+        ):
+            providers = self.context.get_all_embedding_providers()
+            if providers:
+                return providers[0]
+        if provider_mgr is not None:
+            insts = getattr(provider_mgr, "embedding_provider_insts", None)
+            if insts:
+                return insts[0]
+        return None
+
+    # ------------------------------------------------------------------
+    # 受控请求构造与回合收尾（供总路由与附属模块使用）
+    # ------------------------------------------------------------------
+    def build_request(
+        self,
+        event: Any,
+        prompt: str | None = None,
+        *,
+        extra_system_prompt: str = "",
+        image_urls: list[str] | None = None,
+        model: str | None = None,
+    ) -> ProviderRequest:
+        """构造交给 AstrBot 原生 Agent runtime 执行的受控请求。
+
+        设置 conversation=None 保证：框架不覆盖我们的 contexts、不注入原生 persona、
+        且 save_agent_history 不写入原生会话数据库。
+
+        Args:
+            event: 当前消息事件。
+            prompt: 提示词（默认取 event.message_str）。
+            extra_system_prompt: 追加到人设后的额外系统指令（例如读空气规则）。
+            image_urls: 可选的图片路径/URL 列表。
+            model: 可选的指定模型名称覆盖。
+
+        Returns:
+            准备好的 ProviderRequest（可直接 yield 给管道）。
+        """
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        user_prompt = (
+            prompt
+            if prompt is not None
+            else str(getattr(event, "message_str", "") or "")
+        )
+        max_chars = int(self._brain_cfg().get("max_context_chars", 8000))
+        contexts = self.memory.get_short_contexts(umo, max_chars=max_chars)
+
+        turn_id = uuid.uuid4().hex
+        if len(self._pending_turns) > 200:
+            # 简单清理超时残留回合记录防泄漏
+            now = time.time()
+            stale = [
+                k
+                for k, v in self._pending_turns.items()
+                if now - v.get("created_at", now) > 600
+            ]
+            for k in stale:
+                self._pending_turns.pop(k, None)
+        self._pending_turns[turn_id] = {
+            "umo": umo,
+            "user_prompt": user_prompt,
+            "last_text": "",
+            "created_at": time.time(),
+        }
+        event.set_extra(_BRAIN_TURN_EXTRA_KEY, turn_id)
+        # 关闭流式确保拿到完整文本，支持控制标签拦截与准确记忆入库
+        event.set_extra("enable_streaming", False)
+
+        req = ProviderRequest(
+            prompt=user_prompt,
+            system_prompt=self.system_prompt(extra_system_prompt),
+            contexts=contexts,
+            image_urls=list(image_urls or []),
+            func_tool=self.tools.collect_allowed_tools(event),
+            conversation=None,
+            model=model,
+        )
+        return req
+
+    async def on_llm_request(self, event: Any, req: ProviderRequest) -> None:
+        """on_llm_request 钩子逻辑：只对带大脑标记的请求注入长期记忆临时片段。"""
+        turn_id = event.get_extra(_BRAIN_TURN_EXTRA_KEY)
+        if not turn_id or turn_id not in self._pending_turns:
+            return
+        if not self._memory_cfg().get("enable_long_term", True):
+            return
+        try:
+            items = await asyncio.wait_for(
+                self.memory.search(req.prompt or "", event=event),
+                timeout=4.0,
+            )
+        except Exception as exc:
+            self.logger.debug("长期记忆召回超时或失败，跳过本次注入: %s", exc)
+            return
+        if not items:
+            return
+        block = self.memory.format_for_injection(items)
+        if block:
+            if (
+                not hasattr(req, "extra_user_content_parts")
+                or req.extra_user_content_parts is None
+            ):
+                req.extra_user_content_parts = []
+            # mark_as_temp() 确保该片段不会写入 AstrBot 持久化会话历史，且不破坏前缀缓存
+            req.extra_user_content_parts.append(TextPart(text=block).mark_as_temp())
+
+    def on_llm_response(self, event: Any, response: LLMResponse) -> None:
+        """on_llm_response 钩子逻辑：跳过工具调用中间轮，记录最终文本到待收尾回合。"""
+        turn_id = event.get_extra(_BRAIN_TURN_EXTRA_KEY)
+        if not turn_id or turn_id not in self._pending_turns:
+            return
+        if response.tools_call_name or response.role == "tool":
+            return  # 工具中间轮不算最终回复，不写短期历史
+        text = str(getattr(response, "completion_text", "") or "")
+        if not text and getattr(response, "result_chain", None) is not None:
+            try:
+                text = response.result_chain.get_plain_text()
+            except Exception:
+                text = ""
+        self._pending_turns[turn_id]["last_text"] = text
+
+    @staticmethod
+    def is_silent_reply(text: str) -> bool:
+        """判断文本是否为读空气主动放弃回复的静默标记。"""
+        s = (text or "").strip()
+        if not s:
+            return False
+        return any(s.startswith(m) or s == m for m in _SILENT_MARKERS)
+
+    def peek_reply(self, event: Any) -> str:
+        """读取当前回合已捕获的最终回复文本（不清理回合状态）。"""
+        turn_id = event.get_extra(_BRAIN_TURN_EXTRA_KEY)
+        rec = self._pending_turns.get(turn_id or "")
+        if rec and rec.get("last_text"):
+            return str(rec["last_text"])
+        res = event.get_result() if hasattr(event, "get_result") else None
+        if res is not None and hasattr(res, "get_plain_text"):
+            try:
+                return str(res.get_plain_text() or "")
+            except Exception:
+                return ""
+        return ""
+
+    async def finalize_turn(self, event: Any, fallback_text: str = "") -> str:
+        """回合结束收尾：清理临时标记并把对话写入自研短期历史。
+
+        Args:
+            event: 当前消息事件。
+            fallback_text: 未通过 on_llm_response 捕获文本时的兜底回复文本。
+
+        Returns:
+            本回合最终回复文本（若为静默标记则返回空字符串表示未发言）。
+        """
+        turn_id = event.get_extra(_BRAIN_TURN_EXTRA_KEY)
+        rec = self._pending_turns.pop(turn_id, None) if turn_id else None
+        event.set_extra(_BRAIN_TURN_EXTRA_KEY, None)
+        if not rec:
+            return ""
+        reply = str(rec.get("last_text") or fallback_text or "").strip()
+        if self.is_silent_reply(reply) or not reply:
+            return ""
+        umo = str(rec["umo"])
+        await self.memory.append_turn(umo, str(rec["user_prompt"]), reply)
+
+        # 检查是否需要后台滚动摘要压缩
+        trigger_turns = int(self._memory_cfg().get("summary_trigger_turns", 40))
+        if len(self.memory.get_short_entry(umo)["messages"]) // 2 > trigger_turns:
+            task = asyncio.create_task(self._compress_bg(umo))
+            self._track_task(task)
+        if self._memory_cfg().get("auto_reflect", False):
+            # 由外部周期/计数触发时再调用，此处不强制每轮反思
+            pass
+        return reply
+
+    def _track_task(self, task: asyncio.Task[Any]) -> None:
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _compress_bg(self, umo: str) -> None:
+        try:
+            prov = await self.resolve_chat_provider(umo=umo)
+            if prov is None:
+                return
+            timeout = float(self._brain_cfg().get("turn_timeout", 120))
+
+            async def _chat(prompt: str, system_prompt: str) -> str:
+                resp = await asyncio.wait_for(
+                    prov.text_chat(
+                        prompt=prompt,
+                        contexts=[],
+                        system_prompt=system_prompt,
+                        func_tool=None,
+                    ),
+                    timeout=timeout,
+                )
+                return str(getattr(resp, "completion_text", "") or "")
+
+            await self.memory.compress_if_needed(umo, _chat)
+        except Exception as exc:
+            self.logger.warning("后台短期记忆压缩失败: %s", exc)
+
+    # ------------------------------------------------------------------
+    # 直接对话与记忆管理辅助（供模块 ctx.brain 或 Web API 调用）
+    # ------------------------------------------------------------------
+    async def chat(
+        self,
+        event: Any,
+        prompt: str,
+        *,
+        extra_system_prompt: str = "",
+        persist: bool = True,
+        use_memory: bool = True,
+    ) -> str:
+        """不经过消息管道直接获取大脑模型的一次回复（不触发第三方工具循环）。
+
+        适合读空气的判定调用、文本分析或模块后台辅助对话。
+        不会写入 AstrBot 原生会话库。
+
+        Args:
+            event: 提供会话 UMO 的上下文事件。
+            prompt: 用户提示词。
+            extra_system_prompt: 额外系统提示。
+            persist: 是否把本轮追加进自研短期历史。
+            use_memory: 是否注入召回的长期记忆。
+
+        Returns:
+            模型回复文本（失败时抛异常由调用方捕获）。
+        """
+        prov = await self.resolve_chat_provider(event)
+        if prov is None:
+            raise RuntimeError(
+                "未找到可用的对话模型（请先在 WebUI 配置对话模型 Provider）"
+            )
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        contexts = self.memory.get_short_contexts(umo)
+        sys_prompt = self.system_prompt(extra_system_prompt)
+        if use_memory and self._memory_cfg().get("enable_long_term", True):
+            try:
+                items = await asyncio.wait_for(
+                    self.memory.search(prompt, event=event), timeout=4.0
+                )
+                mem_block = self.memory.format_for_injection(items)
+                if mem_block:
+                    # 把记忆放在当前 prompt 尾部作为参考，不写入持久化库
+                    prompt = f"{prompt}\n\n<paper_gate_memory>\n{mem_block}\n</paper_gate_memory>"
+            except Exception:
+                pass
+
+        timeout = float(self._brain_cfg().get("turn_timeout", 120))
+        resp = await asyncio.wait_for(
+            prov.text_chat(
+                prompt=prompt,
+                contexts=contexts,
+                system_prompt=sys_prompt,
+                func_tool=None,
+            ),
+            timeout=timeout,
+        )
+        text = str(getattr(resp, "completion_text", "") or "").strip()
+        if persist and text and not self.is_silent_reply(text):
+            await self.memory.append_turn(umo, prompt, text)
+        return text
+
+    async def reflect_session(self, event: Any, umo: str | None = None) -> int:
+        """手动触发一次指定会话的短期历史反思，把有价值事实写入长期记忆。
+
+        Returns:
+            本次新增的长期记忆条数。
+        """
+        target_umo = umo or str(getattr(event, "unified_msg_origin", "") or "")
+        entry = self.memory.get_short_entry(target_umo)
+        if not entry["messages"]:
+            return 0
+        lines = [
+            f"{'用户' if m['role'] == 'user' else '助手'}: {m['content']}"
+            for m in entry["messages"][-40:]
+        ]
+        prompt = (
+            "请从下面这段对话中提炼值得长期记住的 1-4 条事实（如用户偏好、个人信息、约定、重要事件）。"
+            "如果没有值得记住的内容，返回空数组 []。"
+            "严格以 JSON 数组格式返回，每项包含 text 字段，例如："
+            '[{"text": "白纸姐姐喜欢喝茉莉花茶"}]\n\n' + "\n".join(lines)
+        )
+        resp_text = await self.chat(
+            event,
+            prompt,
+            extra_system_prompt="你是精确的记忆提取器，只输出 JSON 数组，不要输出多余解释。",
+            persist=False,
+            use_memory=False,
+        )
+        # 提取 JSON 数组（兼容模型包 ```json 代码块）
+        start = resp_text.find("[")
+        end = resp_text.rfind("]")
+        if start < 0 or end <= start:
+            return 0
+        try:
+            data = json.loads(resp_text[start : end + 1])
+        except json.JSONDecodeError:
+            return 0
+        added = 0
+        existing_texts = {m["text"] for m in self.memory.list_memories(limit=10000)}
+        for item in data:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                text = item["text"].strip()
+                if text and text not in existing_texts:
+                    await self.memory.add(text, event=event, importance=2)
+                    existing_texts.add(text)
+                    added += 1
+        return added
+
+    async def close(self) -> None:
+        """关闭大脑服务：取消未完成的后台任务并清理临时回合状态。"""
+        for task in list(self._background_tasks):
+            task.cancel()
+        if self._background_tasks:
+            await asyncio.gather(*self._background_tasks, return_exceptions=True)
+        self._background_tasks.clear()
+        self._pending_turns.clear()
