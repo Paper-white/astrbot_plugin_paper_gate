@@ -220,7 +220,8 @@ class TestRouterAndBrainTiming:
         req = await anext(gen)
         assert isinstance(req, ProviderRequest)
         assert req.conversation is None
-        assert req.system_prompt == "你是测试大脑人设"
+        assert req.system_prompt.startswith("你是测试大脑人设")
+        assert "身份与输出保护规则" in req.system_prompt
         assert ev.is_stopped() is False
 
         # 模拟框架在 yield 后执行 agent_sub_stage：调用钩子记录回复并通过 respond 发送

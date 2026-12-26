@@ -64,6 +64,15 @@
 - `group_context` 指 AstrBot 内置的群聊上下文与主动回复功能（对应框架保留插件 `astrbot`）。在 `group_context` 被禁用时，门禁只拦截它的 `on_message`、`decorate_llm_req`、`after_message_sent` 三个处理逻辑，**保留** `handle_session_control_agent`（多轮会话等待器分发）和 `handle_empty_mention`（空 @ 引导），不会破坏多轮会话。
 - 门禁的 `protect_builtin_commands=True` 只表示不拦截内置指令插件 `builtin_commands`，不会替你在 WebUI 里开启它；如果它在插件管理里被停用了，请用 `/gate sid` 替代查询。
 
+### 外部人设卡文件（`persona/persona.md`）
+
+如果你通过 OC 项目制作了独立的人设卡文件 `persona.md`（委托制作说明见根目录 `PERSONA_PLAN.md`），只需把它放到插件根目录下的 **`persona/persona.md`** 路径即可：
+
+- 只要该文件存在且非空，`BrainService` 就会**优先使用文件内容作为核心人设**，不再使用 `brain.system_prompt` 文本框；
+- 插件会自动在文件内容后固定追加**身份与输出保护规则**（防止 Bot 自称“小助手/语言模型”或主动暴露底层模型厂商、思考草稿）；
+- 修改或替换 `persona/persona.md` 后**无需重启 AstrBot 本体**，下一次对话会自动按最新文件内容生效（插件按文件修改时间自动重读）。
+- 想换回文本框配置？把 `brain.persona_file` 配置清空或删掉 `persona/persona.md` 文件即可。
+
 ## 四、自研大脑与记忆使用指南
 
 1. **前置条件**：在 AstrBot WebUI 的「服务提供商」中配置至少一个对话模型（LLM）。长期记忆向量检索建议额外配置一个 Embedding 模型；未配置 Embedding 时记忆库会自动降级为关键词/时间相关性检索，不会报错。

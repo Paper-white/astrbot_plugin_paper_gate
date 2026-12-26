@@ -79,18 +79,71 @@ class BrainService:
         """返回当前大脑接管开关是否开启。"""
         return bool(self._brain_cfg().get("enable", False))
 
-    def system_prompt(self, extra: str = "") -> str:
-        """组装自研人设提示词（基础人设在前，附加指令在后）。"""
-        base = str(
-            self._brain_cfg().get(
+    # 固定附加的身份与输出保护规则（无论外部人设文件还是文本配置都生效，防暴露底层模型）
+    _PERSONA_GUARD_SUFFIX = (
+        "\n\n【身份与输出保护规则（最高优先级）】\n"
+        "1. 你始终以人设中的角色身份（小白纸/咕咕）与用户交流，用角色的性格与口吻说话。\n"
+        "2. 绝不主动暴露底层技术实现细节：不要提及底层模型名称或开发厂商（如混元、Hunyuan、OpenAI、GPT、Claude 等），"
+        "不要自称“AI 语言模型”“大语言模型”或“小助手”。被追问技术底层时，用符合角色身份的自然口吻一笔带过。\n"
+        "3. 直接输出给用户的最终回复，严禁在正文中写出你的思考过程、分析草稿或“用户要求...”之类的内心独白。"
+    )
+
+    def _resolve_plugin_root(self) -> Path:
+        return Path(__file__).resolve().parent.parent
+
+    def _load_base_persona(self) -> str:
+        """优先读取外部 persona.md 人设文件（按 mtime 缓存），不存在则用配置文本。"""
+        cfg = self._brain_cfg()
+        rel = str(cfg.get("persona_file", "persona/persona.md") or "").strip()
+        default_text = str(
+            cfg.get(
                 "system_prompt",
-                "你是白纸姐姐的专属智能助手。",
+                "你是小白纸（小名咕咕），白纸姐姐的专属伙伴。",
             )
         ).strip()
+
+        if rel:
+            root = self._resolve_plugin_root().resolve()
+            candidate = Path(rel)
+            candidate = (
+                (root / candidate).resolve()
+                if not candidate.is_absolute()
+                else candidate.resolve()
+            )
+            # 防路径穿越：只允许读取插件目录内的文件
+            try:
+                candidate.relative_to(root)
+            except ValueError:
+                self.logger.warning(
+                    "人设文件路径超出插件目录，已拒绝读取: %s", candidate
+                )
+            else:
+                try:
+                    if candidate.is_file():
+                        mtime = candidate.stat().st_mtime
+                        cache_key = (str(candidate), mtime)
+                        cached = getattr(self, "_persona_file_cache", None)
+                        if cached and cached[0] == cache_key:
+                            text = cached[1]
+                        else:
+                            text = candidate.read_text(encoding="utf-8-sig").strip()
+                            self._persona_file_cache = (cache_key, text)
+                        if text:
+                            return text
+                except OSError as exc:
+                    self.logger.warning(
+                        "读取人设文件 %s 失败，回退文本配置: %s", candidate, exc
+                    )
+        return default_text
+
+    def system_prompt(self, extra: str = "") -> str:
+        """组装自研人设提示词（基础人设在前，身份保护规则固定注入，最后追加调用方附加指令）。"""
+        base = self._load_base_persona()
+        parts = [base, self._PERSONA_GUARD_SUFFIX]
         extra_clean = (extra or "").strip()
         if extra_clean:
-            return f"{base}\n\n{extra_clean}"
-        return base
+            parts.append(extra_clean)
+        return "\n\n".join(parts)
 
     # ------------------------------------------------------------------
     # 模型与嵌入解析

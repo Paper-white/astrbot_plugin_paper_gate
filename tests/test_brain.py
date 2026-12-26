@@ -252,6 +252,7 @@ class TestBrainServiceAndTools:
 
         assert req.conversation is None
         assert "白纸姐姐专属助手" in req.system_prompt
+        assert "身份与输出保护规则" in req.system_prompt
         assert "附加规则" in req.system_prompt
         assert req.contexts == []
         assert ev.get_extra("enable_streaming") is False
@@ -449,6 +450,50 @@ class TestBrainServiceAndTools:
         texts = [m["text"] for m in brain2.memory.list_memories()]
         assert any("夜跑" in t for t in texts)
         await brain2.close()
+
+    async def test_external_persona_file_override_and_traversal_guard(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from data.plugins.astrbot_plugin_paper_gate.brain import service as svc_mod
+
+        # 构造一个假的插件根目录，里面有 persona/persona.md
+        fake_plugin_root = tmp_path / "fake_plugin"
+        persona_dir = fake_plugin_root / "persona"
+        persona_dir.mkdir(parents=True)
+        pf = persona_dir / "persona.md"
+        pf.write_text(
+            "# 人设卡\n你是独一无二的星灵「小白纸」，热爱星空。", encoding="utf-8"
+        )
+
+        monkeypatch.setattr(
+            BrainService, "_resolve_plugin_root", lambda self: fake_plugin_root
+        )
+
+        cfg = _default_cfg()
+        cfg["brain"]["persona_file"] = "persona/persona.md"
+        master = FakeMaster(cfg)
+        brain = BrainService(master, data_dir=tmp_path / "b")
+        prompt1 = brain.system_prompt()
+        assert "独一无二的星灵「小白纸」" in prompt1
+        assert "身份与输出保护规则" in prompt1
+
+        # 修改文件后按 mtime 自动重读（无需重启插件）
+        pf.write_text("# 人设卡 v2\n你是咕咕，喜欢数云朵。", encoding="utf-8")
+        # 手动推进 mtime 避免同秒精度问题
+        import os
+
+        st = pf.stat()
+        os.utime(pf, (st.st_atime + 10, st.st_mtime + 10))
+        prompt2 = brain.system_prompt()
+        assert "你是咕咕，喜欢数云朵" in prompt2
+
+        # 路径穿越防护：../outside.txt 不允许读取
+        outside = tmp_path / "outside.txt"
+        outside.write_text("SHOULD_NOT_READ", encoding="utf-8")
+        cfg["brain"]["persona_file"] = "../outside.txt"
+        prompt3 = brain.system_prompt()
+        assert "SHOULD_NOT_READ" not in prompt3
+        _ = svc_mod  # 保持模块引用
 
 
 async def _async_val(v: Any) -> Any:

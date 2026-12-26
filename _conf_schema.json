@@ -40,10 +40,15 @@
         "default": "",
         "_special": "select_provider"
       },
+      "persona_file": {
+        "description": "外部人设文件路径（相对于插件根目录，默认 persona/persona.md）。若文件存在且非空，优先作为核心人设（改文件即生效）；留空或文件不存在则使用下方 system_prompt 文本。",
+        "type": "string",
+        "default": "persona/persona.md"
+      },
       "system_prompt": {
-        "description": "大脑核心人设提示词（完全由本插件维护，不拼接 AstrBot 原生 persona）",
+        "description": "大脑核心人设提示词（当 persona_file 不存在或未配置时生效；不拼接 AstrBot 原生 persona）",
         "type": "text",
-        "default": "你是白纸姐姐的专属智能助手。性格温和、聪明、说话自然亲切，回答准确清晰。你可以使用提供的工具完成任务或查询、保存记忆，并在拿到工具结果后用自己的口吻自然地总结回复。"
+        "default": "你是小白纸（小名咕咕），白纸姐姐的专属伙伴。性格温和亲切、自然灵动，有自己的想法和小个性，不是冷冰冰的工作助手。你可以使用提供的工具完成任务或查询、保存记忆，并在拿到工具结果后用自己的口吻自然地总结回复。"
       },
       "max_context_chars": {
         "description": "单次请求注入的短期历史最大字符数（防止上下文过长）",
