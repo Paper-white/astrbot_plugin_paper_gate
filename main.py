@@ -84,6 +84,9 @@ class PaperGate(Star):
         )
         self.brain = BrainService(self, logger=self.logger)
         self.web_api = GateWebAPI(self)
+        # 读空气等后台任务投递合成事件时按 UMO 排队的插话指令：
+        # {umo: [(prompt, extra_system_prompt, done_callback), ...]}
+        self.air_wakeup_queue: dict[str, list[tuple[str, str, Any]]] = {}
 
         self.context.register_web_api(
             "/paper_gate/overview",
@@ -234,19 +237,53 @@ class PaperGate(Star):
             if stopped_by_listener and event.is_stopped():
                 return
 
-        # 5. 自研大脑接管（被 @ 或唤醒前缀触发且未被其他处理器消费）
+        # 5. 自研大脑接管：
+        # a) 读空气等后台模块通过 StarTools.create_event 投递的带 _paper_gate_air_reply 标记合成事件；
+        # b) 用户普通消息（被 @ 或唤醒前缀触发且未被其他处理器消费）
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        pending_air = self.air_wakeup_queue.get(umo)
+        is_air_wakeup = bool(pending_air)
+        if is_air_wakeup and (not self.brain.is_enabled() or event.is_stopped()):
+            # 大脑未开启时收到空气插话唤醒事件，直接消费终止防止原生 LLM 随意插话
+            air_item = pending_air.pop(0)  # type: ignore[union-attr]
+            if not pending_air:
+                self.air_wakeup_queue.pop(umo, None)
+            cb = air_item[2]
+            if callable(cb):
+                try:
+                    res = cb("")
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:
+                    pass
+            event.should_call_llm(True)
+            event.stop_event()
+            return
+
         if (
             self.brain.is_enabled()
             and not event.is_stopped()
-            and getattr(event, "is_at_or_wake_command", False)
+            and (is_air_wakeup or getattr(event, "is_at_or_wake_command", False))
             and self.engine.is_plugin_allowed(event, PLUGIN_NAME)
         ):
             images = await self._extract_images(event)
-            req = self.brain.build_request(event, image_urls=images)
+            air_done_cb = None
+            if is_air_wakeup:
+                prompt, extra_sys, air_done_cb = pending_air.pop(0)  # type: ignore[union-attr]
+                if not pending_air:
+                    self.air_wakeup_queue.pop(umo, None)
+            else:
+                prompt = text
+                extra_sys = ""
+            req = self.brain.build_request(
+                event,
+                prompt=prompt,
+                extra_system_prompt=extra_sys,
+                image_urls=images,
+            )
             fallback = ""
             try:
                 yield req
-                # 原生 Agent 执行完成后，从 event 当前结果兜底读取文本（若 on_llm_response 未记录）
                 res = event.get_result()
                 if res is not None and hasattr(res, "get_plain_text"):
                     try:
@@ -255,7 +292,13 @@ class PaperGate(Star):
                         fallback = ""
             finally:
                 reply = await self.brain.finalize_turn(event, fallback_text=fallback)
-                # 若最终回复是静默标记且管道未发送任何内容，强制阻止原生 LLM 补答
+                if callable(air_done_cb):
+                    try:
+                        cb_res = air_done_cb(reply)
+                        if inspect.isawaitable(cb_res):
+                            await cb_res
+                    except Exception as cb_exc:
+                        self.logger.warning("读空气完成回调执行异常: %s", cb_exc)
                 if not reply:
                     event.should_call_llm(True)
             event.stop_event()

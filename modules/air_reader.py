@@ -1,0 +1,487 @@
+"""读空气（群聊氛围感知与自然插话）附属模块。
+
+由 Paper Gate 总控加载与分发，不向 AstrBot 注册独立 handler。
+安全默认：模块自身配置 allowed_groups 默认为空列表——加载后只旁路记录群消息缓冲，
+绝不在任何群主动插话，除非管理员通过指令把群号加入 allowed_groups。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections import deque
+from typing import Any
+
+from ..sdk import CONTINUE, ModuleContext, command, on_message
+
+META = {
+    "name": "air_reader",
+    "display_name": "读空气",
+    "version": "1.0.0",
+    "description": "根据群聊话题与节奏自主判断是否插话，结合统一人设自然接话",
+}
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "allowed_groups": [],  # 允许插话的群号列表；默认空 = 只记录不主动插话
+    "quiet_seconds": 6.0,  # 群聊静默多少秒后触发一次判定（攒批防抖）
+    "max_batch_size": 12,  # 攒满多少条新消息立即触发判定
+    "min_reply_interval": 60.0,  # 同一群两次 Bot 发言最小间隔（秒）
+    "max_replies_per_hour": 15,  # 每群每小时最多主动插话条数
+    "bot_cooldown_after_reply": 15.0,  # Bot 刚发言后的静默观察期（秒）
+    "max_records": 60,  # 每群环形缓冲容量
+}
+
+_SILENT_PROMPT = (
+    "你现在正在旁听一个群聊，以下是最近的群聊消息记录（每行带编号）：\n{log}\n\n"
+    "请以你的角色身份判断此刻是否有一句自然、贴合话题的话想接（例如能接梗、补充知识、回应疑问，且不会打断别人聊得正嗨的节奏）。\n"
+    "如果你觉得现在插话很突兀、话题与你无关或群里正严肃讨论不便打扰，请只回复：[不回]\n"
+    "如果想接话，直接说出你要在群里说的那句自然口语（1~3 句以内，不要解释原因，不要复述规则，不要编造聊天记录里没有的事）。"
+)
+
+_JUDGE_PROMPT = (
+    "你是群聊发言决策器。根据下面的群聊记录判断机器人此刻插入一句话是否合适。\n"
+    "只在以下情况回答 REPLY：有人在向机器人提问、话题正好需要机器人的专长补充、明显的玩笑/梗正适合接话。\n"
+    "其他情况（话题无关、别人正聊得投入、纯表情包斗图、闲聊琐事刷屏、刚才机器人已经说过话没人理）一律回答 SKIP。\n"
+    "只回答 REPLY 或 SKIP 一个单词，不要输出任何其他内容。\n\n{log}"
+)
+
+
+class _GroupState:
+    """单个群的缓冲、冷却与后台防抖状态。"""
+
+    def __init__(self, max_records: int = 60) -> None:
+        self.records: deque[str] = deque(maxlen=max_records)
+        self.pending_count = 0  # 自上次判定以来新增的消息条数
+        self.last_bot_ts = 0.0
+        self.reply_ts_window: deque[float] = deque()
+        self.last_judge_ts = 0.0
+        self.judge_failures = 0  # 连续判定失败次数（退避用）
+        self.timer_task: asyncio.Task[None] | None = None
+        self.generation = 0  # 每来新消息自增，用于防抖失效旧计时任务
+        self.in_flight = False  # 是否正在判定或正在发送插话
+        self.judge_lock = asyncio.Lock()  # 防止同一群并发判定重入
+        self.last_reason = "尚未触发判定"
+        self.last_umo: str = ""
+
+
+class AirReaderRuntime:
+    """读空气核心状态机（与模块函数分离，方便单元测试直接驱动）。"""
+
+    def __init__(self, master: Any, logger: Any) -> None:
+        self.master = master
+        self.logger = logger
+        self.groups: dict[str, _GroupState] = {}
+        self.config: dict[str, Any] = dict(DEFAULT_CONFIG)
+        self._closed = False
+        self._tasks: set[asyncio.Task[Any]] = set()
+
+    def load_config_from_ctx(self, ctx: ModuleContext) -> None:
+        stored = ctx.load_config()
+        cfg = dict(DEFAULT_CONFIG)
+        cfg.update(stored)
+        # 类型规整
+        ag = cfg.get("allowed_groups", [])
+        if not isinstance(ag, list):
+            ag = [str(ag)]
+        cfg["allowed_groups"] = [str(g).strip() for g in ag if str(g).strip()]
+        for key in ("quiet_seconds", "min_reply_interval", "bot_cooldown_after_reply"):
+            cfg[key] = max(0.1, float(cfg.get(key, DEFAULT_CONFIG[key])))
+        cfg["max_batch_size"] = max(1, int(cfg.get("max_batch_size", 12)))
+        cfg["max_replies_per_hour"] = max(1, int(cfg.get("max_replies_per_hour", 15)))
+        self.config = cfg
+
+    def save_config_via_ctx(self, ctx: ModuleContext) -> None:
+        ctx.save_config(self.config)
+
+    def group_state(self, group_id: str) -> _GroupState:
+        gid = str(group_id)
+        if gid not in self.groups:
+            self.groups[gid] = _GroupState(int(self.config.get("max_records", 60)))
+        return self.groups[gid]
+
+    def is_group_allowed(self, group_id: str) -> bool:
+        allowed = self.config.get("allowed_groups", [])
+        return "*" in allowed or str(group_id) in allowed
+
+    def record_message(self, event: Any, text: str) -> None:
+        """记录一条群消息到缓冲并尝试唤醒防抖判定任务（不阻塞消息管道）。"""
+        if self._closed or not text.strip():
+            return
+        gid = str(event.get_group_id() or "")
+        if not gid:
+            return
+        st = self.group_state(gid)
+        ts = time.strftime("%H:%M:%S", time.localtime())
+        nickname = str(event.get_sender_name() or event.get_sender_id() or "群友")
+        uid = str(event.get_sender_id() or "")
+        clean_text = " ".join(text.split())[:300]
+        st.records.append(f"[{ts}] {nickname}({uid}): {clean_text}")
+        st.pending_count += 1
+        st.last_umo = str(event.unified_msg_origin or st.last_umo)
+        # 若当前仍在 Bot 刚发言静默观察期内，同样继续攒着不主动触发
+        now_ts = time.time()
+        if st.last_bot_ts > 0 and (now_ts - st.last_bot_ts) < float(
+            self.config["bot_cooldown_after_reply"]
+        ):
+            return
+
+        if not self.is_group_allowed(gid):
+            return
+        if st.timer_task is not None and not st.timer_task.done():
+            # 已经有挂起的防抖计时器：若攒满批量则立即唤醒，否则靠静默到期检查
+            return
+        st.timer_task = self._spawn(self._debounce_loop(gid))
+
+    def _spawn(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def _debounce_loop(self, group_id: str) -> None:
+        """静默窗口防抖：持续有新消息就等，直到静默足够久或攒够批量才进入判定。"""
+        st = self.group_state(group_id)
+        quiet = float(self.config["quiet_seconds"])
+        max_batch = int(self.config["max_batch_size"])
+        try:
+            while not self._closed and self.is_group_allowed(group_id):
+                seen_pending = st.pending_count
+                try:
+                    await asyncio.sleep(quiet)
+                except asyncio.CancelledError:
+                    raise
+                # 若静默期间又来了新消息（pending 增加）且还没攒满批量 -> 继续等静默窗口
+                if st.pending_count != seen_pending and st.pending_count < max_batch:
+                    continue
+                break
+            if (
+                not self._closed
+                and self.is_group_allowed(group_id)
+                and st.pending_count > 0
+            ):
+                await self.judge_and_maybe_reply(group_id)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            self.logger.error(
+                "读空气防抖循环异常(%s): %s", group_id, exc, exc_info=True
+            )
+
+    def check_pacing_gate(
+        self, group_id: str, now: float | None = None
+    ) -> tuple[bool, str]:
+        """检查节奏门禁（最小间隔、小时配额、Bot 发言后静默期，不检查重入锁）。"""
+        cur = time.time() if now is None else now
+        st = self.group_state(group_id)
+
+        # 清理一小时窗口外的时间戳
+        while st.reply_ts_window and cur - st.reply_ts_window[0] > 3600:
+            st.reply_ts_window.popleft()
+
+        if len(st.reply_ts_window) >= int(self.config["max_replies_per_hour"]):
+            return False, "已达每小时插话上限"
+        since_bot = cur - st.last_bot_ts
+        min_interval = float(self.config["min_reply_interval"])
+        if st.last_bot_ts > 0 and since_bot < min_interval:
+            return False, f"距离上次插话不足最小间隔({min_interval:.0f}s)"
+        cooldown = float(self.config["bot_cooldown_after_reply"])
+        if st.last_bot_ts > 0 and since_bot < cooldown:
+            return False, "处于机器人发言后静默期"
+        return True, "节奏门禁通过"
+
+    def recent_log_text(self, group_id: str, limit: int = 30) -> str:
+        st = self.group_state(group_id)
+        lines = list(st.records)[-limit:]
+        return "\n".join(f"#{i + 1} {line}" for i, line in enumerate(lines))
+
+    async def judge_and_maybe_reply(self, group_id: str) -> bool:
+        """调用轻量模型判定 REPLY/SKIP，通过后再投递合成事件触发原生大脑插话。
+
+        Returns:
+            True 表示已投递插话请求；False 表示放弃本次插话。
+        """
+        st = self.group_state(group_id)
+        if st.judge_lock.locked():
+            st.last_reason = "上一轮插话判定/生成尚未完成，跳过并发重入"
+            return False
+
+        async with st.judge_lock:
+            st.in_flight = True
+            try:
+                ok, reason = self.check_pacing_gate(group_id)
+                if not ok:
+                    st.last_reason = f"节奏门禁拦截: {reason}"
+                    # 把已攒消息并入背景缓冲，清空计数防积压无限重试
+                    st.pending_count = 0
+                    return False
+
+                log_text = self.recent_log_text(group_id, limit=30)
+                if not log_text:
+                    st.pending_count = 0
+                    return False
+
+                st.last_judge_ts = time.time()
+                st.pending_count = 0
+                brain = self.master.brain
+                umo = st.last_umo or f"group:{group_id}"
+                judge_ev = _GroupCtxEvent(group_id, umo)
+                try:
+                    decision = await brain.chat(
+                        judge_ev,
+                        _JUDGE_PROMPT.format(log=log_text),
+                        extra_system_prompt="",
+                        persist=False,
+                        use_memory=False,
+                    )
+                except Exception as exc:
+                    # 判定 API 出错：宁可不回、不记节奏惩罚，用轻度退避防止故障轰炸
+                    st.judge_failures += 1
+                    st.last_reason = f"判定模型异常（宁可不回）: {exc}"
+                    self.logger.warning("读空气判定失败(%s): %s", group_id, exc)
+                    return False
+
+                st.judge_failures = 0
+                clean_decision = decision.strip().upper()
+                if not clean_decision.startswith("REPLY"):
+                    st.last_reason = f"模型判定 SKIP（原输出: {decision.strip()[:30]}）"
+                    return False
+
+                # 二次确认冷却与配额（判定耗时期间若有其他 Bot 发言则拦截）
+                ok2, reason2 = self.check_pacing_gate(group_id)
+                if not ok2:
+                    st.last_reason = f"生成前二次门禁拦截: {reason2}"
+                    return False
+
+                st.last_reason = "判定 REPLY，已投递大脑插话"
+                dispatched = await self._dispatch_reply_wakeup(
+                    group_id, judge_ev, log_text
+                )
+                return dispatched
+            finally:
+                st.in_flight = False
+
+    async def _dispatch_reply_wakeup(
+        self, group_id: str, source_event: Any, log_text: str
+    ) -> bool:
+        """投递带队列任务标记的合成事件到原生管道（复用大脑工具循环）。
+
+        Returns:
+            True 表示成功投递；False 表示投递失败（已回滚队列任务）。
+        """
+        from astrbot.core.star.star_tools import StarTools
+
+        master = self.master
+        st = self.group_state(group_id)
+        # 队列 key 必须与投递回管道的合成事件 UMO 严格一致（格式 platform:GroupMessage:session_id）
+        real_umo = (
+            st.last_umo
+            if st.last_umo
+            else f"{source_event.get_platform_name()}:GroupMessage:{group_id}"
+        )
+
+        async def _on_done(reply: str) -> None:
+            st = self.group_state(group_id)
+            if reply:
+                ts = time.strftime("%H:%M:%S", time.localtime())
+                st.records.append(f"[{ts}] [我自己]: {reply}")
+                st.last_bot_ts = time.time()
+                st.reply_ts_window.append(st.last_bot_ts)
+                st.last_reason = f"已自然插话: {reply[:40]}"
+            else:
+                st.last_reason = "大脑二次判断决定不插话（[不回]）"
+
+        st = self.group_state(group_id)
+        master.air_wakeup_queue.setdefault(real_umo, []).append(
+            (
+                f"【群聊读空气插话任务】以下是群聊最近的对话记录：\n{log_text}\n\n"
+                "请你判断现在是否适合自然地接一句话（呼应话题、接梗或回答大家感兴趣的问题）。"
+                "如果接话会显得突兀或没必要，请只回复：[不回]。",
+                _SILENT_PROMPT.format(log=log_text),
+                _on_done,
+            )
+        )
+
+        # 投递合成唤醒消息到对应平台（走原生管道）
+        try:
+            from astrbot.api.platform import MessageMember
+
+            parts = real_umo.split(":", 2)
+            session_part = parts[2] if len(parts) == 3 else str(group_id)
+            sender = MessageMember(
+                user_id=str(source_event.get_sender_id() or "0"), nickname="群聊氛围"
+            )
+            abm = await StarTools.create_message(
+                type="GroupMessage",
+                self_id=str(source_event.get_self_id() or "bot"),
+                session_id=session_part,
+                sender=sender,
+                message=[],
+                message_str="",
+                group_id=session_part,
+            )
+            # 投递唤醒事件（is_wake=True 使其进入 ProcessStage 并被总路由识别队列任务）
+            platform_id = parts[0]
+            await StarTools.create_event(abm, platform=platform_id, is_wake=True)
+            return True
+        except Exception as exc:
+            # 投递失败时弹出队列任务并记日志，防止残留队列导致下次用户说话触发插话内容
+            q = master.air_wakeup_queue.get(real_umo)
+            if q:
+                for item in list(q):
+                    if item[2] is _on_done:
+                        q.remove(item)
+            self.logger.warning(
+                "读空气投递合成事件失败(%s): %s", group_id, exc, exc_info=True
+            )
+            return False
+
+    def note_bot_sent(self, group_id: str, reply_text: str) -> None:
+        """外部（如普通对话）Bot 发言后也同步冷却计时，避免抢话。"""
+        st = self.group_state(group_id)
+        st.last_bot_ts = time.time()
+
+    async def close(self) -> None:
+        self._closed = True
+        for st in self.groups.values():
+            if st.timer_task is not None and not st.timer_task.done():
+                st.timer_task.cancel()
+        for t in list(self._tasks):
+            t.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+
+
+class _GroupCtxEvent:
+    """为判定模型调用提供 UMO 上下文的轻量事件。"""
+
+    def __init__(self, group_id: str, umo: str) -> None:
+        self.group_id = group_id
+        self.unified_msg_origin = umo
+        self._group = group_id
+
+    def get_group_id(self) -> str:
+        return self.group_id
+
+    def get_sender_id(self) -> str:
+        return "0"
+
+    def is_private_chat(self) -> bool:
+        return False
+
+    def get_platform_name(self) -> str:
+        return (
+            self.unified_msg_origin.split(":", 1)[0]
+            if ":" in self.unified_msg_origin
+            else "aiocqhttp"
+        )
+
+    def get_self_id(self) -> str:
+        return "bot"
+
+
+# ----------------------------------------------------------------------
+# 模块状态单例与标准附属模块钩子
+# ----------------------------------------------------------------------
+_RUNTIME: AirReaderRuntime | None = None
+
+
+async def on_load(ctx: ModuleContext) -> None:
+    """模块加载钩子：初始化运行时并读取模块配置。"""
+    global _RUNTIME
+    logger = getattr(ctx.master, "logger", None)
+    _RUNTIME = AirReaderRuntime(ctx.master, logger)
+    _RUNTIME.load_config_from_ctx(ctx)
+    if logger:
+        logger.info(
+            "读空气模块已加载（默认只记录不插话，开启群数: %d）",
+            len(_RUNTIME.config["allowed_groups"]),
+        )
+
+
+async def on_unload(ctx: ModuleContext) -> None:
+    """模块卸载钩子：取消全部防抖任务，保存配置。"""
+    global _RUNTIME
+    if _RUNTIME is not None:
+        await _RUNTIME.close()
+        try:
+            _RUNTIME.save_config_via_ctx(ctx)
+        except Exception:
+            pass
+        _RUNTIME = None
+
+
+def get_runtime() -> AirReaderRuntime | None:
+    """供测试与外部检查当前模块运行实例。"""
+    return _RUNTIME
+
+
+@on_message(priority=-20)
+async def on_group_message(ctx: ModuleContext, event: Any) -> str:
+    """旁听群消息：纯记录不拦截消息传播。"""
+    rt = _RUNTIME
+    if rt is None:
+        return CONTINUE
+    if event.is_private_chat():
+        return CONTINUE
+    sender = str(event.get_sender_id() or "")
+    self_id = str(event.get_self_id() or "")
+    if sender and self_id and sender == self_id:
+        return CONTINUE  # 防自回环
+    # 检查模块在当前群是否被总控门禁启用
+    if not ctx.master.engine.is_plugin_allowed(event, "air_reader"):
+        return CONTINUE
+    text = str(getattr(event, "message_str", "") or "").strip()
+    if text.startswith("/"):
+        return CONTINUE  # 斜杠指令不作为聊天氛围素材
+    rt.record_message(event, text)
+    return CONTINUE
+
+
+@command("air_on", desc="开启当前群的读空气插话（管理员）", admin_only=True)
+async def cmd_air_on(ctx: ModuleContext, event: Any, args: list[str]) -> str:
+    rt = _RUNTIME
+    if rt is None:
+        return "读空气模块未初始化"
+    gid = str(event.get_group_id() or "").strip()
+    if event.is_private_chat() or not gid:
+        return "请在群聊中执行 /air_on，或提供群号（暂未指定则只在群里生效）"
+    allowed = rt.config["allowed_groups"]
+    if "*" not in allowed and gid not in allowed:
+        allowed.append(gid)
+    rt.save_config_via_ctx(ctx)
+    return f"✅ 已在本群({gid})开启读空气。安全提示：请确保自研大脑已在 /gate brain on 开启。"
+
+
+@command("air_off", desc="关闭当前群的读空气插话（管理员）", admin_only=True)
+async def cmd_air_off(ctx: ModuleContext, event: Any, args: list[str]) -> str:
+    rt = _RUNTIME
+    if rt is None:
+        return "读空气模块未初始化"
+    gid = str(event.get_group_id() or "").strip()
+    allowed = rt.config["allowed_groups"]
+    if gid in allowed:
+        allowed.remove(gid)
+    if "*" in allowed and args and args[0] == "global":
+        allowed.remove("*")
+    rt.save_config_via_ctx(ctx)
+    return f"✅ 已在本群({gid})关闭读空气。"
+
+
+@command("air_status", desc="查看当前群读空气状态与最近判定")
+async def cmd_air_status(ctx: ModuleContext, event: Any, args: list[str]) -> str:
+    rt = _RUNTIME
+    if rt is None:
+        return "读空气模块未初始化"
+    gid = str(event.get_group_id() or "").strip() or "当前非群聊"
+    st = rt.group_state(gid) if gid != "当前非群聊" else None
+    status_txt = "开启插话" if rt.is_group_allowed(gid) else "仅旁听记录（未开启插话）"
+    lines = [
+        f"读空气模块版本：{META['version']}",
+        f"本群状态：{status_txt}（群号 {gid}）",
+        f"全局插话白名单配置：{rt.config['allowed_groups'] or '（空）'}",
+    ]
+    if st is not None:
+        lines.append(f"缓冲消息数：{len(st.records)}，待判定新消息：{st.pending_count}")
+        lines.append(f"最近判定原因：{st.last_reason}")
+    return "\n".join(lines)

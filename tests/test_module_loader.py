@@ -78,9 +78,9 @@ class TestModuleLoader:
             assert "echo_demo" in loader.modules
             info = loader.list_modules_info()
             json.dumps(info)  # 必须可 JSON 序列化
-            assert info[0]["name"] == "echo_demo"
-            assert info[0]["commands"][0]["name"] == "gate_echo"
-            assert "回声测试" in info[0]["commands"][0]["alias"]
+            echo_info = next(item for item in info if item["name"] == "echo_demo")
+            assert echo_info["commands"][0]["name"] == "gate_echo"
+            assert "回声测试" in echo_info["commands"][0]["alias"]
 
             found = loader.find_command("gate_echo")
             assert found is not None
