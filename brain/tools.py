@@ -171,13 +171,20 @@ class ToolBridge:
                 )
                 existing_names.add(safe_tool_name)
                 wrapped.append(
-                    self._make_command_tool(safe_tool_name, cmd_name, desc, h.handler)
+                    self._make_command_tool(
+                        safe_tool_name, cmd_name, desc, h.handler, ef
+                    )
                 )
                 break
         return wrapped
 
     def _make_command_tool(
-        self, tool_name: str, cmd_name: str, desc: str, raw_handler: Any
+        self,
+        tool_name: str,
+        cmd_name: str,
+        desc: str,
+        raw_handler: Any,
+        cf: Any,
     ) -> FunctionTool:
         """构造一个以字符串参数 args 调用指令 handler 的工具。"""
 
@@ -187,32 +194,16 @@ class ToolBridge:
                 # 若 guards 上下文外（例如后台），回退使用构造工具时捕获的事件引用
                 ev = captured_event
 
-            # 用 CommandFilter.validate_and_convert_params 解析参数为关键字字典
-            from astrbot.core.star.star_handler import EventType, star_handlers_registry
-
-            params: dict[str, Any] = {}
+            # 用当前捕获的 CommandFilter 实例做参数转换，避免跨插件同名指令串用
             tokens = [t for t in str(args or "").split() if t]
-            found_cf = False
             try:
-                for h in star_handlers_registry.get_handlers_by_event_type(
-                    EventType.AdapterMessageEvent, only_activated=False
-                ):
-                    for ef in h.event_filters:
-                        if (
-                            type(ef).__name__ == "CommandFilter"
-                            and str(getattr(ef, "command_name", "")) == cmd_name
-                        ):
-                            found_cf = True
-                            params = ef.validate_and_convert_params(
-                                tokens, ef.handler_params
-                            )
-                            break
-                    if found_cf:
-                        break
+                params: dict[str, Any] = cf.validate_and_convert_params(
+                    tokens, cf.handler_params
+                )
             except ValueError as exc:
                 return f"指令 {cmd_name} 参数格式不正确: {exc}"
-            except Exception:
-                params = {}
+            except Exception as exc:
+                return f"解析指令 {cmd_name} 参数失败: {exc}"
 
             try:
                 res = raw_handler(ev, **params)
