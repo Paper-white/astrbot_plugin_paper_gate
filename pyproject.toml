@@ -1,0 +1,48 @@
+[project]
+name = "astrbot-plugin-paper-gate"
+version = "1.0.0"
+description = "Paper Gate - master gatekeeper plugin for AstrBot"
+requires-python = ">=3.12"
+
+# 说明：本文件主要用于声明本插件的 Ruff / pytest 本地配置，
+# 使插件目录成为独立的 pytest rootdir，避免加载 AstrBot 主仓库的 tests/conftest.py。
+# 插件实际运行依赖由宿主 AstrBot 环境（pixi.toml）提供，不通过此处安装。
+
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+extend-exclude = ["plans"]
+
+[tool.ruff.lint]
+select = [
+  "F",     # Pyflakes
+  "W",     # pycodestyle warnings
+  "E",     # pycodestyle errors
+  "ASYNC", # flake8-async
+  "C4",    # flake8-comprehensions
+  "Q",     # flake8-quotes
+  "I",     # import-order
+  "UP",    # pyupgrade
+]
+ignore = [
+  "F403",
+  "F405",
+  "E501",
+  "ASYNC109",
+  "ASYNC230",
+  "ASYNC240",
+  "UP040",
+  "UP042",
+  "UP046",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/conftest.py" = ["E402"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["../../.."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-ra --strict-markers -p no:cacheprovider"

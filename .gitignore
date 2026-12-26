@@ -1,0 +1,22 @@
+# Local implementation plans — never commit or track
+plans/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Test / lint caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local runtime data
+data/
+.pytest_tmp/
+*.db
+*.db-shm
+*.db-wal
+.DS_Store

@@ -1,0 +1,488 @@
+"""Paper Gate 核心规则模型与纯同步内存判定引擎。
+
+本模块只做内存规则规范化、判定与深拷贝导出，绝不执行文件/网络 IO，
+以便在同步的 AstrBot handler 查询函数（如 get_handlers_by_event_type）中安全调用。
+"""
+
+from __future__ import annotations
+
+import copy
+from collections.abc import Iterable
+from typing import Any
+
+PLUGIN_NAME = "paper_gate"
+CONTEXT_ALIAS = "group_context"
+BUILTIN_COMMANDS_NAME = "builtin_commands"
+
+DEFAULT_RULES_DOC: dict[str, Any] = {
+    "version": 1,
+    "global_rule": {"mode": "blacklist", "plugins": []},
+    "group_rules": {},
+    "umo_rules": {},
+    "user_blacklist_global": [],
+    "user_blacklist_group": {},
+    "protected_plugins": [BUILTIN_COMMANDS_NAME],
+}
+
+_VALID_MODES = ("blacklist", "whitelist")
+_VALID_SCOPES = ("global", "group", "umo")
+
+
+def normalize_plugin_name(raw: Any) -> str:
+    """规范化插件/模块名称：去空白、转小写，并将内置群上下文别名归一。"""
+    name = str(raw).strip().lower() if raw is not None else ""
+    if name == "astrbot" or name == CONTEXT_ALIAS:
+        return CONTEXT_ALIAS
+    return name
+
+
+def _normalize_plugins_list(raw: Any) -> list[str]:
+    """规范化插件名单列表（去重、保序、过滤空项）。"""
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    result: list[str] = []
+    for item in raw:
+        name = normalize_plugin_name(item)
+        if name and name not in result:
+            result.append(name)
+    return result
+
+
+def _normalize_scope_rule(raw: Any) -> dict[str, Any]:
+    """规范化单个作用域规则为合法 ScopeRule。"""
+    if not isinstance(raw, dict):
+        return {"mode": "blacklist", "plugins": []}
+    mode = raw.get("mode", "blacklist")
+    if mode not in _VALID_MODES:
+        mode = "blacklist"
+    return {"mode": mode, "plugins": _normalize_plugins_list(raw.get("plugins", []))}
+
+
+def _normalize_id(value: Any, field_name: str = "ID") -> str:
+    """将入参转为去空白字符串，空值抛 ValueError。"""
+    if value is None:
+        raise ValueError(f"{field_name}不能为空")
+    text = str(value).strip()
+    if not text:
+        raise ValueError(f"{field_name}不能为空")
+    return text
+
+
+def resolve_handler_target(handler: Any) -> str | None:
+    """根据 StarHandlerMetadata 解析受控插件标识名。
+
+    Args:
+        handler: 具有 handler_module_path 属性的框架 handler 元数据。
+
+    Returns:
+        归一化后的目标名（如 paper_gate、group_context、某插件名）；非受控目标返回 None。
+    """
+    from astrbot.core.star.star import star_map
+
+    module_path = str(getattr(handler, "handler_module_path", "") or "")
+    md = star_map.get(module_path)
+    if md is not None:
+        md_name = normalize_plugin_name(md.name)
+        md_module = str(getattr(md, "module_path", "") or "")
+        if md_name == PLUGIN_NAME or md_module.endswith(f"{PLUGIN_NAME}.main"):
+            return PLUGIN_NAME
+        if md_name == BUILTIN_COMMANDS_NAME:
+            return BUILTIN_COMMANDS_NAME
+        if md_name == "astrbot" and getattr(md, "reserved", False):
+            return CONTEXT_ALIAS
+        return md_name or None
+
+    return _resolve_module_path_target(module_path)
+
+
+def resolve_tool_target(tool: Any) -> str | None:
+    """解析 LLM 工具所属的来源插件标识名。
+
+    Args:
+        tool: FunctionTool 实例（可能带有 handler_module_path 或 handler 回调）。
+
+    Returns:
+        归一化后的来源插件名；无法识别时返回 None（视为框架/非受控工具）。
+    """
+    module_path = str(getattr(tool, "handler_module_path", None) or "")
+    if not module_path:
+        handler = getattr(tool, "handler", None)
+        module_path = str(getattr(handler, "__module__", "") or "")
+    if not module_path:
+        return None
+
+    from astrbot.core.star.star import star_map
+
+    md = star_map.get(module_path)
+    if md is not None:
+        md_name = normalize_plugin_name(md.name)
+        if md_name == PLUGIN_NAME:
+            return PLUGIN_NAME
+        if md_name == BUILTIN_COMMANDS_NAME:
+            return BUILTIN_COMMANDS_NAME
+        if md_name == "astrbot" and getattr(md, "reserved", False):
+            return CONTEXT_ALIAS
+        return md_name or None
+    return _resolve_module_path_target(module_path)
+
+
+def _resolve_module_path_target(module_path: str) -> str | None:
+    """在 star_map 中找不到元数据时，从模块路径回退提取受控目标名。"""
+    if not module_path:
+        return None
+    parts = module_path.split(".")
+    if module_path.startswith("data.plugins.") and len(parts) >= 4:
+        plugin_dir = parts[2].strip().lower()
+        if plugin_dir.endswith("paper_gate"):
+            return PLUGIN_NAME
+        return plugin_dir or None
+    if module_path.startswith("astrbot.builtin_stars.astrbot"):
+        return CONTEXT_ALIAS
+    if module_path.startswith("astrbot.builtin_stars.builtin_commands"):
+        return BUILTIN_COMMANDS_NAME
+    return None
+
+
+class GateEngine:
+    """门禁核心规则引擎（纯同步内存快照）。
+
+    内部状态通过一次性替换 ``self._state`` 完成原子更新；所有对外暴露的
+    dict 返回值均为深拷贝，外部修改不会污染内部规则。
+    """
+
+    def __init__(self, rules_doc: dict[str, Any] | None = None) -> None:
+        self._state: dict[str, Any] = {}
+        self.load(rules_doc or {})
+
+    def load(self, rules_doc: dict[str, Any] | None) -> None:
+        """规范化并原子替换内部规则状态。
+
+        Args:
+            rules_doc: 持久化存储读取出的规则字典；结构异常时回退默认项。
+        """
+        if not isinstance(rules_doc, dict):
+            rules_doc = {}
+        group_rules_raw = rules_doc.get("group_rules")
+        umo_rules_raw = rules_doc.get("umo_rules")
+        group_users_raw = rules_doc.get("user_blacklist_group")
+
+        group_rules: dict[str, dict[str, Any]] = {}
+        if isinstance(group_rules_raw, dict):
+            for key, value in group_rules_raw.items():
+                s_key = str(key).strip()
+                if s_key:
+                    group_rules[s_key] = _normalize_scope_rule(value)
+
+        umo_rules: dict[str, dict[str, Any]] = {}
+        if isinstance(umo_rules_raw, dict):
+            for key, value in umo_rules_raw.items():
+                s_key = str(key).strip()
+                if s_key:
+                    umo_rules[s_key] = _normalize_scope_rule(value)
+
+        user_blacklist_global: list[str] = []
+        if isinstance(rules_doc.get("user_blacklist_global"), list):
+            for uid in rules_doc["user_blacklist_global"]:
+                s_uid = str(uid).strip()
+                if s_uid and s_uid not in user_blacklist_global:
+                    user_blacklist_global.append(s_uid)
+
+        user_blacklist_group: dict[str, list[str]] = {}
+        if isinstance(group_users_raw, dict):
+            for gid, users in group_users_raw.items():
+                s_gid = str(gid).strip()
+                if not s_gid or not isinstance(users, list):
+                    continue
+                cleaned: list[str] = []
+                for uid in users:
+                    s_uid = str(uid).strip()
+                    if s_uid and s_uid not in cleaned:
+                        cleaned.append(s_uid)
+                if cleaned:
+                    user_blacklist_group[s_gid] = cleaned
+
+        protected = _normalize_plugins_list(rules_doc.get("protected_plugins", []))
+        protected = [p for p in protected if p != PLUGIN_NAME and p != "*"]
+
+        new_state = {
+            "version": 1,
+            "global_rule": _normalize_scope_rule(rules_doc.get("global_rule")),
+            "group_rules": group_rules,
+            "umo_rules": umo_rules,
+            "user_blacklist_global": user_blacklist_global,
+            "user_blacklist_group": user_blacklist_group,
+            "protected_plugins": protected,
+        }
+        self._state = new_state
+
+    def to_dict(self) -> dict[str, Any]:
+        """返回当前完整规则文档的深拷贝（用于持久化和 Web API 返回）。"""
+        return copy.deepcopy(self._state)
+
+    def get_effective_rule(self, event: Any) -> tuple[str, dict[str, Any]]:
+        """获取当前事件命中的作用域标签与规则副本。
+
+        优先级：umo_rules > group_rules（群聊）> global_rule。
+
+        Returns:
+            (作用域标签, 规则深拷贝)，标签形如 "umo:..." / "group:123" / "global"。
+        """
+        umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        state = self._state
+        if umo and umo in state["umo_rules"]:
+            return f"umo:{umo}", copy.deepcopy(state["umo_rules"][umo])
+
+        gid = (
+            str(event.get_group_id() or "").strip()
+            if not event.is_private_chat()
+            else ""
+        )
+        if gid and gid in state["group_rules"]:
+            return f"group:{gid}", copy.deepcopy(state["group_rules"][gid])
+
+        return "global", copy.deepcopy(state["global_rule"])
+
+    def is_user_blacklisted(self, event: Any) -> bool:
+        """判断用户是否命中全局或当前群黑名单（兼容平台前缀 ID 防撞号）。"""
+        sender_id = str(event.get_sender_id() or "").strip()
+        platform = str(event.get_platform_name() or "").strip()
+        candidates = {sender_id} if sender_id else set()
+        if sender_id and platform:
+            candidates.add(f"{platform}:{sender_id}")
+
+        state = self._state
+        if candidates.intersection(state["user_blacklist_global"]):
+            return True
+
+        if not event.is_private_chat():
+            gid = str(event.get_group_id() or "").strip()
+            group_list = state["user_blacklist_group"].get(gid, [])
+            if candidates.intersection(group_list):
+                return True
+        return False
+
+    def is_plugin_allowed(
+        self,
+        event: Any,
+        target_name: str,
+        *,
+        admin_bypass: bool = True,
+        protect_builtin_commands: bool = True,
+        extra_protected: Iterable[str] = (),
+    ) -> bool:
+        """判定目标插件/附属模块在当前事件上下文中是否允许使用。
+
+        判定顺序：paper_gate 硬保护 → builtin_commands 开关保护 → protected_plugins /
+        extra_protected → 管理员豁免 → 用户黑名单 → 当前作用域黑白名单。
+        """
+        name = normalize_plugin_name(target_name)
+        if not name or name == PLUGIN_NAME:
+            return True
+
+        if name == BUILTIN_COMMANDS_NAME and protect_builtin_commands:
+            return True
+
+        state = self._state
+        protected_set = set(state["protected_plugins"]) | {
+            normalize_plugin_name(p) for p in extra_protected if p is not None
+        }
+        protected_set.discard("")
+        if name in protected_set:
+            return True
+
+        if admin_bypass and event.is_admin():
+            return True
+
+        if self.is_user_blacklisted(event):
+            return False
+
+        _, rule = self.get_effective_rule(event)
+        plugins = rule["plugins"]
+        matched = name in plugins or "*" in plugins
+        if rule["mode"] == "whitelist":
+            return matched
+        return not matched
+
+    def is_blocked_from_all_non_protected(
+        self,
+        event: Any,
+        candidate_targets: Iterable[str],
+        *,
+        admin_bypass: bool = True,
+        protect_builtin_commands: bool = True,
+    ) -> bool:
+        """判断是否应阻断该事件的所有非保护处理（含默认 LLM 兜底判定）。
+
+        触发条件（需未被管理员豁免）：命中用户黑名单，或候选非保护目标非空且全部被拒。
+        候选列表为空时只看用户黑名单，避免误杀没有第三方插件的普通会话。
+
+        Returns:
+            True 表示该会话的非保护功能整体被封禁。
+        """
+        # 管理员豁免时不因黑白名单触发整体阻断
+        if admin_bypass and event.is_admin():
+            return False
+        if self.is_user_blacklisted(event):
+            return True
+
+        candidates = [
+            normalize_plugin_name(t)
+            for t in candidate_targets
+            if normalize_plugin_name(t) and normalize_plugin_name(t) != PLUGIN_NAME
+        ]
+        if not candidates:
+            return False
+        return all(
+            not self.is_plugin_allowed(
+                event,
+                c,
+                admin_bypass=admin_bypass,
+                protect_builtin_commands=protect_builtin_commands,
+            )
+            for c in candidates
+        )
+
+    def _scope_bucket(
+        self, scope_type: str, scope_id: str | int | None
+    ) -> tuple[str, str | None]:
+        """校验作用域类型并返回存储桶标识，非法时抛 ValueError。"""
+        st = str(scope_type).strip().lower()
+        if st not in _VALID_SCOPES:
+            raise ValueError(
+                f"不支持的作用域类型: {scope_type}（应为 global/group/umo）"
+            )
+        if st == "global":
+            return st, None
+        return st, _normalize_id(scope_id, "作用域 ID")
+
+    def set_mode(
+        self,
+        scope_type: str,
+        scope_id: str | int | None,
+        mode: str,
+    ) -> None:
+        """设置指定作用域的黑白名单模式。
+
+        Raises:
+            ValueError: scope_type 非法、mode 非 blacklist/whitelist 或作用域 ID 为空。
+        """
+        mode_str = str(mode).strip().lower()
+        if mode_str not in _VALID_MODES:
+            raise ValueError(f"模式必须为 blacklist 或 whitelist，收到: {mode!r}")
+        st, sid = self._scope_bucket(scope_type, scope_id)
+        state = self._state
+        if st == "global":
+            state["global_rule"]["mode"] = mode_str
+        elif st == "group":
+            assert sid is not None
+            rule = state["group_rules"].get(sid, {"mode": mode_str, "plugins": []})
+            rule["mode"] = mode_str
+            state["group_rules"][sid] = rule
+        else:
+            assert sid is not None
+            rule = state["umo_rules"].get(sid, {"mode": mode_str, "plugins": []})
+            rule["mode"] = mode_str
+            state["umo_rules"][sid] = rule
+
+    def set_plugin_allowed(
+        self,
+        scope_type: str,
+        scope_id: str | int | None,
+        plugin_name: str,
+        allowed: bool,
+    ) -> None:
+        """在指定作用域中启用或禁用某个插件/附属模块。
+
+        Raises:
+            ValueError: 参数非法、ID 为空或试图禁用门禁自身。
+        """
+        st, sid = self._scope_bucket(scope_type, scope_id)
+        name = normalize_plugin_name(plugin_name)
+        if not name:
+            raise ValueError("插件名称不能为空")
+        if name == PLUGIN_NAME and not allowed:
+            raise ValueError("门禁自身 (paper_gate) 不可被禁用")
+
+        if st == "global":
+            rule = self._state["global_rule"]
+        else:
+            assert sid is not None
+            bucket = (
+                self._state["group_rules"]
+                if st == "group"
+                else self._state["umo_rules"]
+            )
+            rule = bucket.get(sid, {"mode": "blacklist", "plugins": []})
+            bucket[sid] = rule
+
+        plugins: list[str] = rule["plugins"]
+        if rule["mode"] == "whitelist":
+            if allowed and name not in plugins:
+                plugins.append(name)
+            elif not allowed and name in plugins:
+                plugins.remove(name)
+        else:
+            if not allowed and name not in plugins:
+                plugins.append(name)
+            elif allowed and name in plugins:
+                plugins.remove(name)
+
+    def reset_scope(
+        self,
+        scope_type: str,
+        scope_id: str | int | None = None,
+        *,
+        clear_group_users: bool = False,
+    ) -> None:
+        """重置指定作用域规则；global 重置回默认黑名单空列表。"""
+        st, sid = self._scope_bucket(scope_type, scope_id)
+        if st == "global":
+            self._state["global_rule"] = {"mode": "blacklist", "plugins": []}
+        elif st == "group":
+            assert sid is not None
+            self._state["group_rules"].pop(sid, None)
+            if clear_group_users:
+                self._state["user_blacklist_group"].pop(sid, None)
+        else:
+            assert sid is not None
+            self._state["umo_rules"].pop(sid, None)
+
+    def set_user_blacklisted(
+        self,
+        user_id: str | int,
+        group_id: str | int | None,
+        blacklisted: bool,
+    ) -> None:
+        """设置用户全局或分群黑名单；移除后自动清理空列表 key。"""
+        uid = _normalize_id(user_id, "用户 ID")
+        if group_id is None or str(group_id).strip() == "":
+            g_list = self._state["user_blacklist_global"]
+            if blacklisted and uid not in g_list:
+                g_list.append(uid)
+            elif not blacklisted and uid in g_list:
+                g_list.remove(uid)
+            return
+
+        gid = _normalize_id(group_id, "群号")
+        group_map = self._state["user_blacklist_group"]
+        users = group_map.get(gid, [])
+        if blacklisted and uid not in users:
+            users.append(uid)
+        elif not blacklisted and uid in users:
+            users.remove(uid)
+        if users:
+            group_map[gid] = users
+        else:
+            group_map.pop(gid, None)
+
+
+__all__ = [
+    "BUILTIN_COMMANDS_NAME",
+    "CONTEXT_ALIAS",
+    "DEFAULT_RULES_DOC",
+    "PLUGIN_NAME",
+    "GateEngine",
+    "normalize_plugin_name",
+    "resolve_handler_target",
+    "resolve_tool_target",
+]

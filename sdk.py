@@ -1,0 +1,163 @@
+"""附属模块（modules/ 下的模块）开发 SDK。
+
+附属模块不是独立的 AstrBot Star：
+- 绝不向 star_handlers_registry 注册任何 handler；
+- 装饰器只往函数对象上挂载元数据标记，由总控统一收集、裁决和分发。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+from astrbot.core.platform.astr_message_event import AstrMessageEvent
+
+# 模块 handler 返回值控制常量
+CONTINUE = "paper_gate_continue"  # 不消费事件，继续后续监听器或插件
+STOP = "paper_gate_stop"  # 不发送额外回复，直接终止整条事件传播
+
+_COMMAND_ATTR = "_gate_command"
+_LISTENER_ATTR = "_gate_listener"
+
+
+class ModuleContext:
+    """总控传给附属模块 handler 或生命周期钩子的上下文对象。
+
+    Attributes:
+        master: 总控 PaperGate 实例引用（也可为测试中的宿主替身对象）。
+        module_name: 当前模块的标准名称（META["name"] 小写）。
+        data_dir: 该模块专属的持久化数据目录（已自动创建）。
+        brain: 总控大脑服务门面引用（BrainService；供模块读取统一记忆或触发大脑回合）。
+    """
+
+    def __init__(
+        self,
+        master: Any,
+        module_name: str,
+        data_dir: Path | str,
+        brain: Any = None,
+    ) -> None:
+        self.master = master
+        self.module_name = module_name
+        self.data_dir = Path(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.brain = brain
+
+    @property
+    def _config_path(self) -> Path:
+        return self.data_dir / "module_config.json"
+
+    def load_config(self) -> dict[str, Any]:
+        """读取模块配置文件（module_config.json），不存在或损坏时返回空 dict。
+
+        Returns:
+            模块配置的 dict。
+        """
+        path = self._config_path
+        if not path.exists():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError) as exc:
+            logger_obj = getattr(self.master, "logger", None)
+            if logger_obj is not None:
+                logger_obj.warning(
+                    "读取附属模块 %s 配置失败: %s", self.module_name, exc
+                )
+            return {}
+
+    def save_config(self, data: dict[str, Any]) -> None:
+        """将模块配置以 UTF-8 JSON 写入 module_config.json。
+
+        Args:
+            data: 要保存的配置字典。
+        """
+        self._config_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    @property
+    def module_config(self) -> dict[str, Any]:
+        """兼容属性：等价于调用一次 load_config()。"""
+        return self.load_config()
+
+
+def command(
+    name: str,
+    alias: set[str] | list[str] | tuple[str, ...] | None = None,
+    desc: str = "",
+    admin_only: bool = False,
+) -> Callable[[Callable[..., Awaitable[Any]]], Callable[..., Awaitable[Any]]]:
+    """声明附属模块指令的装饰器（仅打标记，不做任何全局注册）。
+
+    Args:
+        name: 指令名（大小写不敏感）。
+        alias: 可选的指令别名集合。
+        desc: 指令功能说明。
+        admin_only: 是否仅限框架管理员使用。
+    """
+    cmd_name = str(name).strip().lower()
+    if not cmd_name:
+        raise ValueError("附属模块指令名不能为空")
+
+    def decorator(func: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+        aliases = {
+            str(a).strip().lower()
+            for a in (alias or ())
+            if str(a).strip() and str(a).strip().lower() != cmd_name
+        }
+        setattr(
+            func,
+            _COMMAND_ATTR,
+            {
+                "name": cmd_name,
+                "alias": aliases,
+                "desc": str(desc or ""),
+                "admin_only": bool(admin_only),
+            },
+        )
+        return func
+
+    return decorator
+
+
+def on_message(
+    priority: int = 0,
+    regex: str | None = None,
+) -> Callable[[Callable[..., Awaitable[Any]]], Callable[..., Awaitable[Any]]]:
+    """声明附属模块被动消息监听器的装饰器（仅打标记）。
+
+    Args:
+        priority: 优先级，数值越大越先执行。
+        regex: 可选的正则表达式，匹配消息文本（re.search）后才触发该监听器。
+    """
+    compiled = re.compile(regex) if regex else None
+
+    def decorator(func: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+        setattr(
+            func,
+            _LISTENER_ATTR,
+            {
+                "priority": int(priority),
+                "regex": compiled,
+                "regex_raw": regex,
+            },
+        )
+        return func
+
+    return decorator
+
+
+__all__ = [
+    "CONTINUE",
+    "STOP",
+    "AstrMessageEvent",
+    "ModuleContext",
+    "command",
+    "on_message",
+]

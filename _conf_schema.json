@@ -1,0 +1,128 @@
+{
+  "admin_bypass": {
+    "description": "框架管理员是否豁免门禁拦截（防止把自己锁在门外，但管理指令本身仍要求管理员权限）",
+    "type": "bool",
+    "default": true
+  },
+  "protect_builtin_commands": {
+    "description": "是否保护内置指令插件 builtin_commands 不被黑名单拦截（注意：内置指令若需在框架可用，还需在 WebUI 启用 builtin_commands）",
+    "type": "bool",
+    "default": true
+  },
+  "block_llm_when_blocked": {
+    "description": "当用户命中黑名单（或白名单模式下拦截全部非保护插件）时，是否同时阻断默认 LLM 回复",
+    "type": "bool",
+    "default": false
+  },
+  "enable_third_party_guard": {
+    "description": "是否启用对第三方插件的源头拦截（裁剪 handler、过滤 LLM 工具、拦截 SessionWaiter）",
+    "type": "bool",
+    "default": true
+  },
+  "module_error_reply": {
+    "description": "附属模块抛出异常时，是否向会话发送简短的错误提示",
+    "type": "bool",
+    "default": false
+  },
+  "brain": {
+    "description": "自研 LLM 大脑（复用内置 Agent 引擎执行工具，但人设与上下文由插件维护，不写 AstrBot 原生会话历史库）",
+    "type": "object",
+    "collapsed": true,
+    "items": {
+      "enable": {
+        "description": "启用自研大脑接管对话（开启后，被 @ 或唤醒前缀触发且未被指令消费的对话由本大脑处理）",
+        "type": "bool",
+        "default": false
+      },
+      "chat_provider_id": {
+        "description": "大脑使用的对话模型（下拉选择；留空则使用当前会话默认对话模型）",
+        "type": "string",
+        "default": "",
+        "_special": "select_provider"
+      },
+      "system_prompt": {
+        "description": "大脑核心人设提示词（完全由本插件维护，不拼接 AstrBot 原生 persona）",
+        "type": "text",
+        "default": "你是白纸姐姐的专属智能助手。性格温和、聪明、说话自然亲切，回答准确清晰。你可以使用提供的工具完成任务或查询、保存记忆，并在拿到工具结果后用自己的口吻自然地总结回复。"
+      },
+      "max_context_chars": {
+        "description": "单次请求注入的短期历史最大字符数（防止上下文过长）",
+        "type": "int",
+        "default": 8000
+      },
+      "turn_timeout": {
+        "description": "单次大脑生成或内部模型调用的超时时间（秒）",
+        "type": "int",
+        "default": 120
+      },
+      "wrap_plugin_commands": {
+        "description": "是否把当前作用域允许的第三方非管理员普通指令也尝试封装为工具（实验性，默认只收编标准 @llm_tool / MCP 工具）",
+        "type": "bool",
+        "default": false
+      }
+    }
+  },
+  "memory": {
+    "description": "记忆管理（插件自维护短期上下文 + 长期向量记忆库，通过临时片段注入不污染历史）",
+    "type": "object",
+    "collapsed": true,
+    "items": {
+      "enable_memory": {
+        "description": "是否启用独立短期记忆（关闭则不读写自研历史上下文）",
+        "type": "bool",
+        "default": true
+      },
+      "short_term_turns": {
+        "description": "短期上下文保留的最大对话轮数（1 轮 = 1 条用户消息 + 1 条助手回复）",
+        "type": "int",
+        "default": 20
+      },
+      "summary_trigger_turns": {
+        "description": "短期历史超过该轮数时，自动用 LLM 压缩较旧对话为滚动摘要（建议大于 short_term_turns）",
+        "type": "int",
+        "default": 40
+      },
+      "enable_long_term": {
+        "description": "是否启用长期记忆库（支持召回注入与大脑通过 save_memory 工具主动写入）",
+        "type": "bool",
+        "default": true
+      },
+      "embedding_provider_id": {
+        "description": "长期记忆向量化的嵌入模型（Embedding Provider）；留空自动选择或降级为关键词检索",
+        "type": "string",
+        "default": "",
+        "_special": "select_provider_embedding"
+      },
+      "memory_top_k": {
+        "description": "每次大脑请求最多召回注入的长期记忆条数",
+        "type": "int",
+        "default": 5
+      },
+      "max_inject_chars": {
+        "description": "单次注入长期记忆内容的最大字符数硬上限",
+        "type": "int",
+        "default": 1200
+      },
+      "shared_scope": {
+        "description": "长期记忆的共享范围",
+        "type": "string",
+        "default": "per_group",
+        "options": [
+          "per_session",
+          "per_group",
+          "global"
+        ],
+        "labels": [
+          "按会话 UMO 隔离",
+          "按群共享（同群共享，私聊独立）",
+          "全局共享（所有会话共用）"
+        ]
+      },
+      "auto_reflect": {
+        "description": "是否在对话积累后自动在后台调用模型反思提炼长期记忆（默认关闭以节省 token，可用 save_memory 工具或手动反思）",
+        "type": "bool",
+        "default": false
+      }
+    }
+  }
+}
