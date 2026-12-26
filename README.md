@@ -1,27 +1,201 @@
 # Paper Gate — 白纸门禁总控与统一大脑
 
-> **当前开发状态**：核心规则引擎 `GateEngine`、附属模块 SDK 与加载器主体已实现；自研大脑（方案 C）、第三方拦截层、主路由与 Web API 正在按里程碑推进中。完整开发计划见本地 `plans/`（不纳入 Git）。
+`paper_gate` 是一个面向 **AstrBot 4.30+** 的总控型门禁与统一 AI 大脑插件，适用于 **QQ 三方协议 SnowLuma**（OneBot v11 / `aiocqhttp` 适配器），同时兼容 **Telegram** 及其他 AstrBot 消息平台。
 
-## 定位
+## 一、核心能力
 
-1. **对内（附属模块纯总控）**：自研插件放在本插件的 `modules/` 下作为附属模块，由总控统一加载、按分群规则裁决与分发，不注册进 AstrBot 独立插件列表；通过 `ModuleContext` 共享大脑与统一记忆数据。
-2. **对外（第三方硬拦截）**：对市场上的第三方插件，在 handler 源头、LLM 工具集与 `SessionWaiter` 多层按分群/用户黑白名单拦截。
-3. **自持人设与记忆的统一大脑（方案 C）**：通过构造显式受控的 `ProviderRequest`（自带 `system_prompt`、自维护的短期上下文与 `conversation=None`）复用 AstrBot 原生 Agent 引擎执行工具循环，**不写 AstrBot 原生会话历史库、不拼接原生 persona**；长期记忆通过 `mark_as_temp()` 临时片段注入。
-4. **多平台兼容**：主力支持 QQ 三方协议 **SnowLuma**（OneBot v11 / `aiocqhttp`），兼容 **Telegram** 及其他 AstrBot 平台。
+1. **第三方插件硬门禁（源头拦截）**
+   - 在 AstrBot 查询 handler 时按会话/用户规则直接裁剪（被禁插件的 `CustomFilter` 和 handler 不会执行）。
+   - 双层工具过滤：同时覆盖 AstrBot 4.30 主 Agent 工具构建入口 `agent_capabilities.filter_tools` 与旧接口 `get_full_tool_set`（不修改全局工具的激活状态，只影响当前会话）。
+   - 拦截被禁插件的 `SessionWaiter` 多轮对话等待器（关闭并清理等待器，同时不阻断消息流向其他允许的插件）。
+   - 卸载或重载插件时，`terminate()` 会把所有运行时包装 100% 还原为原始函数引用。
+2. **附属模块统一总控（方案 A）**
+   - `modules/` 下放置你的自研 Python 模块（单文件或含 `__init__.py` 的子包）。它们**不会**出现在 AstrBot 的独立插件列表里，也不会向 `star_handlers_registry` 注册 handler。
+   - 由总控统一加载、按分群黑白名单和用户黑名单裁决后分发；支持热加载、卸载、重载、故障隔离与生命周期钩子（`on_load` / `on_unload`）。
+3. **自研 LLM 大脑（方案 C：复用原生 Agent 引擎，自持人设与记忆）**
+   - **不使用 AstrBot 原生 persona 与会话历史库**：大脑请求显式携带自研 `system_prompt`、自维护的短期历史 `contexts`，并设置 `conversation=None`（框架因此跳过原生 persona 注入与原生会话库写入）。
+   - **复用原生工具循环**：直接走 AstrBot 原生 Agent runtime，MCP 工具、第三方 `@llm_tool` 工具都能正常调用；工具返回结果由大脑用**统一人设**总结回复。
+   - **独立记忆库**：短期上下文（支持超阈值滚动摘要压缩）+ 长期 FAISS 向量记忆库（存在 `data/plugin_data/paper_gate/brain_memory/`，不碰框架数据库）。
+   - **干净记忆注入**：召回的长期记忆以 `mark_as_temp()` 临时片段注入，不写入持久化对话历史，也不破坏 system prompt 前缀缓存。内置 `paper_gate_save_memory` / `paper_gate_search_memory` 两个工具让模型自己记、自己查。
+4. **自带读空气附属模块 `air_reader`**
+   - 旁路记录群聊上下文缓冲（过滤机器人自己的消息防自回环、跳过 `/` 指令）。
+   - 采用「静默窗口攒批防抖 → 节奏门禁（最小间隔/小时配额/静默期）→ 小模型 `REPLY/SKIP` 判定 → 原生大脑生成插话并支持 `[不回]` 二次沉默」的四层机制。
+   - **安全默认**：安装后 `allowed_groups` 默认为空列表（只旁听记录、**绝不在任何群主动插话**），需管理员显式开启。
 
-## 目录结构
+## 二、目录结构
 
-- `main.py`：插件入口 `PaperGate`，生命周期、`/gate` 管理指令、总路由与 Web API 注册。
-- `gate_engine.py`：纯同步规则引擎与插件目标规范化。
-- `guards.py`：第三方插件运行时拦截包装（实现中）。
-- `module_loader.py`：附属模块扫描、加载、分发索引与热重载。
-- `sdk.py`：附属模块开发装饰器（`@command`、`@on_message`）与 `ModuleContext`。
-- `brain/`：自研大脑（受控请求构造、独立短期/长期记忆库、工具桥）。
-- `brain_api.py`：供外部自研插件获取大脑服务的公开入口。
-- `web_api.py`：REST Web API。
-- `modules/`：附属模块目录（示例 `echo_demo.py`、规划中的读空气模块 `air_reader.py`）。
-- `_conf_schema.json`：WebUI 基础门禁开关与大脑/记忆配置 Schema。
+- `main.py`：插件入口 `PaperGate`，生命周期、`/gate` 管理指令、总路由 handler、大脑钩子与 Web API 注册。
+- `gate_engine.py`：纯同步内存规则引擎 `GateEngine` 与插件来源解析。
+- `guards.py`：第三方插件运行时拦截包装（`install_guards` / `uninstall_guards`）。
+- `module_loader.py`：附属模块扫描、导入、热重载与指令索引。
+- `sdk.py`：附属模块开发 SDK（`@command`、`@on_message`、`ModuleContext`、`CONTINUE`、`STOP`）。
+- `brain/`：自研大脑包（`service.py` 受控请求与回合管理、`memory.py` 记忆库、`tools.py` 工具桥）。
+- `brain_api.py`：供外部自研 Star 插件获取大脑服务的公开入口 `get_brain_service()`。
+- `web_api.py`：REST Web API 处理类 `GateWebAPI`。
+- `modules/`：附属模块目录（`echo_demo.py` 示例、`air_reader.py` 读空气）。
+- `tests/`：自动化测试套件。
 
-## 与旧插件的关系
+## 三、`/gate` 管理指令（管理员指令均需框架管理员身份）
 
-本插件不依赖旧版 `paperwhite_console`，也不修改 AstrBot 核心源码。
+| 指令 | 功能 | 权限 |
+|---|---|---|
+| `/gate help` | 查看帮助与规则优先级说明 | 所有人 |
+| `/gate sid` | 查询发送者 ID（含跨平台精确写法 `平台:ID`）、群号、UMO 与当前生效作用域（内置 `/sid` 被关闭时也能用） | 所有人 |
+| `/gate list [群号]` | 查看当前/指定群/全局的规则与启用模块 | 管理员 |
+| `/gate mode <blacklist\|whitelist> [群号/global/UMO]` | 设置作用域黑白名单模式 | 管理员 |
+| `/gate allow <插件或模块名> [群号]` | 在目标作用域启用插件或附属模块 | 管理员 |
+| `/gate deny <插件或模块名> [群号]` | 在目标作用域禁用插件或附属模块（支持 `group_context`；门禁自身永不可禁） | 管理员 |
+| `/gate reset [群号/global]` | 重置指定群规则（传 `global` 才重置全局，防止私聊误操作） | 管理员 |
+| `/gate user <deny\|allow> <用户ID> [群号/global]` | 设置/解除用户黑名单（支持 `telegram:123` 平台前缀防撞号） | 管理员 |
+| `/gate modules` | 查看已加载与加载失败的附属模块列表 | 管理员 |
+| `/gate load <名称>` / `/gate unload <名称>` | 加载/卸载附属模块 | 管理员 |
+| `/gate reload [名称]` | 重载指定附属模块；不填则重载全部并扫描新模块 | 管理员 |
+| `/gate brain <on\|off>` | 开关自研大脑接管对话（同时保存到插件配置） | 管理员 |
+| `/gate memory <stats\|clear_short\|reflect>` | 查看记忆统计 / 清空当前会话短期历史 / 手动反思提炼长期记忆 | 管理员 |
+
+**规则匹配优先级与作用域参数说明：**
+- 优先级：`umo_rules`（精确会话 UMO）> `group_rules`（群号）> `global_rule`（全局）。
+- 子命令中的可选 `群号` 参数支持三种填法：
+  - 省略：群聊中默认当前群，私聊中默认全局；
+  - 填 `global`：强制操作全局规则；
+  - 填完整 UMO（如 `aiocqhttp:GroupMessage:123456`，或 `umo:...`）：设置精确的 UMO 规则（适合不同平台区分同名群号时使用）。
+
+**特殊内置项说明：**
+- `group_context` 指 AstrBot 内置的群聊上下文与主动回复功能（对应框架保留插件 `astrbot`）。在 `group_context` 被禁用时，门禁只拦截它的 `on_message`、`decorate_llm_req`、`after_message_sent` 三个处理逻辑，**保留** `handle_session_control_agent`（多轮会话等待器分发）和 `handle_empty_mention`（空 @ 引导），不会破坏多轮会话。
+- 门禁的 `protect_builtin_commands=True` 只表示不拦截内置指令插件 `builtin_commands`，不会替你在 WebUI 里开启它；如果它在插件管理里被停用了，请用 `/gate sid` 替代查询。
+
+## 四、自研大脑与记忆使用指南
+
+1. **前置条件**：在 AstrBot WebUI 的「服务提供商」中配置至少一个对话模型（LLM）。长期记忆向量检索建议额外配置一个 Embedding 模型；未配置 Embedding 时记忆库会自动降级为关键词/时间相关性检索，不会报错。
+2. **开启大脑**：在插件配置中把 `brain.enable` 设为开启，或在群里发 `/gate brain on`。
+   - 开启后，被 `@` 或带唤醒前缀的消息如果未被 `/gate` 或附属模块指令消费，将由 Paper Gate 的大脑接管：使用 `brain.system_prompt` 人设 + 自研短期记忆调用模型，并允许调用工具（第三方 `@llm_tool`、MCP、内置记忆工具）。
+   - 建议 AstrBot 的 Agent runtime 保持默认的 `astrbot`。
+3. **记忆范围（`memory.shared_scope`）**：
+   - `per_group`（默认）：同一群共享群长期记忆（不同成员也能聊到群里的共同记忆），私聊按发送者独立。全局 scope 的记忆对所有会话可见。
+   - `per_session`：按精确 UMO 隔离，不同会话互不召回。
+   - `global`：所有会话共用一套长期记忆。
+   - 短期对话上下文始终按 UMO 严格隔离，避免串话。
+4. **写入与反思**：模型可以在对话中主动调用 `paper_gate_save_memory` 工具记录重要事实；你也可以用 `/gate memory reflect` 手动让模型提炼当前会话近期内容写入长期记忆；或开启 `memory.auto_reflect`（每积累 6 轮自动后台反思）。
+
+## 五、读空气模块 `air_reader` 使用指南
+
+- 前提：先开启自研大脑（`/gate brain on`）并配置好对话模型。
+- **默认安全行为**：模块加载后只记录群聊缓冲，**不会在群里主动说话**（因为 `allowed_groups` 默认为空）。
+- **开启某个群的读空气**：在目标群以管理员身份发送 `/air_on`（对应别名也可直接用 `/gate allow air_reader` 管理门禁放行，但插话白名单由 `/air_on` 控制）。关闭用 `/air_off`。查看状态用 `/air_status`（任何人可看）。
+- 可以在 `data/plugin_data/paper_gate/modules/air_reader/module_config.json` 中调整参数（修改后在 WebUI 或群内用 `/gate reload air_reader` 热重载模块生效）：
+  - `quiet_seconds`（默认 6）：群聊静默多少秒后再做判定（避免每条消息都调模型）。
+  - `max_batch_size`（默认 12）：最多攒多少条新消息就触发一次判定。
+  - `min_reply_interval`（默认 60）：同一群两次 Bot 插话的最小间隔秒数。
+  - `max_replies_per_hour`（默认 15）：每群每小时最大插话次数。
+  - `allowed_groups`：允许插话的群号列表，也可设为 `["*"]` 对所有群开启（请谨慎）。
+
+## 六、附属模块开发指南
+
+在 `modules/` 下新建 `<模块名>.py`（例如 `modules/my_tool.py`），用**相对导入**引入 SDK（不要硬编码插件目录名）：
+
+```python
+from ..sdk import CONTINUE, STOP, ModuleContext, command, on_message
+
+META = {
+    "name": "my_tool",            # 必填：唯一标识（字母/数字/下划线/连字符），黑白名单里用这个名字控制
+    "display_name": "我的工具",
+    "version": "1.0.0",
+    "description": "示例附属模块",
+}
+
+
+# 可选：加载/卸载时执行（支持同步或 async）
+async def on_load(ctx: ModuleContext) -> None:
+    pass
+
+
+async def on_unload(ctx: ModuleContext) -> None:
+    pass
+
+
+@command("mycmd", alias={"我的指令"}, desc="示例指令", admin_only=False)
+async def my_cmd(ctx: ModuleContext, event, args: list[str]):
+    # args 全部是字符串；ctx.data_dir 为本模块专属数据目录（自动创建）
+    # ctx.load_config() / ctx.save_config(dict) 可读写本模块配置
+    text = " ".join(args) or "你好"
+    return f"[my_tool] {text}"  # 也可以 yield event.plain_result(...)
+
+
+@on_message(priority=0, regex=r"天气")
+async def on_weather(ctx: ModuleContext, event):
+    # 被动监听器：默认旁听性质。返回 None / CONTINUE 继续后续处理；返回文本/yield 结果会发送
+    return CONTINUE
+```
+
+### 在附属模块中使用统一大脑与记忆（`ctx.brain`）
+
+`ModuleContext` 上的 `ctx.brain` 指向总控 `BrainService`：
+- **触发带完整工具循环的大脑回复（推荐在模块里插话/接管时用）**：构造受控 `ProviderRequest` 并 `yield`（总控会透传给原生管道）：
+  ```python
+  req = ctx.brain.build_request(event, prompt="请结合群聊上下文回答这个问题", extra_system_prompt="额外风格要求")
+  yield req
+  ```
+- **后台直接获取文本回复（不走工具循环）**：适合分析、分类或读空气判断：
+  ```python
+  answer = await ctx.brain.chat(event, "把这段话总结成一句话：" + text, persist=False)
+  ```
+- **读写统一长期记忆**：
+  ```python
+  items = await ctx.brain.memory.search("用户喜欢什么", event=event, top_k=5)
+  await ctx.brain.memory.add("白纸姐姐喜欢茉莉花茶", event=event, source_name="白纸姐姐", importance=3)
+  ```
+
+### 外部独立自研 Star 插件接入
+
+如果你有一个独立安装在 `data/plugins/` 下的自研插件，想共享 Paper Gate 的长期记忆或大脑，可以直接 import 公开入口：
+
+```python
+from data.plugins.astrbot_plugin_paper_gate.brain_api import get_brain_service
+
+brain = get_brain_service()
+if brain is not None:
+    memories = await brain.memory.search("查询词", event=event)
+```
+
+返回 `None` 表示 Paper Gate 未加载或未初始化完成，做好 None 判断即可，不会抛异常。
+
+## 七、REST Web API
+
+所有接口已在 `PaperGate.__init__` 中通过 `context.register_web_api` 真实注册，前缀 `/paper_gate/...`，由 AstrBot Dashboard 统一完成登录鉴权（新接口路径 `/api/v1/plugins/extensions/paper_gate/...`，旧 `/api/plug/...` 兼容）。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/paper_gate/overview` | 概览（支持 query `group_id` / `umo` 预览生效规则；返回门禁配置、大脑开关、记忆统计、模块与第三方插件清单） |
+| GET | `/paper_gate/rules` | 获取完整门禁规则 JSON |
+| POST | `/paper_gate/rules/update` | 更新规则，body `{"action": "set_mode"\|"set_plugin"\|"reset_scope"\|"user_blacklist", ...}` |
+| POST | `/paper_gate/modules/control` | 模块控制，body `{"action": "load"\|"unload"\|"reload"\|"load_all", "module": "名称"}` |
+| GET | `/paper_gate/memory` | 查询长期记忆列表（query `scope`/`limit`）与指定 `umo` 的短期历史 |
+| POST | `/paper_gate/memory/update` | 记忆操作，body `{"action": "add"\|"delete"\|"clear_short"\|"reflect", ...}` |
+
+**响应信封：**
+- 成功（HTTP 200）：`{"status": "ok", "data": ..., "message": "..."}`
+- 参数或业务错误（HTTP 400）：`{"status": "error", "message": "具体原因", "data": null}`
+
+**PowerShell 调用示例（带登录 JWT）：**
+
+```powershell
+$login = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:6185/api/v1/auth/login" -ContentType "application/json" -Body '{"username":"你的用户名","password":"你的密码"}'
+$token = $login.data.token
+$headers = @{ Authorization = "Bearer $token" }
+Invoke-RestMethod -Uri "http://127.0.0.1:6185/api/v1/plugins/extensions/paper_gate/overview" -Headers $headers
+```
+
+## 八、跨平台说明（SnowLuma / Telegram）与已知边界
+
+- **SnowLuma 接入**：SnowLuma 作为 OneBot v11 协议端，在 AstrBot 中通过 OneBot v11（`aiocqhttp`）适配器接入。门禁与读空气不硬编码平台名，通用适配各平台事件。
+- **Telegram 特殊处理**：
+  - 群号常为负数（如 `-100123456789`），门禁内部统一按字符串处理，请放心使用 `/gate deny ... -100123456789`。
+  - 指令支持 `/gate_echo@你的机器人用户名` 后缀识别。
+  - 跨平台防止 QQ 数字 ID 与 Telegram 数字 ID 撞号：用户黑名单支持写 `telegram:123456` 或 `aiocqhttp:10001` 这种带平台前缀的形式（`/gate sid` 会同时显示这两种写法）。
+- **第三方插件后台守护任务边界（诚实说明）**：门禁拦截的是 AstrBot 的消息管道、工具调用与 `SessionWaiter`；如果某个第三方插件在启动时自己开了独立的后台轮询或定时发消息任务（不经过 AstrBot 消息分发），门禁无法阻止它后台自发运行，这类插件请配合 AstrBot WebUI 原生「停用插件」使用。
+- **MCP 与框架内置工具**：不属于特定第三方插件的工具（如 MCP 工具）默认保留在工具集中，受 AstrBot 原生 MCP 开关管理。
+
+## 九、回滚与故障恢复
+
+- **秒级软回滚**：在 WebUI 插件配置中把 `enable_third_party_guard` 关闭，第三方拦截立即透传；把 `brain.enable` 关闭，对话立即交还 AstrBot 原生 AI；卸载或清空读空气 `allowed_groups` 即可停止所有自动插话。
+- **彻底回滚**：禁用或卸载 `paper_gate` 插件时，`terminate()` 会自动执行 `uninstall_guards()` 把框架全部包装还原到原始函数引用，并卸载所有附属模块、取消大脑后台任务。门禁规则与记忆文件均存放在插件自己的 KV/数据目录中，**绝不会改动 AstrBot 原生会话数据库**。

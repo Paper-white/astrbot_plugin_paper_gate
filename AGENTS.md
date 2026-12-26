@@ -2,7 +2,7 @@
 
 本文件是 `astrbot_plugin_paper_gate` 插件仓库的最高开发约定，适用于所有参与本项目的开发者与 AI Agent。若其他说明文件与本文件冲突，**以本文件为准**（仓库外的 AstrBot 主仓库 `AGENTS.md` 约束主仓库本身，不覆盖本插件仓库）。
 
-> 框架基线：**AstrBot 4.30.5**（`metadata.yaml` 声明 `>=4.24.0,<5.0.0`，但方案 C 大脑依赖 4.30 的显式 `ProviderRequest` 语义，实测锁定在 4.30+；若不支持低版本，M4 时将下限调整为 `>=4.30.0` 并同步 README）。
+> 框架基线：**AstrBot 4.30+**（`metadata.yaml` 已声明 `astrbot_version: ">=4.30.0,<5.0.0"`，本机实测 4.30.5；方案 C 大脑依赖 4.30 的显式 `ProviderRequest` 语义）。
 > 架构方案：**方案 C —— 受控上下文复用原生 Agent 引擎 + 插件自持人设/记忆 + 四层第三方门禁 + 附属模块数据总线**。
 > 详细设计文档位于本地 `plans/`（`plans/` 被 `.gitignore` 忽略，绝不提交 Git）。
 
@@ -154,7 +154,7 @@ ProviderRequest(
   - 加入当前 `event` 绑定的内置记忆工具（`save_memory`、`search_memory`，继承 `FunctionTool` 覆写 `call(self, context, ...)` 返回 `str`；**每次构造请求新建绑定当前 event 的工具闭包，不在多轮/多群间共享携带 event 状态的实例**）。
   - 放入新建的 `ToolSet` 赋给 `req.func_tool`，**绝不修改全局 `tool.active` 状态**。
 - 来源识别与第三方指令包装：
-  - 第三方插件标准 `@llm_tool` 与 MCP 工具优先收编；`brain.wrap_plugin_commands`（默认 False）开启时再考虑包装普通指令 handler（MVP 预留配置项，保持默认关闭，避免把复杂交互指令错误工具化）。
+  - 第三方插件标准 `@llm_tool` 与 MCP 工具优先收编；`brain.wrap_plugin_commands`（默认 False）开启时，将当前作用域允许、非管理员限制的第三方普通 `CommandFilter` 指令包装为 `FunctionTool`（用对应 `CommandFilter.validate_and_convert_params` 解析参数并捕获该 filter 实例调用，避免跨插件同名指令串用）。
 
 ---
 
@@ -274,7 +274,7 @@ Set-Location $pluginDir
 
 - **只操作本插件仓库**（`.git` 在本目录）：**严禁**替外层 AstrBot 主仓库执行 `git add`/`commit`/`push`，严禁修改主仓库任何文件。
 - **`plans/` 永不入库**：提交前确认 `git status --short` 无 `plans/`、`git ls-files` 不含 `plans/`。不强制 `git add -f` 任何被忽略文件（`__pycache__`、`.pytest_tmp`、`.ruff_cache` 等）。
-- **Conventional Commits**：需要提交时用规范前缀（`feat:`、`fix:`、`docs:`、`test:`、`chore:`）。**除非用户明确要求 commit，否则保持工作区未提交状态供审阅**。
+- **Conventional Commits 与节点提交**：使用规范前缀（`feat:`、`fix:`、`docs:`、`test:`、`chore:`）。**用户已明确要求：在每个关键里程碑/节点完成且测试全绿后，主动保存工作区并做一次 Git 提交记录**（提交前必须确认 `pytest` 与 `ruff check` 通过，`plans/` 与缓存未被跟踪）。
 - **不提交临时产物**：不提交 `*_SUMMARY.md`、`REPORT.md`、临时脚本、测试依赖目录。
 - **同步文档**：新增正式模块或变更接口行为时，同步更新 `AGENTS.md` 与 `README.md`。
 - **严禁擅自重启 AstrBot 本体（最高优先级协作纪律）**：

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -374,3 +375,94 @@ class TestBrainServiceAndTools:
         assert search_tool is not None
         found = await search_tool.call(None, query="草莓蛋糕")
         assert "草莓蛋糕" in found
+
+    async def test_wrap_plugin_commands_and_auto_reflect(self, tmp_path: Path) -> None:
+        from astrbot.core.star.filter.command import CommandFilter
+        from astrbot.core.star.star import StarMetadata, star_map
+        from astrbot.core.star.star_handler import (
+            EventType,
+            StarHandlerMetadata,
+            star_handlers_registry,
+        )
+
+        mp = "data.plugins.dummy_cmd_plugin.main"
+        star_map[mp] = StarMetadata(name="dummy_cmd_plugin", module_path=mp)
+        called: list[str] = []
+
+        async def _cmd_handler(event, city: str = "北京"):
+            called.append(city)
+            return event.plain_result(f"{city}今天晴")
+
+        cf = CommandFilter("weather")
+        cf.handler_params = {"city": "北京"}
+        md = StarHandlerMetadata(
+            event_type=EventType.AdapterMessageEvent,
+            handler_full_name="dummy_cmd_plugin_weather",
+            handler_name="weather",
+            handler_module_path=mp,
+            handler=_cmd_handler,
+            event_filters=[cf],
+            desc="查询天气",
+        )
+        star_handlers_registry.append(md)
+        cfg = _default_cfg(brain={"wrap_plugin_commands": True})
+        master = FakeMaster(cfg, tools=[])
+        brain = BrainService(master, data_dir=tmp_path / "b")
+        master.brain = brain
+        try:
+            ev = FakeEvent("hi")
+            tools = brain.tools.collect_allowed_tools(ev)
+            wrapped_names = [
+                t.name for t in tools.tools if t.name.startswith("cmd_dummy")
+            ]
+            assert len(wrapped_names) >= 1
+            wt = tools.get_tool(wrapped_names[0])
+            # 从 guards ContextVar 提供事件上下文并执行工具
+            from data.plugins.astrbot_plugin_paper_gate import guards
+
+            token = guards._CURRENT_EVENT.set(ev)
+            try:
+                out = await wt.call(None, args="上海")
+            finally:
+                guards._CURRENT_EVENT.reset(token)
+            assert "上海" in out and "晴" in out
+            assert called == ["上海"]
+        finally:
+            star_handlers_registry.remove(md)
+            star_map.pop(mp, None)
+
+        # auto_reflect 测试：设为 True 后满 6 轮触发后台反思（用假 chat 返回 JSON）
+        cfg2 = _default_cfg(memory={"auto_reflect": True})
+        master2 = FakeMaster(cfg2)
+        brain2 = BrainService(master2, data_dir=tmp_path / "b2")
+        master2.brain = brain2
+        fake_p = FakeProvider(['[{"text": "用户喜欢夜跑"}]'])
+        brain2.resolve_chat_provider = lambda event=None, umo=None: _async_val(fake_p)
+        await brain2.memory.append_turn("u1", "我每天晚上去跑步", "真健康")
+        for _ in range(6):
+            t_id = _make_fake_pending(brain2, "u1")
+            ev2 = FakeEvent("我每天晚上去跑步")
+            ev2.set_extra("_paper_gate_brain_turn", t_id)
+            brain2._pending_turns[t_id]["last_text"] = "坚持夜跑很棒"
+            await brain2.finalize_turn(ev2)
+        await asyncio.sleep(0.1)
+        texts = [m["text"] for m in brain2.memory.list_memories()]
+        assert any("夜跑" in t for t in texts)
+        await brain2.close()
+
+
+async def _async_val(v: Any) -> Any:
+    return v
+
+
+def _make_fake_pending(brain: BrainService, umo: str) -> str:
+    import uuid
+
+    tid = uuid.uuid4().hex
+    brain._pending_turns[tid] = {
+        "umo": umo,
+        "user_prompt": "跑步",
+        "last_text": "",
+        "created_at": 0.0,
+    }
+    return tid

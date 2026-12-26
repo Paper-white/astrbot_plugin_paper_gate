@@ -11,7 +11,7 @@ from typing import Any
 
 from astrbot.core.agent.tool import FunctionTool, ToolSet
 
-from ..gate_engine import resolve_tool_target
+from ..gate_engine import resolve_handler_target, resolve_tool_target
 
 # 门禁自身的保护工具名（防止大脑通过工具绕过管理员限制去改门禁配置）
 _RESERVED_BRAIN_TOOL_NAMES = {"paper_gate_admin_override"}
@@ -103,6 +103,12 @@ class ToolBridge:
                 if self._allowed_target(event, target):
                     tool_set.add_tool(tool)
 
+        brain_cfg = (getattr(self.master, "config", {}) or {}).get("brain", {}) or {}
+        if bool(brain_cfg.get("wrap_plugin_commands", False)):
+            for wrapped in self._wrap_allowed_commands(event, tool_set):
+                if not tool_set.get_tool(wrapped.name):
+                    tool_set.add_tool(wrapped)
+
         memory_cfg = (getattr(self.master, "config", {}) or {}).get("memory", {})
         if bool(memory_cfg.get("enable_long_term", True)):
             memory = getattr(self.master, "brain", self.master)
@@ -110,6 +116,178 @@ class ToolBridge:
             if memory_store is not None:
                 tool_set.merge(self._build_memory_tools(event, memory_store))
         return tool_set
+
+    def _wrap_allowed_commands(
+        self, event: Any, existing: ToolSet
+    ) -> list[FunctionTool]:
+        """把当前作用域允许的第三方非管理员 CommandFilter 指令包装成工具。
+
+        跳过 paper_gate 自身、内置 builtin_commands（指令带权限保护复杂）、带管理员限制或
+        未解析出指令名的 handler。执行结果作为字符串返回给模型总结。
+        """
+        from astrbot.core.star.filter.command import CommandFilter
+        from astrbot.core.star.star_handler import EventType, star_handlers_registry
+
+        wrapped: list[FunctionTool] = []
+        try:
+            handlers = star_handlers_registry.get_handlers_by_event_type(
+                EventType.AdapterMessageEvent, only_activated=True
+            )
+        except Exception:
+            return wrapped
+
+        existing_names = {t.name for t in existing.tools}
+        for h in handlers:
+            target = resolve_handler_target(h)
+            # 自身、群上下文内置插件、框架内置指令、未识别来源不包装
+            if target in (None, "paper_gate", "group_context", "builtin_commands"):
+                continue
+            if not self._allowed_target(event, target):
+                continue
+            for ef in getattr(h, "event_filters", []):
+                if not isinstance(ef, CommandFilter):
+                    continue
+                cmd_name = str(getattr(ef, "command_name", "") or "").strip()
+                if not cmd_name or " " in cmd_name:
+                    continue
+                # 跳过显式声明管理员权限的指令
+                has_admin_filter = any(
+                    type(f).__name__ == "PermissionTypeFilter"
+                    for f in getattr(h, "event_filters", [])
+                )
+                if has_admin_filter:
+                    break
+                safe_tool_name = f"cmd_{target[:20]}_{cmd_name[:20]}".replace(
+                    "-", "_"
+                ).lower()
+                safe_tool_name = "".join(
+                    ch for ch in safe_tool_name if ch.isalnum() or ch == "_"
+                )
+                if not safe_tool_name or safe_tool_name in existing_names:
+                    continue
+                desc = (
+                    str(getattr(h, "desc", "") or "").strip()
+                    or f"执行插件指令 /{cmd_name}"
+                )
+                existing_names.add(safe_tool_name)
+                wrapped.append(
+                    self._make_command_tool(safe_tool_name, cmd_name, desc, h.handler)
+                )
+                break
+        return wrapped
+
+    def _make_command_tool(
+        self, tool_name: str, cmd_name: str, desc: str, raw_handler: Any
+    ) -> FunctionTool:
+        """构造一个以字符串参数 args 调用指令 handler 的工具。"""
+
+        async def _run_command(args: str = "") -> str:
+            ev = self._current_event_for_tool()
+            if ev is None:
+                # 若 guards 上下文外（例如后台），回退使用构造工具时捕获的事件引用
+                ev = captured_event
+
+            # 用 CommandFilter.validate_and_convert_params 解析参数为关键字字典
+            from astrbot.core.star.star_handler import EventType, star_handlers_registry
+
+            params: dict[str, Any] = {}
+            tokens = [t for t in str(args or "").split() if t]
+            found_cf = False
+            try:
+                for h in star_handlers_registry.get_handlers_by_event_type(
+                    EventType.AdapterMessageEvent, only_activated=False
+                ):
+                    for ef in h.event_filters:
+                        if (
+                            type(ef).__name__ == "CommandFilter"
+                            and str(getattr(ef, "command_name", "")) == cmd_name
+                        ):
+                            found_cf = True
+                            params = ef.validate_and_convert_params(
+                                tokens, ef.handler_params
+                            )
+                            break
+                    if found_cf:
+                        break
+            except ValueError as exc:
+                return f"指令 {cmd_name} 参数格式不正确: {exc}"
+            except Exception:
+                params = {}
+
+            try:
+                res = raw_handler(ev, **params)
+            except Exception as exc:
+                return f"工具 {cmd_name} 调用失败: {exc}"
+
+            import inspect
+
+            outputs: list[str] = []
+            try:
+                if inspect.isasyncgen(res):
+                    async for item in res:
+                        txt = self._extract_text(item)
+                        if txt:
+                            outputs.append(txt)
+                elif inspect.isawaitable(res):
+                    val = await res
+                    txt = self._extract_text(val)
+                    if txt:
+                        outputs.append(txt)
+                else:
+                    txt = self._extract_text(res)
+                    if txt:
+                        outputs.append(txt)
+            except Exception as exc:
+                return f"执行 {cmd_name} 时出错: {exc}"
+            return (
+                "\n".join(outputs)
+                if outputs
+                else f"指令 {cmd_name} 已执行（无文本返回）。"
+            )
+
+        captured_event = self._current_event_for_tool()
+
+        return _BoundMemoryTool(
+            name=tool_name,
+            description=f"调用第三方插件指令 /{cmd_name}。功能：{desc}。args 为该指令的参数字符串。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "args": {
+                        "type": "string",
+                        "description": "传给该指令的参数文本（可为空字符串）",
+                    }
+                },
+            },
+            callback=_run_command,
+            timeout=30.0,
+        )
+
+    def _current_event_for_tool(self) -> Any:
+        """从 guards 的 _CURRENT_EVENT 或上下文读取当前事件。"""
+        try:
+            from .. import guards
+
+            ev = guards._CURRENT_EVENT.get(None)
+            if ev is not None:
+                return ev
+        except Exception:
+            pass
+        ctx = getattr(self.master, "context", None)
+        return getattr(ctx, "_current_event", None) if ctx is not None else None
+
+    @staticmethod
+    def _extract_text(item: Any) -> str:
+        if item is None:
+            return ""
+        if isinstance(item, str):
+            return item
+        if hasattr(item, "get_plain_text"):
+            try:
+                return str(item.get_plain_text() or "")
+            except Exception:
+                return ""
+        return ""
 
     def _build_memory_tools(self, event: Any, memory_store: Any) -> ToolSet:
         """构建绑定当前 event 的 save_memory 与 search_memory 工具。"""

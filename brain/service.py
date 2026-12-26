@@ -55,6 +55,8 @@ class BrainService:
         self._pending_turns: dict[str, dict[str, Any]] = {}
         self._turn_lock = asyncio.Lock()
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._reflect_turn_counter: dict[str, int] = {}
+        self._reflect_sem = asyncio.Semaphore(2)
 
     def _default_memory_dir(self) -> Path:
         from astrbot.core.star.star_tools import StarTools
@@ -295,9 +297,23 @@ class BrainService:
             task = asyncio.create_task(self._compress_bg(umo))
             self._track_task(task)
         if self._memory_cfg().get("auto_reflect", False):
-            # 由外部周期/计数触发时再调用，此处不强制每轮反思
-            pass
+            cnt = self._reflect_turn_counter.get(umo, 0) + 1
+            self._reflect_turn_counter[umo] = cnt
+            # 每积累 6 轮对话在后台异步反思提炼一次（有限并发、失败不影响对话）
+            if cnt >= 6:
+                self._reflect_turn_counter[umo] = 0
+                task = asyncio.create_task(self._auto_reflect_bg(umo))
+                self._track_task(task)
         return reply
+
+    async def _auto_reflect_bg(self, umo: str) -> None:
+        """后台自动反思：限制并发避免多群同时打爆 LLM。"""
+        try:
+            async with self._reflect_sem:
+                sim_ev = _UMOEvent(umo)
+                await self.reflect_session(sim_ev, umo=umo)
+        except Exception as exc:
+            self.logger.debug("后台自动记忆反思跳过(%s): %s", umo, exc)
 
     def _track_task(self, task: asyncio.Task[Any]) -> None:
         self._background_tasks.add(task)
@@ -443,3 +459,26 @@ class BrainService:
             await asyncio.gather(*self._background_tasks, return_exceptions=True)
         self._background_tasks.clear()
         self._pending_turns.clear()
+
+
+class _UMOEvent:
+    """仅携带 UMO 与平台信息的轻量上下文事件（供后台自动反思解析 provider 与范围）。"""
+
+    def __init__(self, umo: str) -> None:
+        self.unified_msg_origin = umo
+        parts = umo.split(":", 2)
+        self._platform = parts[0] if parts else "unknown"
+        self._private = len(parts) > 1 and parts[1] == "FriendMessage"
+        self._group_id = parts[2] if len(parts) == 3 and not self._private else ""
+
+    def is_private_chat(self) -> bool:
+        return self._private
+
+    def get_group_id(self) -> str:
+        return self._group_id
+
+    def get_sender_id(self) -> str:
+        return self._group_id if self._private else ""
+
+    def get_platform_name(self) -> str:
+        return self._platform
