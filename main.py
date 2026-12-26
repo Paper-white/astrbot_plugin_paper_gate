@@ -1,38 +1,837 @@
-"""Paper Gate — master controller plugin entry point (skeleton).
+"""Paper Gate — 白纸门禁总控与统一大脑插件入口。
 
-Implementation status: initialized skeleton only.
-Follow the plans in the local `plans/` folder (not tracked by Git) to implement.
+架构要点（方案 C，详见 AGENTS.md 与本地 plans/）：
+- 对内附属模块由总控统一裁决分发，不进入 star_handlers_registry；
+- 对第三方插件在 handler 源头、LLM 工具与 SessionWaiter 四层硬拦截；
+- 自研大脑通过显式 ProviderRequest（自带人设、自维护历史、conversation=None）复用原生
+  Agent runtime 执行工具循环，不写 AstrBot 原生会话历史库，记忆通过 mark_as_temp 注入。
 """
 
-from astrbot.api.star import Context, Star
+from __future__ import annotations
 
-PLUGIN_NAME = "paper_gate"
+import asyncio
+import inspect
+import traceback
+from collections.abc import AsyncGenerator, AsyncIterator
+from pathlib import Path
+from typing import Any
+
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.star import Context, Star
+from astrbot.core.provider.entities import ProviderRequest
+
+from . import brain_api
+from .brain import BrainService
+from .gate_engine import PLUGIN_NAME, GateEngine
+from .guards import install_guards, uninstall_guards
+from .module_loader import ModuleLoader
+from .sdk import CONTINUE, STOP
+from .web_api import GateWebAPI
+
+
+# /gate 管理指令组（模块级空类 + 类外注册子命令，避免 permission_type 装饰器顺序坑）
+@filter.command_group("gate")
+class GateGroup:
+    """门禁管理指令组。"""
+
+
+def _s(val: Any) -> str:
+    """安全把可能为 int 的参数转为去空白字符串（兼容 CommandFilter 纯数字转 int 的行为）。"""
+    return "" if val is None else str(val).strip()
+
+
+async def _collect_command_output(
+    handler: Any, ctx: Any, event: Any, args: list[str]
+) -> AsyncIterator[Any]:
+    """宽容调用附属模块指令 handler（支持协程或异步生成器），逐个产出其返回值。"""
+    result = handler(ctx, event, args)
+    if inspect.isasyncgen(result):
+        async for item in result:
+            yield item
+    else:
+        value = await result if inspect.isawaitable(result) else result
+        if value is not None:
+            yield value
+
+
+async def _collect_listener_output(
+    handler: Any, ctx: Any, event: Any
+) -> AsyncIterator[Any]:
+    """宽容调用附属模块被动监听器（支持协程或异步生成器）。"""
+    result = handler(ctx, event)
+    if inspect.isasyncgen(result):
+        async for item in result:
+            yield item
+    else:
+        value = await result if inspect.isawaitable(result) else result
+        if value is not None:
+            yield value
 
 
 class PaperGate(Star):
-    """Master gatekeeper Star.
-
-    Subclassing `Star` auto-registers metadata via `__init_subclass__`;
-    no deprecated `@register` decorator is needed.
-    """
+    """Paper Gate 总控插件。"""
 
     def __init__(self, context: Context, config: dict | None = None) -> None:
         super().__init__(context)
-        self.config = config or {}
+        self.config: Any = config if config is not None else {}
+        self.engine = GateEngine()
+        self._rule_lock = asyncio.Lock()
 
-        # TODO(step-2/4/5): initialize engine, module loader and patches.
-        # self.engine = ...
-        # self.loader = ...
-        # Register Web APIs in __init__ via context.register_web_api(...).
+        self.loader = ModuleLoader(
+            Path(__file__).resolve().parent,
+            star_instance=self,
+            logger=self.logger,
+        )
+        self.brain = BrainService(self, logger=self.logger)
+        self.web_api = GateWebAPI(self)
+
+        self.context.register_web_api(
+            "/paper_gate/overview",
+            self.web_api.overview,
+            ["GET"],
+            "获取门禁、大脑与附属模块运行概览",
+        )
+        self.context.register_web_api(
+            "/paper_gate/rules",
+            self.web_api.rules,
+            ["GET"],
+            "获取完整门禁规则",
+        )
+        self.context.register_web_api(
+            "/paper_gate/rules/update",
+            self.web_api.update_rules,
+            ["POST"],
+            "更新门禁规则",
+        )
+        self.context.register_web_api(
+            "/paper_gate/modules/control",
+            self.web_api.control_module,
+            ["POST"],
+            "控制附属模块加载/卸载/重载",
+        )
+        self.context.register_web_api(
+            "/paper_gate/memory",
+            self.web_api.get_memory,
+            ["GET"],
+            "查询长期记忆与短期历史",
+        )
+        self.context.register_web_api(
+            "/paper_gate/memory/update",
+            self.web_api.update_memory,
+            ["POST"],
+            "添加/删除记忆、清空短期记忆或触发反思",
+        )
+
+    def _guard_flags(self) -> dict[str, Any]:
+        """提供给 guards 层的动态开关读取回调。"""
+        cfg = self.config
+        return {
+            "admin_bypass": bool(cfg.get("admin_bypass", True)),
+            "protect_builtin_commands": bool(cfg.get("protect_builtin_commands", True)),
+            "block_llm_when_blocked": bool(cfg.get("block_llm_when_blocked", False)),
+            "enable_third_party_guard": bool(cfg.get("enable_third_party_guard", True)),
+        }
+
+    async def save_rules(self) -> None:
+        """将当前内存规则持久化到 AstrBot 原生 KV。"""
+        await self.put_kv_data("gate_rules", self.engine.to_dict())
 
     async def initialize(self) -> None:
-        """Load persisted rules and modules, then install interception hooks.
-
-        TODO(step-4/5): load rules from storage, load modules/ and install guards.
-        """
+        """插件初始化：读 KV 规则、加载记忆与模块、安装拦截包装并发布大脑服务。"""
+        # 确保直接实例化测试或特殊加载场景下 plugin_id 已设置以便 KV 使用
+        if not getattr(self, "plugin_id", None):
+            self.plugin_id = "paper-white/paper_gate"
+        doc = await self.get_kv_data("gate_rules", default=None)
+        self.engine.load(doc or {})
+        await self.loader.load_all()
+        install_guards(self.engine, self._guard_flags)
+        brain_api._set_brain_service(self.brain)
+        self.logger.info(
+            "Paper Gate 初始化完成：已加载附属模块 %d 个，失败 %d 个。",
+            len(self.loader.modules),
+            len(self.loader.failed_modules),
+        )
 
     async def terminate(self) -> None:
-        """Restore all monkey patches and unload attached modules cleanly.
+        """插件卸载：首先还原全部 monkey patch，再卸载模块与关闭大脑。"""
+        # 先还原外部包装，即便后续模块卸载报错也绝不残留框架 patch
+        uninstall_guards()
+        brain_api._set_brain_service(None)
+        try:
+            await self.loader.unload_all()
+        except Exception as exc:
+            self.logger.error(
+                "卸载附属模块时发生异常: %s\n%s", exc, traceback.format_exc()
+            )
+        try:
+            await self.brain.close()
+        except Exception as exc:
+            self.logger.warning("关闭大脑后台任务异常: %s", exc)
 
-        TODO(step-5/6): uninstall hooks and clear registered module state.
+    # ------------------------------------------------------------------
+    # LLM 钩子：只对带大脑回合标记的事件生效（保护 paper_gate 永不被 guards 裁掉）
+    # ------------------------------------------------------------------
+    @filter.on_llm_request(priority=-100)
+    async def brain_llm_request_hook(
+        self, event: AstrMessageEvent, req: ProviderRequest
+    ) -> None:
+        await self.brain.on_llm_request(event, req)
+
+    @filter.on_llm_response(priority=0)
+    async def brain_llm_response_hook(
+        self, event: AstrMessageEvent, response: Any
+    ) -> None:
+        self.brain.on_llm_response(event, response)
+
+    # ------------------------------------------------------------------
+    # 总路由 handler：附属模块指令、被动监听器与大脑接管统一入口
+    # ------------------------------------------------------------------
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=10000)
+    async def route_messages(
+        self, event: AstrMessageEvent
+    ) -> AsyncGenerator[Any, None]:
+        """总控消息路由。"""
+        text = str(getattr(event, "message_str", "") or "").strip()
+
+        # 1. /gate 管理指令让路给原生 command_group 子命令处理
+        if self._is_gate_admin_text(text):
+            return
+
+        # 2. 用户黑名单且开启阻断默认 LLM 时静默终止
+        if self.config.get(
+            "block_llm_when_blocked", False
+        ) and self.engine.is_user_blacklisted(event):
+            event.should_call_llm(True)
+            event.stop_event()
+            return
+
+        # 3. 附属模块指令匹配
+        parts = text.split()
+        if parts:
+            raw_token = parts[0]
+            cmd_token = raw_token.split("@", 1)[0].lower()
+            hit = self.loader.find_command(cmd_token)
+            if hit is not None:
+                consumed = False
+                async for out in self._dispatch_module_command(
+                    event, hit[0], hit[1], parts[1:]
+                ):
+                    consumed = True
+                    yield out
+                    if event.is_stopped():
+                        break
+                if consumed and event.is_stopped():
+                    return
+
+        # 4. 若尚未被终止，运行当前作用域允许模块的被动监听器
+        if not event.is_stopped():
+            stopped_by_listener = False
+            async for out in self._dispatch_listeners(event):
+                stopped_by_listener = True
+                yield out
+                if event.is_stopped():
+                    break
+            if stopped_by_listener and event.is_stopped():
+                return
+
+        # 5. 自研大脑接管（被 @ 或唤醒前缀触发且未被其他处理器消费）
+        if (
+            self.brain.is_enabled()
+            and not event.is_stopped()
+            and getattr(event, "is_at_or_wake_command", False)
+            and self.engine.is_plugin_allowed(event, PLUGIN_NAME)
+        ):
+            images = await self._extract_images(event)
+            req = self.brain.build_request(event, image_urls=images)
+            fallback = ""
+            try:
+                yield req
+                # 原生 Agent 执行完成后，从 event 当前结果兜底读取文本（若 on_llm_response 未记录）
+                res = event.get_result()
+                if res is not None and hasattr(res, "get_plain_text"):
+                    try:
+                        fallback = res.get_plain_text() or ""
+                    except Exception:
+                        fallback = ""
+            finally:
+                reply = await self.brain.finalize_turn(event, fallback_text=fallback)
+                # 若最终回复是静默标记且管道未发送任何内容，强制阻止原生 LLM 补答
+                if not reply:
+                    event.should_call_llm(True)
+            event.stop_event()
+
+    @staticmethod
+    def _is_gate_admin_text(text: str) -> bool:
+        if not text:
+            return False
+        first = text.split(None, 1)[0].split("@", 1)[0].lower()
+        return first == "gate"
+
+    async def _extract_images(self, event: Any) -> list[str]:
+        """提取消息中的图片路径/URL 传给大脑（兼容 SnowLuma/OneBot 与 Telegram）。"""
+        urls: list[str] = []
+        try:
+            from astrbot.api.message_components import Image
+
+            for comp in event.get_messages():
+                if isinstance(comp, Image):
+                    try:
+                        path = await comp.convert_to_file_path()
+                        urls.append(path)
+                    except Exception:
+                        raw = getattr(comp, "url", None) or getattr(comp, "file", None)
+                        if raw:
+                            urls.append(str(raw))
+        except Exception:
+            pass
+        return urls
+
+    async def _dispatch_module_command(
+        self, event: Any, mod: Any, cmd: dict[str, Any], args: list[str]
+    ) -> AsyncGenerator[Any, None]:
+        """执行附属模块指令并按门禁/权限/返回值约定发送与终止。"""
+        mod_allowed = self.engine.is_plugin_allowed(
+            event,
+            mod.name,
+            admin_bypass=self.config.get("admin_bypass", True),
+            protect_builtin_commands=self.config.get("protect_builtin_commands", True),
+        )
+        if not mod_allowed:
+            return
+
+        if cmd.get("admin_only") and not event.is_admin():
+            yield event.plain_result("❌ 该指令仅限框架管理员使用")
+            event.stop_event()
+            return
+
+        ctx = self.loader._build_context(mod.name)
+        module_error_reply = bool(self.config.get("module_error_reply", False))
+        try:
+            continue_propagation = False
+            produced_reply = False
+            async for item in _collect_command_output(cmd["handler"], ctx, event, args):
+                if item == CONTINUE:
+                    continue_propagation = True
+                    continue
+                if item == STOP:
+                    event.stop_event()
+                    return
+                if item is None:
+                    continue
+                res = self._coerce_result(event, item)
+                if res is not None:
+                    produced_reply = True
+                    yield res
+                    if event.is_stopped():
+                        return
+                    # 指令默认消费事件：先 yield 让管道发出回复，随后 stop_event
+                    if not continue_propagation:
+                        event.stop_event()
+            if continue_propagation and not produced_reply:
+                return
+            if not continue_propagation and not event.is_stopped():
+                # 指令未显式返回 CONTINUE 且执行完未停止 -> 消费该指令，避免流入 LLM 闲聊
+                event.stop_event()
+        except Exception as exc:
+            self.logger.error(
+                "附属模块 %s 指令 %s 执行异常: %s\n%s",
+                mod.name,
+                cmd["name"],
+                exc,
+                traceback.format_exc(),
+            )
+            if module_error_reply and not event.is_stopped():
+                yield event.plain_result(f"⚠️ 模块 {mod.name} 执行出错: {exc}")
+                event.stop_event()
+
+    async def _dispatch_listeners(self, event: Any) -> AsyncGenerator[Any, None]:
+        """按优先级运行当前作用域启用的被动监听器（默认旁听不阻断）。"""
+        admin_bypass = self.config.get("admin_bypass", True)
+        protect_builtin = self.config.get("protect_builtin_commands", True)
+        module_error_reply = bool(self.config.get("module_error_reply", False))
+
+        # 汇总所有启用的监听器并按 priority 降序排列
+        candidates: list[tuple[int, Any, dict[str, Any]]] = []
+        for mod_name, mod in self.loader.modules.items():
+            if not self.engine.is_plugin_allowed(
+                event,
+                mod.name,
+                admin_bypass=admin_bypass,
+                protect_builtin_commands=protect_builtin,
+            ):
+                continue
+            for lis in mod.listeners:
+                candidates.append((lis["priority"], mod, lis))
+        candidates.sort(key=lambda item: -item[0])
+
+        for _, mod, lis in candidates:
+            regex = lis.get("regex")
+            text = str(getattr(event, "message_str", "") or "")
+            if regex is not None and not regex.search(text):
+                continue
+            ctx = self.loader._build_context(mod.name)
+            try:
+                async for item in _collect_listener_output(lis["handler"], ctx, event):
+                    if item == CONTINUE or item is None:
+                        continue
+                    if item == STOP:
+                        event.stop_event()
+                        return
+                    if isinstance(item, ProviderRequest):
+                        # 附属模块（如读空气）主动发起的大脑请求：交由原生管道执行
+                        req = self._adopt_module_brain_request(event, mod.name, item)
+                        yield req
+                        await self.brain.finalize_turn(event, fallback_text="")
+                        # 模块主动请求大脑回复属于已插话，阻止其他第三方重复抢答
+                        event.stop_event()
+                        return
+                    res = self._coerce_result(event, item)
+                    if res is not None:
+                        yield res
+                        if event.is_stopped():
+                            return
+            except Exception as exc:
+                self.logger.error(
+                    "附属模块 %s 被动监听异常: %s\n%s",
+                    mod.name,
+                    exc,
+                    traceback.format_exc(),
+                )
+                if module_error_reply and not event.is_stopped():
+                    yield event.plain_result(f"⚠️ 模块 {mod.name} 监听异常: {exc}")
+
+    def _adopt_module_brain_request(
+        self, event: Any, module_name: str, raw_req: ProviderRequest
+    ) -> ProviderRequest:
+        """把附属模块自建的 ProviderRequest 升级为带自研人设/记忆标记的大脑请求。"""
+        extra_sys = str(getattr(raw_req, "system_prompt", "") or "")
+        prompt = str(getattr(raw_req, "prompt", "") or "")
+        # 若模块没有通过 ctx.brain.build_request 而是自建了请求，补齐 conversation=None 与自研历史
+        built = self.brain.build_request(
+            event,
+            prompt=prompt,
+            extra_system_prompt=extra_sys,
+            image_urls=list(getattr(raw_req, "image_urls", []) or []),
+            model=getattr(raw_req, "model", None),
+        )
+        if getattr(raw_req, "func_tool", None):
+            built.func_tool = raw_req.func_tool
+        self.logger.debug("附属模块 %s 触发了大脑回合", module_name)
+        return built
+
+    @staticmethod
+    def _coerce_result(event: Any, item: Any) -> Any | None:
+        """把模块返回的 str 转为 MessageEventResult，其余原样返回。"""
+        if isinstance(item, str):
+            return event.plain_result(item) if item.strip() else None
+        return item
+
+    # ------------------------------------------------------------------
+    # /gate 子命令统一辅助方法（方便单测直接绑定 self 调用）
+    # ------------------------------------------------------------------
+    def _admin_check(self, event: Any) -> bool:
+        return bool(event.is_admin())
+
+    async def _save_and_lock(self, mutate: Any) -> None:
+        async with self._rule_lock:
+            mutate()
+            await self.save_rules()
+
+    def _resolve_target_scope(
+        self, event: Any, group_id_raw: Any
+    ) -> tuple[str, str | None, str]:
+        """根据可选 group_id 参数推断作用域 (scope_type, scope_id, 描述文案)。
+
+        约定：
+        - group_id 传 "global" -> global 全局规则
+        - group_id 以 "umo:" 开头（或含两个冒号形如 aiocqhttp:GroupMessage:...）-> umo 精确规则
+        - group_id 非空 -> group 指定群规则
+        - group_id 省略：群聊默认当前群；私聊默认 global（返回描述说明）
         """
+        gid_str = _s(group_id_raw)
+        if gid_str.lower() == "global":
+            return "global", None, "全局"
+        if gid_str.lower().startswith("umo:"):
+            umo_id = gid_str[4:].strip()
+            return "umo", umo_id, f"会话({umo_id})"
+        if gid_str.count(":") >= 2 and not gid_str.isdigit():
+            return "umo", gid_str, f"会话({gid_str})"
+        if gid_str:
+            return "group", gid_str, f"群({gid_str})"
+        if not event.is_private_chat() and _s(event.get_group_id()):
+            cur = _s(event.get_group_id())
+            return "group", cur, f"当前群({cur})"
+        return "global", None, "全局（私聊未指定群号）"
+
+
+# ======================================================================
+# /gate 子命令注册（全部在 GateGroup 类定义外部注册，严禁叠加 permission_type）
+# ======================================================================
+@GateGroup.command("help", desc="显示门禁与大脑使用帮助")
+async def gate_help(self: PaperGate, event: AstrMessageEvent):
+    text = (
+        "【Paper Gate 白纸门禁总控】\n"
+        "规则优先级：UMO 精确规则 > 群规则 > 全局规则。\n"
+        "普通用户可用：/gate help、/gate sid（查你的 ID 与群号/UMO，内置 sid 被关也能用）。\n"
+        "管理员常用命令（目标参数省略时默认当前群；传 global 表示全局；传完整 UMO 或 umo:... 表示精确会话）：\n"
+        "  /gate list [群号] —— 查看当前或指定作用域规则\n"
+        "  /gate mode <blacklist|whitelist> [群号/global/UMO] —— 设置黑白名单模式\n"
+        "  /gate allow <插件或模块名> [群号] —— 启用插件/附属模块\n"
+        "  /gate deny <插件或模块名> [群号] —— 禁用插件/附属模块（支持 group_context）\n"
+        "  /gate reset [群号/global] —— 重置指定群或全局规则\n"
+        "  /gate user <deny|allow> <QQ或用户ID> [群号/global] —— 设置用户黑名单\n"
+        "  /gate modules —— 查看附属模块列表与加载失败信息\n"
+        "  /gate load|unload|reload [模块名] —— 管理附属模块（reload 不带参数重载全部）\n"
+        "  /gate brain <on|off> —— 开关自研大脑对话接管\n"
+        "  /gate memory <stats|clear_short|reflect> —— 管理记忆库"
+    )
+    yield event.plain_result(text)
+    event.stop_event()
+
+
+@GateGroup.command("sid", desc="查询发送者 ID、群号与 UMO")
+async def gate_sid(self: PaperGate, event: AstrMessageEvent):
+    platform = str(event.get_platform_name())
+    uid = _s(event.get_sender_id())
+    gid = _s(event.get_group_id()) if not event.is_private_chat() else ""
+    scope_label, _ = self.engine.get_effective_rule(event)
+    text = (
+        f"发送者 ID：{uid}（跨平台精确写法 {platform}:{uid}）\n"
+        f"昵称：{event.get_sender_name()}\n"
+        f"群号：{gid if gid else '私聊（非群聊）'}\n"
+        f"平台：{platform}\n"
+        f"UMO：{event.unified_msg_origin}\n"
+        f"当前生效规则作用域：{scope_label}\n"
+        f"是否框架管理员：{'是' if event.is_admin() else '否'}"
+    )
+    yield event.plain_result(text)
+    event.stop_event()
+
+
+@GateGroup.command("list", desc="查看门禁规则")
+async def gate_list(self: PaperGate, event: AstrMessageEvent, group_id: str = ""):
+    if not self._admin_check(event):
+        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+        event.stop_event()
+        return
+    st, sid, desc_label = self._resolve_target_scope(event, group_id)
+    doc = self.engine.to_dict()
+    if st == "global":
+        rule = doc["global_rule"]
+    elif st == "group":
+        rule = doc["group_rules"].get(
+            sid or "", {"mode": "blacklist(默认)", "plugins": []}
+        )
+    else:
+        rule = doc["umo_rules"].get(
+            sid or "", {"mode": "blacklist(默认)", "plugins": []}
+        )
+    enabled_modules = [
+        m["name"]
+        for m in self.loader.list_modules_info()
+        if self.engine.is_plugin_allowed(event, m["name"], admin_bypass=False)
+    ]
+    text = (
+        f"【门禁规则 — {desc_label}】\n"
+        f"模式：{rule.get('mode')}\n"
+        f"名单：{', '.join(rule.get('plugins', [])) or '（空）'}\n"
+        f"当前启用的附属模块：{', '.join(enabled_modules) or '（无）'}\n"
+        f"全局用户黑名单：{', '.join(doc['user_blacklist_global']) or '（无）'}"
+    )
+    yield event.plain_result(text)
+    event.stop_event()
+
+
+@GateGroup.command("mode", desc="设置黑白名单模式")
+async def gate_mode(
+    self: PaperGate, event: AstrMessageEvent, mode: str = "", group_id: str = ""
+):
+    if not self._admin_check(event):
+        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+        event.stop_event()
+        return
+    mode_clean = _s(mode).lower()
+    if mode_clean not in ("blacklist", "whitelist"):
+        yield event.plain_result(
+            "⚠️ 用法：/gate mode <blacklist|whitelist> [群号/global/UMO]"
+        )
+        event.stop_event()
+        return
+    st, sid, desc_label = self._resolve_target_scope(event, group_id)
+    try:
+        async with self._rule_lock:
+            self.engine.set_mode(st, sid, mode_clean)
+            await self.save_rules()
+        label = (
+            "黑名单（默认全放，只禁名单内）"
+            if mode_clean == "blacklist"
+            else "白名单（默认全禁，只放名单内）"
+        )
+        msg = f"✅ 已将 {desc_label} 设为{label}"
+    except ValueError as exc:
+        msg = f"⚠️ 设置失败：{exc}"
+    yield event.plain_result(msg)
+    event.stop_event()
+
+
+async def _set_plugin_rule(
+    gate: PaperGate,
+    event: AstrMessageEvent,
+    plugin_name: Any,
+    group_id: Any,
+    allowed: bool,
+) -> str:
+    pname = _s(plugin_name)
+    if not pname:
+        return "⚠️ 请提供插件或附属模块名称"
+    resolved = gate.loader.resolve_module_target(pname)
+    st, sid, desc_label = gate._resolve_target_scope(event, group_id)
+    try:
+        async with gate._rule_lock:
+            gate.engine.set_plugin_allowed(st, sid, resolved, allowed)
+            await gate.save_rules()
+        action_label = "已启用" if allowed else "已禁用"
+        return f"✅ 已在 {desc_label} {action_label} `{resolved}`（原名 {pname}）"
+    except ValueError as exc:
+        return f"⚠️ 操作失败：{exc}"
+
+
+@GateGroup.command("allow", desc="在指定作用域启用插件或附属模块")
+async def gate_allow(
+    self: PaperGate, event: AstrMessageEvent, plugin_name: str = "", group_id: str = ""
+):
+    if not self._admin_check(event):
+        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+        event.stop_event()
+        return
+    msg = await _set_plugin_rule(self, event, plugin_name, group_id, True)
+    yield event.plain_result(msg)
+    event.stop_event()
+
+
+@GateGroup.command("deny", desc="在指定作用域禁用插件或附属模块")
+async def gate_deny(
+    self: PaperGate, event: AstrMessageEvent, plugin_name: str = "", group_id: str = ""
+):
+    if not self._admin_check(event):
+        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+        event.stop_event()
+        return
+    msg = await _set_plugin_rule(self, event, plugin_name, group_id, False)
+    yield event.plain_result(msg)
+    event.stop_event()
+
+
+@GateGroup.command("reset", desc="重置指定群或全局门禁规则")
+async def gate_reset(self: PaperGate, event: AstrMessageEvent, group_id: str = ""):
+    if not self._admin_check(event):
+        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+        event.stop_event()
+        return
+    # 私聊未指定群号时防误清全局，要求显式传 global
+    gid_str = _s(group_id)
+    if event.is_private_chat() and not gid_str:
+        yield event.plain_result(
+            "⚠️ 私聊中执行 reset 请明确指定群号，或传 global 确认重置全局规则。"
+        )
+        event.stop_event()
+        return
+    st, sid, desc_label = self._resolve_target_scope(event, group_id)
+    async with self._rule_lock:
+        self.engine.reset_scope(st, sid)
+        await self.save_rules()
+    yield event.plain_result(
+        f"✅ 已重置 {desc_label} 的作用域规则（用户黑名单保持不变）"
+    )
+    event.stop_event()
+
+
+@GateGroup.command("user", desc="设置用户黑名单（deny/allow）")
+async def gate_user(
+    self: PaperGate,
+    event: AstrMessageEvent,
+    action: str = "",
+    user_id: str = "",
+    group_id: str = "",
+):
+    if not self._admin_check(event):
+        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+        event.stop_event()
+        return
+    act = _s(action).lower()
+    uid = _s(user_id)
+    if act not in ("deny", "allow") or not uid:
+        yield event.plain_result(
+            "⚠️ 用法：/gate user <deny|allow> <用户ID> [群号/global]，跨平台可加平台前缀如 telegram:123"
+        )
+        event.stop_event()
+        return
+    scope_str = _s(group_id).lower()
+    if scope_str == "global":
+        gid_target = None
+        label = "全局"
+    elif scope_str:
+        gid_target = _s(group_id)
+        label = f"群({gid_target})"
+    elif not event.is_private_chat():
+        gid_target = _s(event.get_group_id())
+        label = f"当前群({gid_target})"
+    else:
+        gid_target = None
+        label = "全局（私聊默认）"
+    try:
+        async with self._rule_lock:
+            self.engine.set_user_blacklisted(uid, gid_target, act == "deny")
+            await self.save_rules()
+        word = "加入" if act == "deny" else "移出"
+        msg = f"✅ 已将用户 {uid} {word} {label}黑名单"
+    except ValueError as exc:
+        msg = f"⚠️ 操作失败：{exc}"
+    yield event.plain_result(msg)
+    event.stop_event()
+
+
+@GateGroup.command("modules", desc="列出附属模块加载状态")
+async def gate_modules(self: PaperGate, event: AstrMessageEvent):
+    if not self._admin_check(event):
+        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+        event.stop_event()
+        return
+    infos = self.loader.list_modules_info()
+    lines = [f"已加载附属模块（{len(infos)}）："]
+    for info in infos:
+        cmds = ", ".join(c["name"] for c in info["commands"]) or "无指令"
+        lines.append(
+            f"- {info['name']} v{info['version']}（指令: {cmds}，监听器: {info['listener_count']}）"
+        )
+    if self.loader.failed_modules:
+        lines.append("加载失败模块：")
+        for k, err in self.loader.failed_modules.items():
+            lines.append(f"- {k}: {err}")
+    yield event.plain_result("\n".join(lines))
+    event.stop_event()
+
+
+@GateGroup.command("load", desc="加载指定附属模块")
+async def gate_load(self: PaperGate, event: AstrMessageEvent, module_name: str = ""):
+    if not self._admin_check(event):
+        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+        event.stop_event()
+        return
+    try:
+        mod = await self.loader.load_module(_s(module_name))
+        msg = f"✅ 已加载附属模块 {mod.name} (v{mod.version})"
+    except Exception as exc:
+        msg = f"⚠️ 加载失败：{exc}"
+    yield event.plain_result(msg)
+    event.stop_event()
+
+
+@GateGroup.command("unload", desc="卸载指定附属模块")
+async def gate_unload(self: PaperGate, event: AstrMessageEvent, module_name: str = ""):
+    if not self._admin_check(event):
+        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+        event.stop_event()
+        return
+    ok = await self.loader.unload_module(_s(module_name))
+    msg = (
+        f"✅ 已卸载模块 {_s(module_name)}"
+        if ok
+        else f"⚠️ 未找到已加载模块：{_s(module_name)}"
+    )
+    yield event.plain_result(msg)
+    event.stop_event()
+
+
+@GateGroup.command("reload", desc="重载指定附属模块（不填则重载全部并扫描新模块）")
+async def gate_reload(self: PaperGate, event: AstrMessageEvent, module_name: str = ""):
+    if not self._admin_check(event):
+        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+        event.stop_event()
+        return
+    target = _s(module_name)
+    names = await self.loader.reload_module(target or None)
+    if names:
+        msg = f"✅ 成功重载/加载 {len(names)} 个模块：{', '.join(names)}"
+    else:
+        msg = "⚠️ 没有模块被成功重载，请用 /gate modules 查看失败原因。"
+    yield event.plain_result(msg)
+    event.stop_event()
+
+
+@GateGroup.command("brain", desc="开关自研大脑（on/off）")
+async def gate_brain(self: PaperGate, event: AstrMessageEvent, state: str = ""):
+    if not self._admin_check(event):
+        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+        event.stop_event()
+        return
+    st = _s(state).lower()
+    if st not in ("on", "off"):
+        enabled = "开启" if self.brain.is_enabled() else "关闭"
+        yield event.plain_result(
+            f"自研大脑当前状态：{enabled}。用法：/gate brain <on|off>"
+        )
+        event.stop_event()
+        return
+    brain_cfg = dict(self.config.get("brain", {}) or {})
+    brain_cfg["enable"] = st == "on"
+    try:
+        self.config["brain"] = brain_cfg
+        save_fn = getattr(self.config, "save_config", None)
+        if callable(save_fn):
+            save_fn()
+    except Exception:
+        pass
+    yield event.plain_result(
+        f"✅ 自研大脑已{'开启'}" if st == "on" else "✅ 自研大脑已关闭"
+    )
+    event.stop_event()
+
+
+@GateGroup.command("memory", desc="管理记忆库（stats / clear_short / reflect）")
+async def gate_memory(self: PaperGate, event: AstrMessageEvent, action: str = "stats"):
+    if not self._admin_check(event):
+        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+        event.stop_event()
+        return
+    act = _s(action).lower() or "stats"
+    umo = str(event.unified_msg_origin)
+    if act == "stats":
+        s = self.brain.memory.stats()
+        msg = (
+            f"【记忆库统计】\n短期会话数：{s['short_term_sessions']}\n"
+            f"短期总轮数：{s['short_term_turns']}\n长期记忆条数：{s['long_term_count']}\n"
+            f"向量索引条数：{s['vector_index_size']}"
+        )
+    elif act == "clear_short":
+        existed = await self.brain.memory.clear_short(umo)
+        msg = "✅ 已清空当前会话的短期历史" if existed else "当前会话没有短期历史记录"
+    elif act == "reflect":
+        try:
+            added = await self.brain.reflect_session(event, umo=umo)
+            msg = f"✅ 记忆反思完成，新增 {added} 条长期记忆"
+        except Exception as exc:
+            msg = f"⚠️ 反思失败（请确认已配置对话模型）：{exc}"
+    else:
+        msg = "⚠️ 用法：/gate memory <stats|clear_short|reflect>"
+    yield event.plain_result(msg)
+    event.stop_event()
+
+
+# 为单测与外部调用提供 PaperGate 类上的指令绑定属性（与框架 partial 绑定兼容）
+PaperGate.cmd_help = gate_help  # type: ignore[attr-defined]
+PaperGate.cmd_sid = gate_sid  # type: ignore[attr-defined]
+PaperGate.cmd_list = gate_list  # type: ignore[attr-defined]
+PaperGate.cmd_mode = gate_mode  # type: ignore[attr-defined]
+PaperGate.cmd_allow = gate_allow  # type: ignore[attr-defined]
+PaperGate.cmd_deny = gate_deny  # type: ignore[attr-defined]
+PaperGate.cmd_reset = gate_reset  # type: ignore[attr-defined]
+PaperGate.cmd_user = gate_user  # type: ignore[attr-defined]
+PaperGate.cmd_modules = gate_modules  # type: ignore[attr-defined]
+PaperGate.cmd_load = gate_load  # type: ignore[attr-defined]
+PaperGate.cmd_unload = gate_unload  # type: ignore[attr-defined]
+PaperGate.cmd_reload = gate_reload  # type: ignore[attr-defined]
+PaperGate.cmd_brain = gate_brain  # type: ignore[attr-defined]
+PaperGate.cmd_memory = gate_memory  # type: ignore[attr-defined]
+
+__all__ = ["GateGroup", "PaperGate", "PLUGIN_NAME"]

@@ -183,28 +183,6 @@ class TestGuards:
         assert FunctionToolManager.get_full_tool_set is orig_get_full
         assert "get_handlers_by_event_type" not in star_handlers_registry.__dict__
 
-    async def test_pipeline_execute_binds_context_var(self, clean_guards: None) -> None:
-        orig_exec = PipelineScheduler.execute
-        seen: list[Any] = []
-
-        async def fake_execute(self: Any, event: Any) -> None:
-            seen.append(guards._CURRENT_EVENT.get(None))
-
-        PipelineScheduler.execute = fake_execute  # type: ignore[assignment]
-        try:
-            engine = GateEngine()
-            guards.install_guards(engine, lambda: {"enable_third_party_guard": True})
-            fake_ev = FakeEvent("context test")
-            fake_inst = SimpleNamespace()
-            # 用安装后的 PipelineScheduler.execute 调用
-            from astrbot.core.pipeline.scheduler import PipelineScheduler as PS
-
-            PS.execute(
-                fake_inst, fake_ev
-            )  # 返回未 await 的 coroutine 不行，用 asyncio 执行
-        finally:
-            PipelineScheduler.execute = orig_exec  # type: ignore[assignment]
-
     async def test_pipeline_execute_async_context(self, clean_guards: None) -> None:
         orig_exec = PipelineScheduler.execute
 
