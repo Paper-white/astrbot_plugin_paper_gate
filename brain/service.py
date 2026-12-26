@@ -192,8 +192,10 @@ class BrainService:
             "created_at": time.time(),
         }
         event.set_extra(_BRAIN_TURN_EXTRA_KEY, turn_id)
-        # 关闭流式确保拿到完整文本，支持控制标签拦截与准确记忆入库
+        # 关闭流式与思考过程外发：确保拿到完整文本、不把推理过程当聊天消息发给群友，
+        # 同时支持 [不回] 控制标签拦截与准确的记忆入库。
         event.set_extra("enable_streaming", False)
+        event.set_extra("enable_reasoning", False)
 
         req = ProviderRequest(
             prompt=user_prompt,
