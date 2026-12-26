@@ -182,7 +182,11 @@ class ModuleLoader:
         mod = importlib.util.module_from_spec(spec)
         sys.modules[full_name] = mod
         try:
-            spec.loader.exec_module(mod)
+            # 直接读取磁盘源码编译执行，绕过 .pyc 字节码缓存：
+            # 防止同秒内修改同长度代码时 SourceFileLoader 误判 mtime/size 未变而返回旧代码。
+            source_bytes = file_path.read_bytes()
+            code = compile(source_bytes, str(file_path), "exec", dont_inherit=True)
+            exec(code, mod.__dict__)  # noqa: S102 - 模块加载器核心职责
         except Exception:
             sys.modules.pop(full_name, None)
             raise

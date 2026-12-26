@@ -16,6 +16,8 @@ venv/
 # Local runtime data
 data/
 .pytest_tmp/
+pytest-of-*/
+pytest-cache-files*
 *.db
 *.db-shm
 *.db-wal

@@ -4,7 +4,7 @@ This file lives inside the master plugin package and is loaded ONLY by the
 master module loader (never scanned by AstrBot's PluginManager).
 """
 
-from data.plugins.astrbot_plugin_paper_gate.sdk import command
+from ..sdk import command
 
 META = {
     "name": "echo_demo",
