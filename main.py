@@ -91,6 +91,8 @@ class PaperGate(Star):
         # 读空气等后台任务投递合成事件时按 UMO 排队的插话指令：
         # {umo: [(prompt, extra_system_prompt, done_callback), ...]}
         self.air_wakeup_queue: dict[str, list[tuple[str, str, Any]]] = {}
+        # 捂嘴词禁言截止时间（按 UMO 精确隔离，重启插件后自然清空）：{umo: monotonic_deadline}
+        self._mute_until: dict[str, float] = {}
 
         self.context.register_web_api(
             "/paper_gate/overview",
@@ -312,6 +314,14 @@ class PaperGate(Star):
         if self._is_gate_admin_text(text):
             return
 
+        # 1.5 捂嘴词「咕咕闭嘴」：立即中断当前 LLM 输出，并令当前 UMO 10 分钟内禁止 LLM 发言
+        #     （放这里优先于所有模块/大脑处理，群内任何人均可让机器人安静，无安全风险）
+        if self._is_mute_keyword(text):
+            self._activate_mute(event)
+            yield event.plain_result("唔……收到，咕咕安静 10 分钟 (´･_･`)")
+            event.stop_event()
+            return
+
         # 记录活跃群（节流落盘，避免每条群消息都写 KV）
         if not event.is_private_chat():
             gid = str(event.get_group_id() or "").strip()
@@ -373,6 +383,26 @@ class PaperGate(Star):
         umo = str(getattr(event, "unified_msg_origin", "") or "")
         pending_air = self.air_wakeup_queue.get(umo)
         is_air_wakeup = bool(pending_air)
+        if self._is_muted(umo):
+            # 捂嘴禁言期：读空气插话静默丢弃；普通唤醒闲聊不交给大脑；
+            # 后续第三方功能指令照常执行，由 priority=-10000 的 whitelist_last_guard 兜底阻断默认 LLM。
+            if is_air_wakeup and pending_air:
+                air_item = pending_air.pop(0)
+                if not pending_air:
+                    self.air_wakeup_queue.pop(umo, None)
+                cb = air_item[2]
+                if callable(cb):
+                    try:
+                        res = cb("")
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception as exc:
+                        self.logger.warning("捂嘴期清理空气插话回调异常: %s", exc)
+                event.should_call_llm(True)
+                event.stop_event()
+                return
+            if getattr(event, "is_at_or_wake_command", False):
+                return
         if is_air_wakeup and (
             not self.engine.is_brain_enabled_for(event, self.brain.is_enabled())
             or event.is_stopped()
@@ -472,7 +502,8 @@ class PaperGate(Star):
         """
         admin_bypass = bool(self.config.get("admin_bypass", True))
         protect_builtin = bool(self.config.get("protect_builtin_commands", True))
-        if not self.engine.should_silently_block(
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        if not self._is_muted(umo) and not self.engine.should_silently_block(
             event,
             block_llm_when_blocked=bool(
                 self.config.get("block_llm_when_blocked", False)
@@ -501,6 +532,48 @@ class PaperGate(Star):
             return False
         first = text.split(None, 1)[0].split("@", 1)[0].lower()
         return first == "gate"
+
+    @staticmethod
+    def _is_mute_keyword(text: str) -> bool:
+        """判断是否为捂嘴词「咕咕闭嘴」（兼容 @ 机器人后缀或前导空白）。"""
+        compact = str(text or "").strip()
+        if not compact:
+            return False
+        return compact.startswith("咕咕闭嘴")
+
+    def _activate_mute(self, event: Any) -> None:
+        """中断当前 UMO 正在进行的 LLM 执行，并设置 10 分钟捂嘴期。"""
+        from astrbot.core.utils.active_event_registry import active_event_registry
+
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        if not umo:
+            return
+        try:
+            stopped = active_event_registry.stop_all(umo, exclude=event)
+            self.logger.info(
+                "捂嘴词触发：中断当前会话 %d 个活跃 LLM 事件 (umo=%s)",
+                stopped,
+                umo,
+            )
+        except Exception as exc:
+            self.logger.warning("捂嘴词中断活跃事件异常 (umo=%s): %s", umo, exc)
+        self._mute_until[umo] = time.monotonic() + 600.0
+
+    def _is_muted(self, umo: str) -> bool:
+        """返回指定 UMO 当前是否处于捂嘴禁言期，顺手清理过期条目。"""
+        if not umo:
+            return False
+        mute_map = getattr(self, "_mute_until", None)
+        if not isinstance(mute_map, dict):
+            self._mute_until = {}
+            return False
+        deadline = mute_map.get(umo)
+        if deadline is None:
+            return False
+        if time.monotonic() >= deadline:
+            mute_map.pop(umo, None)
+            return False
+        return True
 
     async def _extract_images(self, event: Any) -> list[str]:
         """提取消息中的图片路径/URL 传给大脑（兼容 SnowLuma/OneBot 与 Telegram）。"""

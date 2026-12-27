@@ -352,7 +352,7 @@ def install_guards(
             first_token = (
                 raw_text.split()[0].split("@", 1)[0].lower() if raw_text else ""
             )
-            if first_token != "gate":
+            if first_token != "gate" and not raw_text.startswith("咕咕闭嘴"):
                 event.should_call_llm(True)
                 event.stop_event()
                 return None
