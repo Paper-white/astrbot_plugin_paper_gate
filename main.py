@@ -243,7 +243,10 @@ class PaperGate(Star):
         umo = str(getattr(event, "unified_msg_origin", "") or "")
         pending_air = self.air_wakeup_queue.get(umo)
         is_air_wakeup = bool(pending_air)
-        if is_air_wakeup and (not self.brain.is_enabled() or event.is_stopped()):
+        if is_air_wakeup and (
+            not self.engine.is_brain_enabled_for(event, self.brain.is_enabled())
+            or event.is_stopped()
+        ):
             # 大脑未开启时收到空气插话唤醒事件，直接消费终止防止原生 LLM 随意插话
             air_item = pending_air.pop(0)  # type: ignore[union-attr]
             if not pending_air:
@@ -260,8 +263,24 @@ class PaperGate(Star):
             event.stop_event()
             return
 
+        brain_allowed_here = self.engine.is_brain_enabled_for(
+            event, self.brain.is_enabled()
+        )
+        if is_air_wakeup and not brain_allowed_here:
+            # 若该群大脑被单独关闭，清理并跳过本次空气插话
+            air_item = pending_air.pop(0) if pending_air else None
+            if pending_air is not None and not pending_air:
+                self.air_wakeup_queue.pop(umo, None)
+            if air_item and callable(air_item[2]):
+                cb_res = air_item[2]("")
+                if inspect.isawaitable(cb_res):
+                    await cb_res
+            event.should_call_llm(True)
+            event.stop_event()
+            return
+
         if (
-            self.brain.is_enabled()
+            brain_allowed_here
             and not event.is_stopped()
             and (is_air_wakeup or getattr(event, "is_at_or_wake_command", False))
             and self.engine.is_plugin_allowed(event, PLUGIN_NAME)
@@ -802,20 +821,66 @@ async def gate_reload(self: PaperGate, event: AstrMessageEvent, module_name: str
     event.stop_event()
 
 
-@GateGroup.command("brain", desc="开关自研大脑（on/off）")
-async def gate_brain(self: PaperGate, event: AstrMessageEvent, state: str = ""):
+@GateGroup.command(
+    "brain", desc="开关自研大脑（支持指定群：/gate brain on|off [群号/global/UMO]）"
+)
+async def gate_brain(
+    self: PaperGate, event: AstrMessageEvent, state: str = "", group_id: str = ""
+):
     if not self._admin_check(event):
         yield event.plain_result("❌ 只有框架管理员可以管理门禁")
         event.stop_event()
         return
     st = _s(state).lower()
+    gid_str = _s(group_id)
     if st not in ("on", "off"):
+        scope_desc, _ = (
+            self._resolve_target_scope(event, group_id) if gid_str else (None, "")
+        )
+        here_ok = self.engine.is_brain_enabled_for(event, self.brain.is_enabled())
+        disabled = self.engine.to_dict().get("brain_disabled_scopes", [])
         enabled = "开启" if self.brain.is_enabled() else "关闭"
         yield event.plain_result(
-            f"自研大脑当前状态：{enabled}。用法：/gate brain <on|off>"
+            f"自研大脑全局开关：{enabled}；当前会话是否允许回复：{'允许' if here_ok else '已关闭'}\n"
+            f"单独关闭的群/会话：{', '.join(disabled) or '（无）'}\n"
+            "用法：\n"
+            "  /gate brain on|off —— 开关全局大脑\n"
+            "  /gate brain off <群号> —— 单独关闭指定群的大脑回复（不影响 /gate 指令和附属模块）\n"
+            "  /gate brain on <群号> —— 重新开启指定群的大脑回复\n"
+            "  /gate brain on global —— 清除所有单独关闭名单（恢复跟随全局开关）"
         )
+        _ = scope_desc
         event.stop_event()
         return
+
+    gid_arg = gid_str
+    # 若用户在群里只输入 /gate brain off 且明确写了第二个词为群号则按群处理；未写群号默认改全局开关
+    if gid_arg:
+        lowered = gid_arg.lower()
+        if lowered == "global":
+            if st == "on":
+                async with self._rule_lock:
+                    self.engine.set_brain_enabled_for("global", None, True)
+                    await self.save_rules()
+                msg = "✅ 已清除所有单群关闭记录，全部群恢复跟随全局大脑开关。"
+            else:
+                msg = "提示：关闭全局大脑请直接使用 /gate brain off（不带群号）。"
+            yield event.plain_result(msg)
+            event.stop_event()
+            return
+        # 指定群或 UMO
+        st_scope, sid_scope, desc_label = self._resolve_target_scope(event, gid_arg)
+        async with self._rule_lock:
+            self.engine.set_brain_enabled_for(st_scope, sid_scope, st == "on")
+            await self.save_rules()
+        msg = f"✅ 已{'开启' if st == 'on' else '关闭'} {desc_label} 的大脑回复。" + (
+            "（该群仍可正常使用 /gate 指令和已启用的附属模块）" if st == "off" else ""
+        )
+        yield event.plain_result(msg)
+        event.stop_event()
+        return
+
+    # 无群号参数：切换全局 brain.enable
     brain_cfg = dict(self.config.get("brain", {}) or {})
     brain_cfg["enable"] = st == "on"
     try:
@@ -826,7 +891,7 @@ async def gate_brain(self: PaperGate, event: AstrMessageEvent, state: str = ""):
     except Exception:
         pass
     yield event.plain_result(
-        f"✅ 自研大脑已{'开启'}" if st == "on" else "✅ 自研大脑已关闭"
+        f"✅ 自研大脑全局已{'开启'}" if st == "on" else "✅ 自研大脑全局已关闭"
     )
     event.stop_event()
 

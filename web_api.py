@@ -159,6 +159,14 @@ class GateWebAPI:
                         resolved_name,
                         body["allowed"],
                     )
+                elif action == "brain_scope":
+                    if not self._is_bool(body.get("enabled")):
+                        return self._bad("enabled 必须为布尔值 true 或 false")
+                    engine.set_brain_enabled_for(
+                        body.get("scope_type", "group"),
+                        body.get("scope_id"),
+                        body["enabled"],
+                    )
                 elif action == "reset_scope":
                     engine.reset_scope(
                         body.get("scope_type", ""),

@@ -204,6 +204,14 @@ class GateEngine:
         protected = _normalize_plugins_list(rules_doc.get("protected_plugins", []))
         protected = [p for p in protected if p != PLUGIN_NAME and p != "*"]
 
+        brain_disabled_groups: list[str] = []
+        raw_bdg = rules_doc.get("brain_disabled_scopes")
+        if isinstance(raw_bdg, list):
+            for item in raw_bdg:
+                s_item = str(item or "").strip()
+                if s_item and s_item not in brain_disabled_groups:
+                    brain_disabled_groups.append(s_item)
+
         new_state = {
             "version": 1,
             "global_rule": _normalize_scope_rule(rules_doc.get("global_rule")),
@@ -212,6 +220,7 @@ class GateEngine:
             "user_blacklist_global": user_blacklist_global,
             "user_blacklist_group": user_blacklist_group,
             "protected_plugins": protected,
+            "brain_disabled_scopes": brain_disabled_groups,
         }
         self._state = new_state
 
@@ -426,6 +435,58 @@ class GateEngine:
                 plugins.append(name)
             elif allowed and name in plugins:
                 plugins.remove(name)
+
+    def is_brain_enabled_for(self, event: Any, global_enabled: bool) -> bool:
+        """判断自研大脑是否在当前会话/群启用（独立于插件黑白名单自保护）。
+
+        若当前群（group:<gid>）、UMO（umo:<origin>）在 brain_disabled_scopes 中，则强制关闭；
+        否则返回全局 brain.enable 开关状态。
+
+        Args:
+            event: 消息事件。
+            global_enabled: 全局 brain.enable 配置值。
+
+        Returns:
+            True 表示该会话允许大脑回复。
+        """
+        if not global_enabled:
+            return False
+        umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        disabled = set(self._state.get("brain_disabled_scopes", []))
+        if umo and f"umo:{umo}" in disabled:
+            return False
+        if not event.is_private_chat():
+            gid = str(event.get_group_id() or "").strip()
+            if gid and f"group:{gid}" in disabled:
+                return False
+        return True
+
+    def set_brain_enabled_for(
+        self,
+        scope_type: str,
+        scope_id: str | int | None,
+        enabled: bool,
+    ) -> None:
+        """开启或关闭指定作用域的大脑回复（global 表示从关闭名单中移除所有群组）。
+
+        Args:
+            scope_type: "global" / "group" / "umo"。
+            scope_id: 群号或 UMO（global 时可传 None 清空所有单群关闭）。
+            enabled: True 开启大脑；False 关闭大脑。
+        """
+        st, sid = self._scope_bucket(scope_type, scope_id)
+        scopes: list[str] = self._state.setdefault("brain_disabled_scopes", [])
+        if st == "global":
+            # global off 由全局 brain.enable=False 负责；此处 global on 表示一键恢复所有被单独关闭的群
+            if enabled:
+                self._state["brain_disabled_scopes"] = []
+            return
+        assert sid is not None
+        key = f"{st}:{sid}"
+        if enabled and key in scopes:
+            scopes.remove(key)
+        elif not enabled and key not in scopes:
+            scopes.append(key)
 
     def reset_scope(
         self,
