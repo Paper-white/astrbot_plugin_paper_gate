@@ -93,6 +93,8 @@ class PaperGate(Star):
         self.air_wakeup_queue: dict[str, list[tuple[str, str, Any]]] = {}
         # 捂嘴词禁言截止时间（按 UMO 精确隔离，重启插件后自然清空）：{umo: monotonic_deadline}
         self._mute_until: dict[str, float] = {}
+        # 捂嘴触发时刻（墙钟时间戳 time.time()），用于判定迟到 LLM 结果是否产生于捂嘴之前
+        self._last_mute_ts: dict[str, float] = {}
 
         self.context.register_web_api(
             "/paper_gate/overview",
@@ -469,25 +471,62 @@ class PaperGate(Star):
                 image_urls=images,
             )
             fallback = ""
+            turn_started_ts = time.time()
+            timeout_sec = float(
+                (self.config.get("brain", {}) or {}).get("turn_timeout", 120) or 120
+            )
+            aborted_by_mute = False
+            timed_out = False
             try:
-                yield req
+                # 给大脑回合设置超时硬顶（防止模型/网络卡死无限占用回合）
+                async with asyncio.timeout(max(5.0, timeout_sec)):
+                    yield req
                 res = event.get_result()
                 if res is not None and hasattr(res, "get_plain_text"):
                     try:
                         fallback = res.get_plain_text() or ""
                     except Exception:
                         fallback = ""
+            except TimeoutError:
+                timed_out = True
+                self.logger.warning(
+                    "大脑回合超时（%s 秒），丢弃迟到回复 (umo=%s)", timeout_sec, umo
+                )
             finally:
-                reply = await self.brain.finalize_turn(event, fallback_text=fallback)
-                if callable(air_done_cb):
-                    try:
-                        cb_res = air_done_cb(reply)
-                        if inspect.isawaitable(cb_res):
-                            await cb_res
-                    except Exception as cb_exc:
-                        self.logger.warning("读空气完成回调执行异常: %s", cb_exc)
-                if not reply:
+                # 三重保险封堵「模型思考 30 秒后才返回、但期间用户已发咕咕闭嘴」的迟到消息：
+                # 1) 触发过捂嘴且时间晚于本回合开始 -> 丢弃本回合回复与短期历史入库；
+                # 2) 当前仍处于捂嘴禁言期 -> 同样丢弃；
+                # 3) 超时未完成 -> 丢弃迟到回复。
+                mute_ts = getattr(self, "_last_mute_ts", {}).get(umo, 0.0)
+                if self._is_muted(umo) or mute_ts >= turn_started_ts or timed_out:
+                    aborted_by_mute = True
+
+                if aborted_by_mute:
+                    discard = getattr(self.brain, "discard_pending_turn", None)
+                    if callable(discard):
+                        discard(event)
+                    self._clear_discarded_llm_result(event)
+                    if air_done_cb is not None and callable(air_done_cb):
+                        try:
+                            cb_res = air_done_cb("")
+                            if inspect.isawaitable(cb_res):
+                                await cb_res
+                        except Exception as cb_exc:
+                            self.logger.warning("读空气超时/捂嘴回调异常: %s", cb_exc)
                     event.should_call_llm(True)
+                else:
+                    reply = await self.brain.finalize_turn(
+                        event, fallback_text=fallback
+                    )
+                    if callable(air_done_cb):
+                        try:
+                            cb_res = air_done_cb(reply)
+                            if inspect.isawaitable(cb_res):
+                                await cb_res
+                        except Exception as cb_exc:
+                            self.logger.warning("读空气完成回调执行异常: %s", cb_exc)
+                    if not reply:
+                        event.should_call_llm(True)
             event.stop_event()
             return
 
@@ -558,6 +597,22 @@ class PaperGate(Star):
         except Exception as exc:
             self.logger.warning("捂嘴词中断活跃事件异常 (umo=%s): %s", umo, exc)
         self._mute_until[umo] = time.monotonic() + 600.0
+        if not hasattr(self, "_last_mute_ts") or not isinstance(
+            self._last_mute_ts, dict
+        ):
+            self._last_mute_ts = {}
+        self._last_mute_ts[umo] = time.time()
+
+    @staticmethod
+    def _clear_discarded_llm_result(event: Any) -> None:
+        """抹除事件上已生成的 LLM 结果并打上丢弃标记，供发送前守卫拦截。"""
+        event.set_extra("_paper_gate_discard_llm_result", True)
+        if hasattr(event, "clear_result"):
+            event.clear_result()
+        elif hasattr(event, "set_result"):
+            event.set_result(None)
+        if hasattr(event, "stop_event"):
+            event.stop_event()
 
     def _is_muted(self, umo: str) -> bool:
         """返回指定 UMO 当前是否处于捂嘴禁言期，顺手清理过期条目。"""

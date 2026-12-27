@@ -23,6 +23,8 @@ from typing import Any
 
 from astrbot.core.agent.mcp_client import MCPTool
 from astrbot.core.agent.tool import ToolSet
+from astrbot.core.pipeline.respond.stage import RespondStage
+from astrbot.core.pipeline.result_decorate.stage import ResultDecorateStage
 from astrbot.core.pipeline.scheduler import PipelineScheduler
 from astrbot.core.pipeline.waking_check.stage import WakingCheckStage
 from astrbot.core.provider.func_tool_manager import FunctionToolManager
@@ -60,6 +62,25 @@ _ORIG_AGENT_FILTER_TOOLS: Any = None
 _ORIG_GET_FULL_TOOL_SET: Any = None
 _ORIG_SESSION_TRIGGER: Any = None
 _ORIG_WAKING_PROCESS: Any = None
+_ORIG_RESPOND_PROCESS: Any = None
+_ORIG_DECORATE_PROCESS: Any = None
+
+
+def _should_drop_llm_result(event: Any) -> bool:
+    """判断当前事件的模型结果是否因捂嘴/超时应被拦截丢弃（绝不影响普通功能指令回复）。"""
+    if not isinstance(getattr(event, "get_extra", None), Callable):
+        return False
+    try:
+        if event.get_extra("_paper_gate_discard_llm_result"):
+            return True
+        # 兜底：带大脑标记的事件若对应回合已被取消/超时取消，则不让其结果发出去
+        if event.get_extra("agent_stop_requested") and event.get_extra(
+            "_paper_gate_brain_turn"
+        ):
+            return True
+    except Exception:
+        return False
+    return False
 
 
 def _unwrap_original(fn: Any) -> Any:
@@ -203,7 +224,7 @@ def install_guards(
     global _PATCHED, _ENGINE, _FLAGS_GETTER
     global _ORIG_EXECUTE, _ORIG_GET_HANDLERS, _GET_HANDLERS_HAD_INSTANCE_ATTR
     global _ORIG_AGENT_FILTER_TOOLS, _ORIG_GET_FULL_TOOL_SET, _ORIG_SESSION_TRIGGER
-    global _ORIG_WAKING_PROCESS
+    global _ORIG_WAKING_PROCESS, _ORIG_RESPOND_PROCESS, _ORIG_DECORATE_PROCESS
 
     _ENGINE = engine
     _FLAGS_GETTER = flags_getter
@@ -362,6 +383,39 @@ def install_guards(
         _wrapped_waking_process, orig_waking
     )
 
+    # 7) ResultDecorateStage / RespondStage：发送前最后一道防线，拦截被捂嘴/超时取消的迟到 LLM 结果
+    orig_respond = _unwrap_original(RespondStage.process)
+    _ORIG_RESPOND_PROCESS = orig_respond
+
+    async def _wrapped_respond_process(self: Any, event: Any) -> Any:
+        if _guard_enabled() and _should_drop_llm_result(event):
+            if hasattr(event, "clear_result"):
+                event.clear_result()
+            return None
+        return await orig_respond(self, event)
+
+    RespondStage.process = _mark_wrapper(  # type: ignore[method-assign]
+        _wrapped_respond_process, orig_respond
+    )
+
+    orig_decorate = _unwrap_original(ResultDecorateStage.process)
+    _ORIG_DECORATE_PROCESS = orig_decorate
+
+    async def _wrapped_decorate_process(self: Any, event: Any):
+        if _guard_enabled() and _should_drop_llm_result(event):
+            if hasattr(event, "clear_result"):
+                event.clear_result()
+            if hasattr(event, "stop_event"):
+                event.stop_event()
+            return
+            yield None  # 保持异步生成器协议
+        async for item in orig_decorate(self, event):
+            yield item
+
+    ResultDecorateStage.process = _mark_wrapper(  # type: ignore[method-assign]
+        _wrapped_decorate_process, orig_decorate
+    )
+
     _PATCHED = True
     logger.info("Paper Gate 第三方拦截包装已安装")
 
@@ -395,6 +449,12 @@ def uninstall_guards() -> None:
 
     if _ORIG_WAKING_PROCESS is not None:
         WakingCheckStage.process = _ORIG_WAKING_PROCESS  # type: ignore[method-assign]
+
+    if _ORIG_RESPOND_PROCESS is not None:
+        RespondStage.process = _ORIG_RESPOND_PROCESS  # type: ignore[method-assign]
+
+    if _ORIG_DECORATE_PROCESS is not None:
+        ResultDecorateStage.process = _ORIG_DECORATE_PROCESS  # type: ignore[method-assign]
 
     _PATCHED = False
     _ENGINE = None

@@ -443,6 +443,13 @@ class BrainService:
         except Exception as exc:
             self.logger.debug("后台自动记忆反思跳过(%s): %s", umo, exc)
 
+    def discard_pending_turn(self, event: Any) -> None:
+        """丢弃当前事件关联的大脑回合（被捂嘴或超时取消），不写入短期记忆。"""
+        turn_id = event.get_extra(_BRAIN_TURN_EXTRA_KEY)
+        if turn_id:
+            self._pending_turns.pop(turn_id, None)
+        event.set_extra(_BRAIN_TURN_EXTRA_KEY, None)
+
     def _track_task(self, task: asyncio.Task[Any]) -> None:
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
