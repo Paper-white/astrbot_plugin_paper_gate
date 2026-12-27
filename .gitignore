@@ -30,3 +30,6 @@ secrets/
 
 # Runtime persona backup created by the dashboard editor
 persona/persona.md.bak
+
+# Temporary local OneBot bridge (not for Git)
+.local_bridge/
