@@ -808,29 +808,45 @@ class GateEngine:
     ) -> bool:
         """判断当前消息是否应被门禁静默拦截（用于阻断默认 LLM 与未授权回复）。
 
-        触发条件（非管理员豁免时）：
-        1) 命中用户黑名单，且调用方允许阻断；
-        2) 当前作用域处于 whitelist 白名单模式，且发送者未被管理员豁免——
-           除了白名单内已被允许处理的指令/插件路径外，其余未被消费的消息一律拦截，
-           防止默认 LLM 或非白名单监听器在专用群里插话。
+        触发条件：
+        1) 命中用户黑名单，且调用方允许阻断（不受管理员豁免影响黑名单安全约束时除外）；
+        2) 当前作用域处于 whitelist 白名单模式，或命中隐式静默群——
+           注意：白名单未放行 brain 时，**管理员也不能豁免「默认 LLM 兜底闲聊」拦截**
+           （否则关闭群大脑后原生 LLM 会钻管理员豁免空子继续接话）；第三方插件 handler
+           自身的放行仍由 is_plugin_allowed 的 admin_bypass 控制，不受此处影响。
 
         Args:
             event: 消息事件（调用前若已产出结果可据此跳过）。
             block_llm_when_blocked: 用户黑名单拦截 LLM 的全局开关。
-            admin_bypass: 管理员豁免开关。
+            admin_bypass: 管理员豁免开关（仅对用户黑名单豁免生效）。
             protect_builtin_commands: 内置指令保护开关。
 
         Returns:
             True 表示应直接静默终止事件并阻止默认 LLM。
         """
-        if not self.is_implicit_silent(event):
-            if admin_bypass and event.is_admin():
-                return False
         if block_llm_when_blocked and self.is_user_blacklisted(event):
+            if not (
+                admin_bypass and event.is_admin() and not self.is_implicit_silent(event)
+            ):
+                return True
+        if self.is_implicit_silent(event) or self.is_whitelist_mode(event):
             return True
-        if self.is_whitelist_mode(event):
-            return True
-        return False
+        # 非白名单模式下，若大脑在规则/开关层面已被关闭，也不让默认 LLM 兜底闲聊
+        if event.is_private_chat():
+            return False
+        _, rule = self.get_effective_rule(event)
+        plugins = rule.get("plugins", [])
+        brain_listed = "brain" in plugins or "*" in plugins
+        brain_in_blacklist = (
+            brain_listed if rule.get("mode") == "blacklist" else not brain_listed
+        )
+        disabled_scopes = set(self._state.get("brain_disabled_scopes", []))
+        umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        gid = str(event.get_group_id() or "").strip()
+        brain_toggled_off = (umo and f"umo:{umo}" in disabled_scopes) or (
+            gid and f"group:{gid}" in disabled_scopes
+        )
+        return bool(brain_in_blacklist or brain_toggled_off)
 
     def is_brain_allowed_by_rule(
         self,
