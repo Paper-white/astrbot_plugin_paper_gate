@@ -277,9 +277,28 @@ class BrainService:
             platform = str(
                 getattr(event, "get_platform_name", lambda: "")() or ""
             ).strip()
-            is_master = (sender_id in ("1000000001", "1000000002")) or (
-                f"{platform}:{sender_id}"
-                in ("qq:1000000001", "aiocqhttp:1000000001", "telegram:1000000002")
+            owner_raw = self._brain_cfg().get("owner_ids", [])
+            # 支持本地私有 secrets/owner_ids.json（已被 gitignore，公开仓库不会带出个人 QQ 号）
+            secret_file = (
+                Path(__file__).resolve().parent.parent / "secrets" / "owner_ids.json"
+            )
+            if not owner_raw and secret_file.is_file():
+                try:
+                    import json as _json
+
+                    sdata = _json.loads(secret_file.read_text(encoding="utf-8"))
+                    if isinstance(sdata, list):
+                        owner_raw = sdata
+                except Exception as exc:
+                    self.logger.warning("读取 secrets/owner_ids.json 失败: %s", exc)
+            owner_ids = (
+                [str(x).strip() for x in owner_raw if str(x).strip()]
+                if isinstance(owner_raw, list)
+                else []
+            )
+            candidates = {sender_id, f"{platform}:{sender_id}"}
+            is_master = bool(candidates.intersection(owner_ids)) or (
+                not owner_ids and bool(getattr(event, "is_admin", lambda: False)())
             )
             if is_master:
                 user_prompt = f"[当前说话者：白纸姐姐本人，ID {sender_id}] {raw_prompt}"

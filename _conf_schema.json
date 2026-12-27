@@ -64,6 +64,11 @@
         "description": "是否把当前作用域允许的第三方非管理员普通指令也尝试封装为工具（实验性，默认只收编标准 @llm_tool / MCP 工具）",
         "type": "bool",
         "default": false
+      },
+      "owner_ids": {
+        "description": "主人 ID 列表（支持纯数字 QQ/TG ID 或带平台前缀如 telegram:123456），命中时大脑会识别对方为「白纸姐姐本人」。留空则读取本地 secrets/owner_ids.json（不入 Git），再否则回退框架管理员。",
+        "type": "list",
+        "default": []
       }
     }
   },
