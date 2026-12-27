@@ -281,7 +281,7 @@ class GateEngine:
             return known_groups
         ordered = sorted(
             known_groups.items(),
-            key=lambda item: float(item[1].get("last_seen", 0.0)),
+            key=lambda item: float(item[1].get("last_seen") or 0.0),
             reverse=True,
         )[:_KNOWN_GROUPS_LIMIT]
         return dict(ordered)
@@ -449,6 +449,30 @@ class GateEngine:
             "last_seen": time.time(),
             "label": str(label or info.get("label") or ""),
         }
+        self._state["known_groups"] = self._prune_known_groups(known)
+
+    def set_group_names(self, names: dict[str, str]) -> None:
+        """批量合并群名到 known_groups（纯同步内存更新，不改动已有群的活跃时间）。"""
+        if not isinstance(names, dict) or not names:
+            return
+        known = self._state.setdefault("known_groups", {})
+        for raw_gid, raw_name in names.items():
+            gid = str(raw_gid or "").strip()
+            label = str(raw_name or "").strip()
+            if not gid or not label:
+                continue
+            info = known.get(gid)
+            if info is None:
+                # 目录补充的新群 last_seen 记 0，避免把最近活跃群挤出上限
+                known[gid] = {
+                    "platform": "aiocqhttp",
+                    "last_seen": 0.0,
+                    "label": label,
+                }
+            else:
+                info["label"] = label
+                if not info.get("platform"):
+                    info["platform"] = "aiocqhttp"
         self._state["known_groups"] = self._prune_known_groups(known)
 
     def is_user_blacklisted(self, event: Any) -> bool:

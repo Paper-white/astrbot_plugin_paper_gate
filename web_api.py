@@ -152,6 +152,30 @@ class GateWebAPI:
                 }
 
             loader = self.gate.loader
+            known_groups = engine_doc.get("known_groups", {})
+            group_names: dict[str, str] = {}
+            fetcher = getattr(self.gate, "fetch_group_names", None)
+            if callable(fetcher):
+                try:
+                    fetched = await fetcher(False)
+                    if isinstance(fetched, dict):
+                        group_names = {
+                            str(k): str(v)
+                            for k, v in fetched.items()
+                            if str(k or "").strip() and str(v or "").strip()
+                        }
+                except Exception as exc:
+                    logger.warning("overview 获取群名映射失败: %s", exc)
+            for gid, info in known_groups.items():
+                if not isinstance(info, dict):
+                    continue
+                label = str(info.get("label") or "").strip()
+                if label:
+                    info["label"] = label
+                    group_names.setdefault(str(gid), label)
+            for gid, gname in group_names.items():
+                if gid in known_groups and isinstance(known_groups[gid], dict):
+                    known_groups[gid]["label"] = gname
             return self._ok(
                 {
                     "config": gate_flags,
@@ -163,7 +187,8 @@ class GateWebAPI:
                             "private_default_brain", True
                         ),
                     },
-                    "known_groups": engine_doc.get("known_groups", {}),
+                    "known_groups": known_groups,
+                    "group_names": group_names,
                     "brain": {
                         "enable": bool(brain_cfg.get("enable", False)),
                         "system_prompt": brain_cfg.get("system_prompt", ""),

@@ -739,6 +739,69 @@ table.pg-table { width: 100%; border-collapse: collapse; font-size: 12.5px; min-
   box-shadow: 0 0 0 2px var(--pg-primary-soft);
 }
 .known-group-chip .dot { margin-right: -2px; }
+.known-group-chip { max-width: 100%; }
+.known-group-chip .kg-name {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.known-group-chip .kg-gid {
+  font-size: 11.5px;
+  font-weight: 500;
+  opacity: 0.85;
+}
+.group-rules-summary { padding-top: 6px; }
+.group-rules-summary .group-rule-bucket-chip {
+  cursor: pointer;
+  gap: 6px;
+  max-width: 360px;
+  border: 1px solid var(--pg-border);
+}
+.group-rule-bucket-name {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.group-rule-bucket-gid { font-size: 11px; }
+.group-rule-bucket-mode { font-size: 11px; }
+
+.scope-group-name-hint { min-height: 0; max-width: 100%; }
+.scope-group-name-badge {
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.scope-group-name-badge .icon { flex-shrink: 0; }
+.scope-group-name-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.scope-group-name-gid { flex-shrink: 0; font-size: 11px; font-weight: 500; }
+.group-inline-name {
+  display: inline-block;
+  max-width: 240px;
+  vertical-align: bottom;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--pg-primary);
+  font-weight: 600;
+}
+.scope-group-inline-badge {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .known-group-platform {
   font-size: 10.5px;
   font-weight: 500;

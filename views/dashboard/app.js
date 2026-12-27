@@ -364,7 +364,13 @@
     state.overview.loading = true;
     const p = apiGet('overview', params)
       .then((data) => {
+        const prevGroupNames = state.overview.data?.group_names;
         state.overview.data = data || {};
+        if (data?.group_names) {
+          state.overview.data.group_names = { ...(prevGroupNames || {}), ...data.group_names };
+        } else if (prevGroupNames) {
+          state.overview.data.group_names = prevGroupNames;
+        }
         if (data?.policy) state.policy = data.policy;
         if (data?.known_groups) state.knownGroups = data.known_groups || {};
         state.overview.error = null;
@@ -401,8 +407,86 @@
     return entries.sort((a, b) => b.last_seen - a.last_seen);
   }
 
+  // 把 scopeOv 等接口返回的 group_names 合并进全局 overview，避免切换群号后丢群名
+  function mergeGroupNames(data) {
+    const names = data?.group_names;
+    if (!names || typeof names !== 'object' || Array.isArray(names)) return false;
+    if (!state.overview.data || typeof state.overview.data !== 'object') {
+      state.overview.data = {};
+    }
+    const prev = state.overview.data.group_names;
+    const target = prev && typeof prev === 'object' && !Array.isArray(prev) ? { ...prev } : {};
+    let changed = false;
+    for (const [gid, raw] of Object.entries(names)) {
+      const text = String(raw == null ? '' : raw).trim();
+      if (text && target[gid] !== text) {
+        target[gid] = text;
+        changed = true;
+      }
+    }
+    state.overview.data.group_names = target;
+    return changed;
+  }
+
+  function groupNameOf(gid) {
+    const key = String(gid == null ? '' : gid).trim();
+    if (!key) return '';
+    const pick = (v) => (typeof v === 'string' && v.trim() ? v.trim() : '');
+    const ovData = state.overview.data || {};
+    return (
+      pick(ovData.group_names?.[key]) ||
+      pick(state.overview.group_names?.[key]) ||
+      pick(ovData.known_groups?.[key]?.label) ||
+      pick(state.knownGroups?.[key]?.label) ||
+      pick(state.rules.scopeOv?.group_names?.[key]) ||
+      pick(state.rules.scopeOv?.known_groups?.[key]?.label) ||
+      ''
+    );
+  }
+
+  // 纯文本「群名（群号）」；无群名时回退纯群号
+  function groupLabel(gid) {
+    const key = String(gid == null ? '' : gid).trim();
+    const name = groupNameOf(key);
+    return name ? `${name}（${key}）` : key;
+  }
+
+  // datalist option 的 value 保持纯群号，显示文本带群名
+  function formatGroupOption(gid) {
+    const key = String(gid == null ? '' : gid).trim();
+    return `<option value="${esc(key)}">${esc(groupLabel(key))}</option>`;
+  }
+
+  function renderScopeGroupHintHTML(gid) {
+    const key = String(gid || '').trim();
+    if (!key) return '';
+    const name = groupNameOf(key);
+    if (name) {
+      return `<span class="scope-group-name-badge badge badge-primary" title="${esc(groupLabel(key))}">${icon('users')}<span class="scope-group-name-text">群名：${esc(name)}</span><span class="scope-group-name-gid mono">（${esc(key)}）</span></span>`;
+    }
+    return `<span class="scope-group-name-unknown small muted">未知群名（可直接输入群号）</span>`;
+  }
+
+  function groupInlineSuffixHTML(type, id) {
+    if (type !== 'group' || !id) return '';
+    const name = groupNameOf(id);
+    return name ? ` <span class="group-inline-name" title="${esc(groupLabel(id))}">（${esc(name)}）</span>` : '';
+  }
+
+  function refreshGroupNameUI() {
+    const rulesDl = $('#rules-group-datalist');
+    if (rulesDl) rulesDl.innerHTML = buildGroupDatalistOptions();
+    const ovDl = $('#ov-group-datalist');
+    if (ovDl) ovDl.innerHTML = buildGroupDatalistOptions();
+    const hint = $('#rules-scope-group-name');
+    if (hint) hint.innerHTML = renderScopeGroupHintHTML(state.rules.scopeGroup);
+    const ovHint = $('#ov-preview-group-name');
+    if (ovHint) ovHint.innerHTML = renderScopeGroupHintHTML(state.overview.previewGroup);
+  }
+
   function buildGroupDatalistOptions() {
     const set = new Set(knownGroupsSorted().map((g) => g.gid));
+    Object.keys(state.overview.data?.group_names || {}).forEach((g) => { if (g) set.add(String(g)); });
     const r = state.rules.data || {};
     Object.keys(r.group_rules || {}).forEach((g) => set.add(g));
     Object.keys(r.group_admins || {}).forEach((g) => set.add(g));
@@ -412,7 +496,7 @@
     });
     const ag = state.air.data?.config?.allowed_groups;
     if (Array.isArray(ag)) ag.forEach((g) => { if (g && g !== '*') set.add(String(g)); });
-    return Array.from(set).map((g) => `<option value="${esc(g)}"></option>`).join('');
+    return Array.from(set).map((g) => formatGroupOption(g)).join('');
   }
 
   async function fetchRulesScopeOverview() {
@@ -434,6 +518,7 @@
       r.scopeOvKey = key;
       if (data?.policy) state.policy = data.policy;
       if (data?.known_groups) state.knownGroups = data.known_groups;
+      if (mergeGroupNames(data)) refreshGroupNameUI();
     } catch (err) {
       if (seq === r.scopeOvSeq) console.warn('[PaperGate] 读取群能力概览失败:', err);
     } finally {
@@ -459,6 +544,7 @@
       state.rules.scopeOvKey = key;
       if (data?.policy) state.policy = data.policy;
       if (data?.known_groups) state.knownGroups = data.known_groups;
+      if (mergeGroupNames(data)) refreshGroupNameUI();
     } catch (err) {
       if (seq === state.rules.scopeOvSeq) showToast(errText(err), 'error');
     } finally {
@@ -577,6 +663,7 @@
               state.rules.scopeOvKey = `group:${id}`;
               if (d?.policy) state.policy = d.policy;
               if (d?.known_groups) state.knownGroups = d.known_groups;
+              mergeGroupNames(d);
             })
             : Promise.resolve();
           await Promise.all([loadRules(true), loadOverview(true), scopeOvPromise]);
@@ -738,6 +825,7 @@
         state.rules.scopeOvKey = `group:${curId}`;
         if (ovData?.policy) state.policy = ovData.policy;
         if (ovData?.known_groups) state.knownGroups = ovData.known_groups;
+        mergeGroupNames(ovData);
       }
       await loadOverview(true);
       refreshPolicyBanners();
@@ -785,6 +873,7 @@
           <div class="scope-field" id="ov-preview-group-wrap" ${state.overview.previewType === 'group' ? '' : 'hidden'}>
             <label class="field-label" for="ov-preview-group">群号</label>
             <input class="input" id="ov-preview-group" data-input="ov-preview-group" placeholder="输入群号，如 123456789" value="${esc(state.overview.previewGroup)}" list="ov-group-datalist">
+            <div class="scope-group-name-hint" id="ov-preview-group-name">${renderScopeGroupHintHTML(state.overview.previewGroup)}</div>
           </div>
           <div class="scope-field" id="ov-preview-umo-wrap" ${state.overview.previewType === 'umo' ? '' : 'hidden'}>
             <label class="field-label" for="ov-preview-umo">UMO（unified_msg_origin）</label>
@@ -885,6 +974,13 @@
       <div class="form-row mb-12">
         <span class="muted small">生效作用域：</span>
         <span class="badge badge-primary mono">${esc(active.scope || 'global')}</span>
+        ${state.overview.previewType === 'group' && (state.overview.previewGroup.trim() || String(active.scope || '').replace(/^group:/, ''))
+          ? (() => {
+              const gid = state.overview.previewGroup.trim() || String(active.scope || '').replace(/^group:/, '');
+              const gn = groupNameOf(gid);
+              return gn ? `<span class="badge badge-info scope-group-inline-badge" title="${esc(groupLabel(gid))}">${icon('users')} ${esc(gn)}</span>` : '';
+            })()
+          : ''}
         <span class="badge ${mode === 'whitelist' ? 'badge-warn' : 'badge-neutral'}">${mode === 'whitelist' ? '白名单模式 (whitelist)' : '黑名单模式 (blacklist)'}</span>
         <span class="muted small">名单项数：${plugins.length}</span>
       </div>
@@ -995,6 +1091,7 @@
           <div class="scope-field" id="rules-scope-group-wrap" ${state.rules.scopeType === 'group' ? '' : 'hidden'}>
             <label class="field-label" for="rules-scope-group">目标群号</label>
             <input class="input" id="rules-scope-group" data-input="rules-scope-group" list="rules-group-datalist" placeholder="输入群号（支持搜索已有群）" value="${esc(state.rules.scopeGroup)}">
+            <div class="scope-group-name-hint" id="rules-scope-group-name">${renderScopeGroupHintHTML(state.rules.scopeGroup)}</div>
           </div>
           <div class="scope-field" id="rules-scope-umo-wrap" ${state.rules.scopeType === 'umo' ? '' : 'hidden'}>
             <label class="field-label" for="rules-scope-umo">目标 UMO</label>
@@ -1032,13 +1129,35 @@
         ${all.length
           ? `<div class="chip-list mt-8">
               ${shown.map((g) => `
-                <button type="button" class="known-group-chip ${g.gid === currentGid ? 'active' : ''}" data-action="pick-known-group" data-gid="${esc(g.gid)}" title="最近活跃：${esc(fmtTime(g.last_seen))}">
-                  <span class="mono">${esc(g.gid)}</span>
+                <button type="button" class="known-group-chip ${g.gid === currentGid ? 'active' : ''}" data-action="pick-known-group" data-gid="${esc(g.gid)}" title="${esc(groupLabel(g.gid))} · 最近活跃：${esc(fmtTime(g.last_seen))}">
+                  ${groupNameOf(g.gid) ? `<span class="kg-name">${esc(groupNameOf(g.gid))}</span> <span class="kg-gid mono">${esc(g.gid)}</span>` : `<span class="kg-gid mono">${esc(g.gid)}</span>`}
                   ${g.platform ? `<span class="known-group-platform">${esc(g.platform)}</span>` : ''}
                   ${(state.rules.data?.group_rules || {})[g.gid] ? '<i class="dot ok" title="已配置独立规则"></i>' : ''}
                 </button>`).join('')}
             </div>`
           : ''}
+        ${renderGroupRulesSummaryHTML()}
+      </div>`;
+  }
+
+  function renderGroupRulesSummaryHTML() {
+    if (state.rules.scopeType !== 'group') return '';
+    const groupRules = state.rules.data?.group_rules || {};
+    const gids = Object.keys(groupRules);
+    if (!gids.length) return '';
+    return `
+      <div class="group-rules-summary mt-8">
+        <span class="small muted">已配置群规则（${gids.length}）：</span>
+        <div class="chip-list mt-4">
+          ${gids.map((gid) => {
+            const name = groupNameOf(gid);
+            const modeText = groupRules[gid]?.mode === 'whitelist' ? '白名单' : '黑名单';
+            return `<button type="button" class="badge ${gid === state.rules.scopeGroup.trim() ? 'badge-primary' : 'badge-neutral'} group-rule-bucket-chip" data-action="pick-known-group" data-gid="${esc(gid)}" title="${esc(groupLabel(gid))} · ${modeText}模式">
+              ${name ? `<span class="group-rule-bucket-name">${esc(name)}</span><span class="mono group-rule-bucket-gid">${esc(gid)}</span>` : `<span class="mono">${esc(gid)}</span>`}
+              <span class="muted group-rule-bucket-mode">${modeText}</span>
+            </button>`;
+          }).join('')}
+        </div>
       </div>`;
   }
 
@@ -1053,6 +1172,8 @@
     if (umoWrap) umoWrap.hidden = true;
     const groupInput = $('#rules-scope-group');
     if (groupInput) groupInput.value = state.rules.scopeGroup;
+    const groupNameHint = $('#rules-scope-group-name');
+    if (groupNameHint) groupNameHint.innerHTML = renderScopeGroupHintHTML(state.rules.scopeGroup);
     const kgWrap = $('#rules-known-groups');
     if (kgWrap) kgWrap.innerHTML = renderKnownGroupsHTML();
   }
@@ -1064,12 +1185,13 @@
     }
     const bucket = type === 'group' ? (rules.group_rules || {}) : (rules.umo_rules || {});
     const found = bucket[id];
-    if (found) return { rule: found, exists: true, inheritedMode: false, label: `${type}:${id}` };
+    const groupText = type === 'group' && groupNameOf(id) ? `group:${groupLabel(id)}` : `${type}:${id}`;
+    if (found) return { rule: found, exists: true, inheritedMode: false, label: groupText };
     return {
       rule: { mode: globalRule.mode || 'blacklist', plugins: [] },
       exists: false,
       inheritedMode: true,
-      label: id ? `${type}:${id}` : type,
+      label: id ? groupText : type,
     };
   }
 
@@ -1161,7 +1283,7 @@
           <div class="card-header">
             <div>
               <h3 class="card-title">${icon('shield')} 本群能力快捷开关</h3>
-              <p class="card-desc">当前群：<span class="mono">${esc(id)}</span> · 一键按群授权大脑或插件能力，立即生效</p>
+              <p class="card-desc">当前群：<span class="mono">${esc(id)}</span>${groupInlineSuffixHTML(type, id)} · 一键按群授权大脑或插件能力，立即生效</p>
             </div>
             <div class="card-actions">
               ${isImplicitSilent
@@ -1250,7 +1372,7 @@
               <div class="card-header">
                 <div>
                   <h3 class="card-title">${icon('users')} 群管理员（L0.5）</h3>
-                  <p class="card-desc">群 ${esc(id)} 的 L0.5 管理员可自助调整本群功能放行，但无权任免其他群管理员</p>
+                  <p class="card-desc">群 ${esc(id)}${groupInlineSuffixHTML(type, id)} 的 L0.5 管理员可自助调整本群功能放行，但无权任免其他群管理员</p>
                 </div>
                 <span class="badge badge-info">${admins.length} 人</span>
               </div>
@@ -1291,7 +1413,7 @@
             ${type === 'group' && id ? `
               <hr class="divider">
               <div class="form-row mb-8" style="justify-content:space-between">
-                <strong class="small">群级黑名单（仅群 ${esc(id)}）</strong>
+                <strong class="small">群级黑名单（仅群 ${esc(id)}${groupInlineSuffixHTML(type, id)}）</strong>
                 <span class="badge badge-neutral">${groupUb.length}</span>
               </div>
               <div class="chip-list mb-8">
@@ -1652,7 +1774,11 @@
       </div>
       <div class="chip-list mb-12">
         ${scopes.length
-          ? scopes.map((s) => `<span class="chip mono">${esc(s)}<button class="chip-remove" data-action="restore-brain-scope" data-scope="${esc(s)}" title="恢复开启大脑">${icon('check')}</button></span>`).join('')
+          ? scopes.map((s) => {
+              const gid = String(s).startsWith('group:') ? String(s).slice(6) : '';
+              const gn = gid ? groupNameOf(gid) : '';
+              return `<span class="chip" title="${esc(s)}">${gn ? `<span>${esc(gn)}</span> <span class="mono small muted">${esc(gid)}</span>` : `<span class="mono">${esc(s)}</span>`}<button class="chip-remove" data-action="restore-brain-scope" data-scope="${esc(s)}" title="恢复开启大脑">${icon('check')}</button></span>`;
+            }).join('')
           : '<span class="small muted">没有单独关闭大脑的群或会话</span>'}
       </div>
       ${scopes.length ? `<div class="mb-12"><button class="btn btn-sm btn-soft" data-action="restore-all-brain">一键恢复全部单独关闭项</button></div>` : ''}
@@ -2494,6 +2620,7 @@
     switch (key) {
       case 'ov-preview-group':
         state.overview.previewGroup = val;
+        { const hint = $('#ov-preview-group-name'); if (hint) hint.innerHTML = renderScopeGroupHintHTML(val); }
         return;
       case 'ov-preview-umo':
         state.overview.previewUmo = val;
@@ -2504,6 +2631,7 @@
         return;
       case 'rules-scope-group':
         state.rules.scopeGroup = val;
+        { const hint = $('#rules-scope-group-name'); if (hint) hint.innerHTML = renderScopeGroupHintHTML(val); }
         renderRulesPanels();
         if ($('#rules-known-groups')) $('#rules-known-groups').innerHTML = renderKnownGroupsHTML();
         return;

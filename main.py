@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import time
 import traceback
 from collections.abc import AsyncGenerator, AsyncIterator
 from pathlib import Path
@@ -77,6 +78,8 @@ class PaperGate(Star):
         self.engine = GateEngine()
         self._rule_lock = asyncio.Lock()
         self._last_known_groups_save = 0.0
+        self._group_names_cache: tuple[float, dict[str, str]] | None = None
+        self._group_names_lock = asyncio.Lock()
 
         self.loader = ModuleLoader(
             Path(__file__).resolve().parent,
@@ -231,6 +234,70 @@ class PaperGate(Star):
     ) -> None:
         self.brain.on_llm_response(event, response)
 
+    async def fetch_group_names(self, force: bool = False) -> dict[str, str]:
+        """从 OneBot 适配器拉取群号到群名的映射（带 120s 缓存与并发锁，绝不抛异常）。"""
+        now = time.time()
+        cache = getattr(self, "_group_names_cache", None)
+        if not force and cache is not None and now - cache[0] < 120.0:
+            names = dict(cache[1])
+            self.engine.set_group_names(names)
+            return names
+
+        lock = getattr(self, "_group_names_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._group_names_lock = lock
+        async with lock:
+            now = time.time()
+            cache = self._group_names_cache
+            if not force and cache is not None and now - cache[0] < 120.0:
+                names = dict(cache[1])
+                self.engine.set_group_names(names)
+                return names
+
+            insts = (
+                getattr(
+                    getattr(self.context, "platform_manager", None),
+                    "platform_insts",
+                    [],
+                )
+                or []
+            )
+            call_action = None
+            for inst in insts:
+                candidate = getattr(getattr(inst, "bot", None), "call_action", None)
+                if callable(candidate):
+                    call_action = candidate
+                    break
+
+            if call_action is None:
+                self.logger.debug("无可用 OneBot 适配器，跳过拉取群名列表")
+                return dict(cache[1]) if cache is not None else {}
+
+            try:
+                result = await asyncio.wait_for(
+                    call_action("get_group_list"), timeout=8.0
+                )
+                items = result.get("data") if isinstance(result, dict) else result
+                if not isinstance(items, list):
+                    raise ValueError(
+                        f"get_group_list 返回非列表: {type(result).__name__}"
+                    )
+                names = {
+                    str(g["group_id"]): str(g.get("group_name") or "").strip()
+                    for g in items
+                    if isinstance(g, dict)
+                    and g.get("group_id") is not None
+                    and str(g.get("group_name") or "").strip()
+                }
+            except Exception as exc:
+                self.logger.warning("拉取 OneBot 群列表失败，回退缓存: %s", exc)
+                return dict(cache[1]) if cache is not None else {}
+
+            self._group_names_cache = (time.time(), names)
+            self.engine.set_group_names(names)
+            return dict(names)
+
     # ------------------------------------------------------------------
     # 总路由 handler：附属模块指令、被动监听器与大脑接管统一入口
     # ------------------------------------------------------------------
@@ -249,7 +316,12 @@ class PaperGate(Star):
         if not event.is_private_chat():
             gid = str(event.get_group_id() or "").strip()
             if gid:
-                self.engine.note_group_seen(gid, str(event.get_platform_name() or ""))
+                msg_obj = getattr(event, "message_obj", None)
+                grp = getattr(msg_obj, "group", None)
+                gname = str(getattr(grp, "group_name", "") or "").strip()
+                self.engine.note_group_seen(
+                    gid, str(event.get_platform_name() or ""), label=gname
+                )
                 now = asyncio.get_running_loop().time()
                 last_save = getattr(self, "_last_known_groups_save", 0.0)
                 if not last_save or now - last_save >= 60.0:
