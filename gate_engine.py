@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import copy
+import time
 from collections.abc import Iterable
 from typing import Any
 
@@ -24,8 +25,10 @@ DEFAULT_RULES_DOC: dict[str, Any] = {
     "protected_plugins": [BUILTIN_COMMANDS_NAME],
 }
 
+_KNOWN_GROUPS_LIMIT = 200
 _VALID_MODES = ("blacklist", "whitelist")
 _VALID_SCOPES = ("global", "group", "umo")
+_VALID_GROUP_CAPABILITIES = ("brain", "plugins")
 
 
 def normalize_plugin_name(raw: Any) -> str:
@@ -212,6 +215,46 @@ class GateEngine:
                 if s_item and s_item not in brain_disabled_groups:
                     brain_disabled_groups.append(s_item)
 
+        default_group_mode = rules_doc.get("default_group_mode", "normal")
+        if default_group_mode not in ("silent", "normal"):
+            default_group_mode = "normal"
+        private_default_brain_raw = rules_doc.get("private_default_brain", True)
+        private_default_brain = (
+            private_default_brain_raw
+            if isinstance(private_default_brain_raw, bool)
+            else True
+        )
+
+        known_groups: dict[str, dict[str, Any]] = {}
+        raw_known = rules_doc.get("known_groups")
+        if isinstance(raw_known, dict):
+            for gid, info in raw_known.items():
+                s_gid = str(gid or "").strip()
+                if not s_gid or not isinstance(info, dict):
+                    continue
+                try:
+                    last_seen = float(info.get("last_seen", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    last_seen = 0.0
+                known_groups[s_gid] = {
+                    "platform": str(info.get("platform") or ""),
+                    "last_seen": last_seen,
+                    "label": str(info.get("label") or ""),
+                }
+        known_groups = self._prune_known_groups(known_groups)
+
+        group_capabilities: dict[str, dict[str, bool]] = {}
+        raw_caps = rules_doc.get("group_capabilities")
+        if isinstance(raw_caps, dict):
+            for gid, caps in raw_caps.items():
+                s_gid = str(gid or "").strip()
+                if not s_gid or not isinstance(caps, dict):
+                    continue
+                group_capabilities[s_gid] = {
+                    "brain": bool(caps.get("brain", False)),
+                    "plugins": bool(caps.get("plugins", False)),
+                }
+
         new_state = {
             "version": 1,
             "global_rule": _normalize_scope_rule(rules_doc.get("global_rule")),
@@ -222,8 +265,26 @@ class GateEngine:
             "protected_plugins": protected,
             "brain_disabled_scopes": brain_disabled_groups,
             "group_admins": self._normalize_group_admins(rules_doc.get("group_admins")),
+            "default_group_mode": default_group_mode,
+            "private_default_brain": private_default_brain,
+            "known_groups": known_groups,
+            "group_capabilities": group_capabilities,
         }
         self._state = new_state
+
+    @staticmethod
+    def _prune_known_groups(
+        known_groups: dict[str, dict[str, Any]],
+    ) -> dict[str, dict[str, Any]]:
+        """按最近活跃时间保留最多 _KNOWN_GROUPS_LIMIT 个群。"""
+        if len(known_groups) <= _KNOWN_GROUPS_LIMIT:
+            return known_groups
+        ordered = sorted(
+            known_groups.items(),
+            key=lambda item: float(item[1].get("last_seen", 0.0)),
+            reverse=True,
+        )[:_KNOWN_GROUPS_LIMIT]
+        return dict(ordered)
 
     @staticmethod
     def _normalize_group_admins(raw: Any) -> dict[str, list[str]]:
@@ -312,10 +373,11 @@ class GateEngine:
     def get_effective_rule(self, event: Any) -> tuple[str, dict[str, Any]]:
         """获取当前事件命中的作用域标签与规则副本。
 
-        优先级：umo_rules > group_rules（群聊）> global_rule。
+        优先级：umo_rules > group_rules（群聊）> 隐式静默群规则 > global_rule。
 
         Returns:
-            (作用域标签, 规则深拷贝)，标签形如 "umo:..." / "group:123" / "global"。
+            (作用域标签, 规则深拷贝)，标签形如 "umo:..." / "group:123" /
+            "group_default_silent:123" / "global"。
         """
         umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
         state = self._state
@@ -330,7 +392,64 @@ class GateEngine:
         if gid and gid in state["group_rules"]:
             return f"group:{gid}", copy.deepcopy(state["group_rules"][gid])
 
+        if gid and state.get("default_group_mode") == "silent":
+            return f"group_default_silent:{gid}", {
+                "mode": "whitelist",
+                "plugins": [],
+            }
+
         return "global", copy.deepcopy(state["global_rule"])
+
+    def is_implicit_silent(self, event: Any) -> bool:
+        """判断当前事件是否处于「默认群静默」隐式作用域（未命中显式 UMO/群桶）。"""
+        if event.is_private_chat():
+            return False
+        gid = str(event.get_group_id() or "").strip()
+        if not gid or self._state.get("default_group_mode") != "silent":
+            return False
+        state = self._state
+        umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        if umo and umo in state["umo_rules"]:
+            return False
+        return gid not in state["group_rules"]
+
+    def set_default_policy(
+        self,
+        default_group_mode: str | None = None,
+        private_default_brain: bool | None = None,
+    ) -> None:
+        """设置默认群策略与私聊默认大脑开关。
+
+        Raises:
+            ValueError: default_group_mode 非 silent/normal 或 private_default_brain 非布尔。
+        """
+        if default_group_mode is not None and default_group_mode not in (
+            "silent",
+            "normal",
+        ):
+            raise ValueError("default_group_mode 必须为 silent 或 normal")
+        if private_default_brain is not None and not isinstance(
+            private_default_brain, bool
+        ):
+            raise ValueError("private_default_brain 必须为布尔值")
+        if default_group_mode is not None:
+            self._state["default_group_mode"] = default_group_mode
+        if private_default_brain is not None:
+            self._state["private_default_brain"] = private_default_brain
+
+    def note_group_seen(
+        self, group_id: Any, platform: str = "", label: str = ""
+    ) -> None:
+        """记录一个近期活跃过的群（纯内存更新，KV 落盘由调用方节流执行）。"""
+        gid = _normalize_id(group_id, "群号")
+        known = self._state.setdefault("known_groups", {})
+        info = known.get(gid, {})
+        known[gid] = {
+            "platform": str(platform or info.get("platform") or ""),
+            "last_seen": time.time(),
+            "label": str(label or info.get("label") or ""),
+        }
+        self._state["known_groups"] = self._prune_known_groups(known)
 
     def is_user_blacklisted(self, event: Any) -> bool:
         """判断用户是否命中全局或当前群黑名单（兼容平台前缀 ID 防撞号）。"""
@@ -362,8 +481,9 @@ class GateEngine:
     ) -> bool:
         """判定目标插件/附属模块在当前事件上下文中是否允许使用。
 
-        判定顺序：paper_gate 硬保护 → builtin_commands 开关保护 → protected_plugins /
-        extra_protected → 管理员豁免 → 用户黑名单 → 当前作用域黑白名单。
+        判定顺序：paper_gate 硬保护 → builtin_commands 开关保护 →
+        （隐式静默群跳过 protected_plugins 与管理员豁免）→ protected_plugins /
+        extra_protected → 管理员豁免 → 用户黑名单 → 群快捷能力简档 / 当前作用域黑白名单。
         """
         name = normalize_plugin_name(target_name)
         if not name or name == PLUGIN_NAME:
@@ -372,19 +492,31 @@ class GateEngine:
         if name == BUILTIN_COMMANDS_NAME and protect_builtin_commands:
             return True
 
+        implicit_silent = self.is_implicit_silent(event)
         state = self._state
-        protected_set = set(state["protected_plugins"]) | {
-            normalize_plugin_name(p) for p in extra_protected if p is not None
-        }
-        protected_set.discard("")
-        if name in protected_set:
-            return True
+        if not implicit_silent:
+            protected_set = set(state["protected_plugins"]) | {
+                normalize_plugin_name(p) for p in extra_protected if p is not None
+            }
+            protected_set.discard("")
+            if name in protected_set:
+                return True
 
-        if admin_bypass and event.is_admin():
-            return True
+            if admin_bypass and event.is_admin():
+                return True
 
         if self.is_user_blacklisted(event):
             return False
+
+        # 显式配置了群快捷能力简档时，按精确能力开关短路（brain 还受单群关闭名单约束）
+        gid = str(event.get_group_id() or "").strip()
+        caps = state.get("group_capabilities", {}).get(gid)
+        if not event.is_private_chat() and gid and caps is not None:
+            if name == "brain":
+                if not caps.get("brain", False):
+                    return False
+                return self.is_brain_enabled_for(event, True)
+            return bool(caps.get("plugins", False))
 
         _, rule = self.get_effective_rule(event)
         plugins = rule["plugins"]
@@ -410,9 +542,12 @@ class GateEngine:
             True 表示该会话的非保护功能整体被封禁。
         """
         # 管理员豁免时不因黑白名单触发整体阻断
-        if admin_bypass and event.is_admin():
+        implicit_silent = self.is_implicit_silent(event)
+        if not implicit_silent and admin_bypass and event.is_admin():
             return False
         if self.is_user_blacklisted(event):
+            return True
+        if implicit_silent:
             return True
 
         candidates = [
@@ -465,6 +600,7 @@ class GateEngine:
             state["global_rule"]["mode"] = mode_str
         elif st == "group":
             assert sid is not None
+            self._state.get("group_capabilities", {}).pop(sid, None)
             rule = state["group_rules"].get(sid, {"mode": mode_str, "plugins": []})
             rule["mode"] = mode_str
             state["group_rules"][sid] = rule
@@ -497,6 +633,9 @@ class GateEngine:
             rule = self._state["global_rule"]
         else:
             assert sid is not None
+            if st == "group":
+                # 手动细粒度调整某群插件时，退出群快捷能力简档模式，避免两套规则冲突
+                self._state.get("group_capabilities", {}).pop(sid, None)
             bucket = (
                 self._state["group_rules"]
                 if st == "group"
@@ -516,6 +655,67 @@ class GateEngine:
                 plugins.append(name)
             elif allowed and name in plugins:
                 plugins.remove(name)
+
+    def set_group_capability(
+        self, group_id: str | int, capability: str, enabled: bool
+    ) -> dict[str, Any]:
+        """按群快捷设置大脑或插件能力开关（自动建桶并同步简档与桶规则）。
+
+        Args:
+            group_id: 群号（字符串或整数）。
+            capability: "brain" 或 "plugins"。
+            enabled: 是否开启该能力。
+
+        Returns:
+            该群更新后的规则桶深拷贝。
+
+        Raises:
+            ValueError: 群号为空、capability 非 brain/plugins 或 enabled 非布尔值。
+        """
+        gid = _normalize_id(group_id, "群号")
+        if capability not in _VALID_GROUP_CAPABILITIES:
+            raise ValueError(
+                f"capability 必须为 brain 或 plugins，收到: {capability!r}"
+            )
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled 必须为布尔值")
+
+        state = self._state
+        bucket = state["group_rules"].get(gid)
+        if bucket is None:
+            # 建桶即脱离隐式默认静默；随后按精确能力状态收紧
+            bucket = {"mode": "blacklist", "plugins": []}
+            state["group_rules"][gid] = bucket
+
+        caps = state.setdefault("group_capabilities", {}).get(gid)
+        if caps is None:
+            # 新建桶或首次切换为快捷能力模式时默认两项都关，确保「开 brain 就只开大脑」
+            caps = {"brain": False, "plugins": False}
+            state["group_capabilities"][gid] = caps
+        caps[capability] = enabled
+
+        # 把目标能力同步到黑白名单桶，让面板桶视图与实际判定一致
+        target_mode = "whitelist"
+        plugins: list[str] = []
+        if caps["brain"]:
+            plugins.append("brain")
+        if caps["plugins"]:
+            plugins.append("*")
+        bucket["mode"] = target_mode
+        bucket["plugins"] = plugins
+
+        # 大脑开启时确保不在 brain_disabled_scopes 中
+        if capability == "brain":
+            self.set_brain_enabled_for("group", gid, enabled)
+
+        return copy.deepcopy(bucket)
+
+    @staticmethod
+    def _bucket_allows_third_party(rule: dict[str, Any]) -> bool:
+        """推导某规则桶是否整体放行第三方插件（不含 brain/paper_gate）。"""
+        plugins = rule.get("plugins", [])
+        matched = "*" in plugins
+        return (not matched) if rule.get("mode") == "blacklist" else matched
 
     def is_whitelist_mode(self, event: Any) -> bool:
         """返回当前事件生效的作用域是否为白名单模式。"""
@@ -547,8 +747,9 @@ class GateEngine:
         Returns:
             True 表示应直接静默终止事件并阻止默认 LLM。
         """
-        if admin_bypass and event.is_admin():
-            return False
+        if not self.is_implicit_silent(event):
+            if admin_bypass and event.is_admin():
+                return False
         if block_llm_when_blocked and self.is_user_blacklisted(event):
             return True
         if self.is_whitelist_mode(event):
@@ -598,6 +799,10 @@ class GateEngine:
             gid = str(event.get_group_id() or "").strip()
             if gid and f"group:{gid}" in disabled:
                 return False
+        if event.is_private_chat() and not self._state.get(
+            "private_default_brain", True
+        ):
+            return False
         return True
 
     def set_brain_enabled_for(
@@ -641,6 +846,7 @@ class GateEngine:
         elif st == "group":
             assert sid is not None
             self._state["group_rules"].pop(sid, None)
+            self._state.get("group_capabilities", {}).pop(sid, None)
             if clear_group_users:
                 self._state["user_blacklist_group"].pop(sid, None)
         else:

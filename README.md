@@ -216,9 +216,9 @@ if brain is not None:
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/paper_gate/overview` | 概览（支持 query `group_id` / `umo` 预览生效规则；返回门禁配置、大脑开关与 provider_id、记忆统计、模块与第三方插件清单） |
+| GET | `/paper_gate/overview` | 概览（支持 query `group_id` / `umo` 预览生效规则；返回门禁配置、`policy` 默认策略、`known_groups` 活跃群、大脑开关与 provider_id、记忆统计、模块与第三方插件清单；`active_scope` 含 `is_implicit_silent` 与 `capabilities`） |
 | GET | `/paper_gate/rules` | 获取完整门禁规则 JSON |
-| POST | `/paper_gate/rules/update` | 更新规则，body `{"action": "set_mode"\|"set_plugin"\|"reset_scope"\|"user_blacklist"\|"brain_scope"\|"gadmin"\|"set_global_brain", ...}` |
+| POST | `/paper_gate/rules/update` | 更新规则，body `{"action": "set_mode"\|"set_plugin"\|"reset_scope"\|"user_blacklist"\|"brain_scope"\|"gadmin"\|"set_global_brain"\|"set_default_policy"\|"set_group_capability", ...}` |
 | POST | `/paper_gate/modules/control` | 模块控制，body `{"action": "load"\|"unload"\|"reload"\|"load_all", "module": "名称"}` |
 | GET | `/paper_gate/memory` | 查询长期记忆列表（query `scope`/`limit`）与指定 `umo` 的短期历史 |
 | POST | `/paper_gate/memory/update` | 记忆操作，body `{"action": "add"\|"delete"\|"clear_short"\|"reflect", ...}` |
@@ -231,6 +231,14 @@ if brain is not None:
 **响应信封：**
 - 成功（HTTP 200）：`{"status": "ok", "data": ..., "message": "..."}`
 - 参数或业务错误（HTTP 400）：`{"status": "error", "message": "具体原因", "data": null}`
+
+**默认全群静默策略与按群能力开关：**
+
+- 插件 `initialize()` 首次从 KV 读取 `gate_rules` 时，若其中**不含 `default_group_mode` 键**，会自动写入 `"silent"` 并落盘。此后未在 `group_rules` / `umo_rules` 中显式建桶的群进入**隐式静默**（`group_default_silent:<gid>`，等价于白名单空列表）：禁止大脑、第三方插件 handler/工具、附属模块指令与监听器，**连 L1 全局管理员与 `protected_plugins` 也不豁免**（仅 `paper_gate` 自身 `/gate` 防自锁指令可用）。私聊不受影响，默认开启大脑（受 `private_default_brain` 控制，默认 `true`）。
+- 直接 `GateEngine()` / `load({})` 时 `default_group_mode` 默认为 `"normal"`（保持纯引擎单测与普通实例化的旧行为）。
+- **脱离静默**：给某群显式建桶（`/gate mode ...`、`/gate allow ...` 或 `set_group_capability`）后该群按自己的桶规则走；`/gate reset <群号>` 或 `reset_scope` 会删除桶并**回落到默认全群静默**。手动 `set_mode` / `set_plugin` 会清除该群的 `group_capabilities` 快捷简档，避免两套规则冲突。
+- `set_group_capability`：body `{"action": "set_group_capability", "group_id": "123456", "capability": "brain"|"plugins", "enabled": true|false}`，开启时返回该群精确简档（`capabilities` 返回 `{"brain": bool, "plugins": bool}`；未设快捷简档的群按有效规则推导）。
+- `set_default_policy`：body `{"action": "set_default_policy", "default_group_mode": "silent"|"normal", "private_default_brain": true|false}`（两参数至少传一个），返回最新完整规则文档（`engine.to_dict()`）。
 
 **PowerShell 调用示例（带登录 JWT）：**
 

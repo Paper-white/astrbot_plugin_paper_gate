@@ -76,6 +76,7 @@ class PaperGate(Star):
         self.config: Any = config if config is not None else {}
         self.engine = GateEngine()
         self._rule_lock = asyncio.Lock()
+        self._last_known_groups_save = 0.0
 
         self.loader = ModuleLoader(
             Path(__file__).resolve().parent,
@@ -181,7 +182,15 @@ class PaperGate(Star):
         if not getattr(self, "plugin_id", None):
             self.plugin_id = "paper-white/paper_gate"
         doc = await self.get_kv_data("gate_rules", default=None)
+        need_save_default_policy = not isinstance(doc, dict) or (
+            "default_group_mode" not in doc
+        )
+        if need_save_default_policy:
+            doc = dict(doc) if isinstance(doc, dict) else {}
+            doc["default_group_mode"] = "silent"
         self.engine.load(doc or {})
+        if need_save_default_policy:
+            await self.save_rules()
         await self.loader.load_all()
         install_guards(self.engine, self._guard_flags)
         brain_api._set_brain_service(self.brain)
@@ -235,6 +244,17 @@ class PaperGate(Star):
         # 1. /gate 管理指令让路给原生 command_group 子命令处理
         if self._is_gate_admin_text(text):
             return
+
+        # 记录活跃群（节流落盘，避免每条群消息都写 KV）
+        if not event.is_private_chat():
+            gid = str(event.get_group_id() or "").strip()
+            if gid:
+                self.engine.note_group_seen(gid, str(event.get_platform_name() or ""))
+                now = asyncio.get_running_loop().time()
+                last_save = getattr(self, "_last_known_groups_save", 0.0)
+                if not last_save or now - last_save >= 60.0:
+                    self._last_known_groups_save = now
+                    await self.save_rules()
 
         # 2. 用户黑名单且开启阻断默认 LLM 时早期静默终止（白名单模式留给末尾守卫兜底，以放行白名单内第三方插件）
         if (
@@ -922,8 +942,11 @@ async def gate_reset(self: PaperGate, event: AstrMessageEvent, group_id: str = "
     async with self._rule_lock:
         self.engine.reset_scope(st, sid)
         await self.save_rules()
+    extra = ""
+    if st == "group" and self.engine.to_dict().get("default_group_mode") == "silent":
+        extra = "（当前默认群策略为全群静默，该群未重新开启能力前将禁止一切非门禁回复）"
     yield event.plain_result(
-        f"✅ 已重置 {desc_label} 的作用域规则（用户黑名单保持不变）"
+        f"✅ 已重置 {desc_label} 的作用域规则（用户黑名单保持不变）{extra}"
     )
     event.stop_event()
 

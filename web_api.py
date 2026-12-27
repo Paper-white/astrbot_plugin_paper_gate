@@ -122,10 +122,48 @@ class GateWebAPI:
                 if md.name and md.name != PLUGIN_NAME
             ]
 
+            engine = self.gate.engine
+            state = engine.to_dict()
+            engine_doc = state
+            is_implicit_silent = scope_label.startswith("group_default_silent:") or (
+                bool(group_id)
+                and group_id not in state.get("group_rules", {})
+                and state.get("default_group_mode") == "silent"
+            )
+            explicit_caps = state.get("group_capabilities", {}).get(group_id)
+            if explicit_caps is not None:
+                capabilities = {
+                    "brain": bool(explicit_caps.get("brain", False)),
+                    "plugins": bool(explicit_caps.get("plugins", False)),
+                }
+            else:
+                brain_allowed = engine.is_brain_allowed_by_rule(
+                    sim_event, admin_bypass=False
+                ) and engine.is_brain_enabled_for(
+                    sim_event, bool(brain_cfg.get("enable", False))
+                )
+                capabilities = {
+                    "brain": bool(brain_allowed),
+                    "plugins": engine.is_plugin_allowed(
+                        sim_event,
+                        "__capability_probe_third_party__",
+                        admin_bypass=False,
+                    ),
+                }
+
             loader = self.gate.loader
             return self._ok(
                 {
                     "config": gate_flags,
+                    "policy": {
+                        "default_group_mode": engine_doc.get(
+                            "default_group_mode", "normal"
+                        ),
+                        "private_default_brain": engine_doc.get(
+                            "private_default_brain", True
+                        ),
+                    },
+                    "known_groups": engine_doc.get("known_groups", {}),
                     "brain": {
                         "enable": bool(brain_cfg.get("enable", False)),
                         "system_prompt": brain_cfg.get("system_prompt", ""),
@@ -147,14 +185,16 @@ class GateWebAPI:
                         "rule": rule,
                         "group_id": group_id,
                         "umo": umo,
+                        "is_implicit_silent": bool(is_implicit_silent),
+                        "capabilities": capabilities,
                     },
                     "modules": loader.list_modules_info(),
                     "failed_modules": dict(loader.failed_modules),
                     "third_party_plugins": third_party,
                     "brain_disabled_scopes": list(
-                        self.gate.engine.to_dict().get("brain_disabled_scopes", [])
+                        engine_doc.get("brain_disabled_scopes", [])
                     ),
-                    "global_rule": self.gate.engine.to_dict()["global_rule"],
+                    "global_rule": engine_doc["global_rule"],
                 }
             )
         except Exception as exc:
@@ -166,7 +206,7 @@ class GateWebAPI:
         return self._ok(self.gate.engine.to_dict())
 
     async def update_rules(self) -> Any:
-        """更新门禁规则（action: set_mode / set_plugin / reset_scope / user_blacklist）。"""
+        """更新门禁规则（action: set_mode / set_plugin / set_default_policy / set_group_capability 等）。"""
         body = await self._json_body()
         if body is None:
             return self._bad("请求体必须是合法的 JSON 对象")
@@ -248,6 +288,38 @@ class GateWebAPI:
                     if not self._is_bool(body.get("enabled")):
                         return self._bad("enabled 必须为布尔值 true 或 false")
                     engine.set_group_admin(str(gid).strip(), uid, body["enabled"])
+                elif action == "set_default_policy":
+                    dgm = body.get("default_group_mode")
+                    pdb = body.get("private_default_brain")
+                    if dgm is None and pdb is None:
+                        return self._bad(
+                            "default_group_mode 与 private_default_brain 至少传一个"
+                        )
+                    if dgm is not None and dgm not in ("silent", "normal"):
+                        return self._bad("default_group_mode 必须为 silent 或 normal")
+                    if pdb is not None and not self._is_bool(pdb):
+                        return self._bad(
+                            "private_default_brain 必须为布尔值 true 或 false"
+                        )
+                    engine.set_default_policy(
+                        default_group_mode=dgm,
+                        private_default_brain=pdb,
+                    )
+                elif action == "set_group_capability":
+                    gid = body.get("group_id")
+                    if (
+                        gid is None
+                        or isinstance(gid, bool)
+                        or not isinstance(gid, (str, int))
+                        or not str(gid).strip()
+                    ):
+                        return self._bad("group_id 必须为非空字符串或数字")
+                    capability = body.get("capability")
+                    if capability not in ("brain", "plugins"):
+                        return self._bad("capability 必须为 brain 或 plugins")
+                    if not self._is_bool(body.get("enabled")):
+                        return self._bad("enabled 必须为布尔值 true 或 false")
+                    engine.set_group_capability(gid, capability, body["enabled"])
                 else:
                     return self._bad(f"不支持的 action: {action!r}")
 

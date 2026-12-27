@@ -41,6 +41,8 @@
     mode: 'init', // init | bridge | direct | unavailable
     collapsed: false,
     globalSearch: '',
+    policy: null,
+    knownGroups: {},
     overview: {
       data: null,
       loading: false,
@@ -64,6 +66,11 @@
       gadminInput: '',
       gBlackInput: '',
       uBlackInput: '',
+      knownExpanded: false,
+      scopeOv: null,
+      scopeOvKey: '',
+      scopeOvLoading: false,
+      scopeOvSeq: 0,
     },
     modules: { actionLoading: '' },
     brain: {
@@ -349,6 +356,8 @@
   function loadOverview(force = false, params = {}) {
     const isDefaultPreview = !params.group_id && !params.umo;
     if (!force && state.overview.data && isDefaultPreview) {
+      if (state.overview.data.policy) state.policy = state.overview.data.policy;
+      if (state.overview.data.known_groups) state.knownGroups = state.overview.data.known_groups;
       return Promise.resolve(state.overview.data);
     }
     if (!force && inflight.has('overview')) return inflight.get('overview');
@@ -356,6 +365,8 @@
     const p = apiGet('overview', params)
       .then((data) => {
         state.overview.data = data || {};
+        if (data?.policy) state.policy = data.policy;
+        if (data?.known_groups) state.knownGroups = data.known_groups || {};
         state.overview.error = null;
         state.overview.loaded = true;
         return state.overview.data;
@@ -370,6 +381,89 @@
       });
     inflight.set('overview', p);
     return p;
+  }
+
+  function getPolicy() {
+    const ovPolicy = state.overview.data?.policy;
+    const base = ovPolicy || state.policy || {};
+    return {
+      default_group_mode: base.default_group_mode === 'normal' ? 'normal' : (base.default_group_mode === 'silent' ? 'silent' : 'normal'),
+      private_default_brain: base.private_default_brain !== false,
+    };
+  }
+
+  function knownGroupsSorted() {
+    const entries = Object.entries(state.knownGroups || {}).map(([gid, info]) => ({
+      gid: String(gid),
+      platform: String(info?.platform || '').trim(),
+      last_seen: Number(info?.last_seen || 0),
+    }));
+    return entries.sort((a, b) => b.last_seen - a.last_seen);
+  }
+
+  function buildGroupDatalistOptions() {
+    const set = new Set(knownGroupsSorted().map((g) => g.gid));
+    const r = state.rules.data || {};
+    Object.keys(r.group_rules || {}).forEach((g) => set.add(g));
+    Object.keys(r.group_admins || {}).forEach((g) => set.add(g));
+    Object.keys(r.user_blacklist_group || {}).forEach((g) => set.add(g));
+    (r.brain_disabled_scopes || []).forEach((s) => {
+      if (String(s).startsWith('group:')) set.add(String(s).slice(6));
+    });
+    const ag = state.air.data?.config?.allowed_groups;
+    if (Array.isArray(ag)) ag.forEach((g) => { if (g && g !== '*') set.add(String(g)); });
+    return Array.from(set).map((g) => `<option value="${esc(g)}"></option>`).join('');
+  }
+
+  async function fetchRulesScopeOverview() {
+    const { type, id } = currentRuleScope();
+    const r = state.rules;
+    const key = type === 'group' && id ? `group:${id}` : '';
+    if (!key) {
+      r.scopeOv = null;
+      r.scopeOvKey = '';
+      return;
+    }
+    if (r.scopeOvKey === key && r.scopeOv) return;
+    const seq = ++r.scopeOvSeq;
+    r.scopeOvLoading = true;
+    try {
+      const data = await apiGet('overview', { group_id: id });
+      if (seq !== r.scopeOvSeq) return;
+      r.scopeOv = data || null;
+      r.scopeOvKey = key;
+      if (data?.policy) state.policy = data.policy;
+      if (data?.known_groups) state.knownGroups = data.known_groups;
+    } catch (err) {
+      if (seq === r.scopeOvSeq) console.warn('[PaperGate] 读取群能力概览失败:', err);
+    } finally {
+      if (seq === r.scopeOvSeq) r.scopeOvLoading = false;
+    }
+  }
+
+  async function refreshRulesScopeOverview(force = false) {
+    const { type, id } = currentRuleScope();
+    const key = type === 'group' && id ? `group:${id}` : '';
+    if (!force && state.rules.scopeOvKey === key && state.rules.scopeOv) return;
+    if (!key) {
+      state.rules.scopeOv = null;
+      state.rules.scopeOvKey = '';
+      return;
+    }
+    const seq = ++state.rules.scopeOvSeq;
+    state.rules.scopeOvLoading = true;
+    try {
+      const data = await apiGet('overview', { group_id: id });
+      if (seq !== state.rules.scopeOvSeq) return;
+      state.rules.scopeOv = data || null;
+      state.rules.scopeOvKey = key;
+      if (data?.policy) state.policy = data.policy;
+      if (data?.known_groups) state.knownGroups = data.known_groups;
+    } catch (err) {
+      if (seq === state.rules.scopeOvSeq) showToast(errText(err), 'error');
+    } finally {
+      if (seq === state.rules.scopeOvSeq) state.rules.scopeOvLoading = false;
+    }
   }
 
   function loadRules(force = false) {
@@ -444,6 +538,7 @@
         renderOverviewResults();
       } else if (tab === 'rules') {
         await Promise.all([loadRules(false), loadOverview(false)]);
+        await fetchRulesScopeOverview();
         renderRulesPanels();
       } else if (tab === 'modules') {
         await loadOverview(false);
@@ -475,7 +570,16 @@
           await Promise.all([loadOverview(true, currentOverviewParams()), loadRules(true)]);
           renderOverviewResults();
         } else if (state.tab === 'rules') {
-          await Promise.all([loadRules(true), loadOverview(true)]);
+          const { type, id } = currentRuleScope();
+          const scopeOvPromise = type === 'group' && id
+            ? apiGet('overview', { group_id: id }).then((d) => {
+              state.rules.scopeOv = d || null;
+              state.rules.scopeOvKey = `group:${id}`;
+              if (d?.policy) state.policy = d.policy;
+              if (d?.known_groups) state.knownGroups = d.known_groups;
+            })
+            : Promise.resolve();
+          await Promise.all([loadRules(true), loadOverview(true), scopeOvPromise]);
           renderRulesPanels();
         } else if (state.tab === 'modules') {
           await loadOverview(true);
@@ -530,6 +634,123 @@
     return `<div class="empty-state">${esc(text)}</div>`;
   }
 
+  // ------------------------------ 全局默认策略卡片 ------------------------------
+  function renderPolicyBannerHTML(variant = 'card') {
+    const policy = getPolicy();
+    const isSilent = policy.default_group_mode === 'silent';
+    const privateOn = policy.private_default_brain;
+    const isCompact = variant === 'compact';
+
+    return `
+      <div class="policy-banner ${isSilent ? 'policy-banner-safe' : 'policy-banner-warn'} ${isCompact ? 'policy-banner-compact' : ''}" id="policy-banner-${variant}">
+        <div class="policy-banner-icon ${isSilent ? '' : 'warn'}">${icon(isSilent ? 'shield' : 'alert')}</div>
+        <div class="policy-banner-main">
+          <div class="policy-banner-title-row">
+            <strong class="policy-banner-title">${isSilent ? '默认全群静默已启用' : '当前为默认放行模式（未配置的群可能回复消息）'}</strong>
+            <span class="badge ${isSilent ? 'badge-success' : 'badge-warn'}">${isSilent ? '新群默认全静默' : '默认放行'}</span>
+          </div>
+          ${isSilent
+            ? `<p class="policy-banner-desc">所有未单独配置的群一律不回复（大脑、插件、默认 LLM 均关闭，连管理员也不豁免；<span class="mono">/gate</span> 管理指令始终可用）。私聊默认${privateOn ? '开启大脑回复' : '回复已关闭（见右侧私聊开关）'}。</p>`
+            : `<p class="policy-banner-desc">未单独配置的群将按全局黑白名单规则放行，可能触发大脑或第三方插件回复。建议开启全群默认静默，再按需为每个群授权。</p>`}
+          <div class="policy-banner-controls">
+            ${isSilent
+              ? `<div class="policy-switch-mini">
+                   <span class="small muted">切回默认放行</span>
+                   <label class="switch">
+                     <input type="checkbox" data-change="toggle-default-group-mode" ${isSilent ? 'checked' : ''} aria-label="默认全群静默开关">
+                     <span class="switch-slider"></span>
+                   </label>
+                 </div>`
+              : `<button class="btn btn-primary btn-sm" data-action="enable-silent-policy">${icon('shield')} 一键开启全群默认静默</button>`}
+            <div class="policy-switch-mini">
+              <span class="small">私聊默认回复</span>
+              <label class="switch">
+                <input type="checkbox" data-change="toggle-private-default-brain" ${privateOn ? 'checked' : ''} aria-label="私聊默认回复">
+                <span class="switch-slider"></span>
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function refreshPolicyBanners() {
+    const rulesSlot = $('#rules-policy-banner');
+    if (rulesSlot) rulesSlot.innerHTML = renderPolicyBannerHTML('rules');
+    const ovSlot = $('#ov-policy-banner');
+    if (ovSlot) ovSlot.innerHTML = renderPolicyBannerHTML('compact');
+    const ovPolicyLine = $('#ov-gate-policy-line');
+    if (ovPolicyLine) {
+      const isSilent = getPolicy().default_group_mode === 'silent';
+      ovPolicyLine.innerHTML = isSilent
+        ? `新群默认策略：<strong class="policy-safe-text">全群静默（需按群授权）</strong>`
+        : `新群默认策略：<strong class="policy-warn-text">默认放行</strong>`;
+    }
+  }
+
+  async function applyDefaultPolicy(body, confirmCfg) {
+    if (confirmCfg) {
+      const ok = await confirmDialog(confirmCfg);
+      if (!ok) {
+        refreshPolicyBanners();
+        return;
+      }
+    }
+    try {
+      await postRulesUpdate({ action: 'set_default_policy', ...body }, null);
+      state.policy = { ...getPolicy(), ...body };
+      showToast(body.default_group_mode === 'silent'
+        ? '已开启默认全群静默（未配置的群一律不回复）'
+        : body.default_group_mode === 'normal'
+          ? '已切换为默认放行模式'
+          : `私聊默认大脑回复已${body.private_default_brain ? '开启' : '关闭'}`);
+      await loadOverview(true);
+      refreshPolicyBanners();
+      if (state.tab === 'rules') {
+        refreshRulesScopeOverview(true).then(() => renderRulesPanels());
+      }
+      updateSidebarStatus();
+    } catch (err) {
+      showToast(errText(err), 'error');
+      refreshPolicyBanners();
+    }
+  }
+
+  async function applyGroupCapability(capability, enabled, inputEl) {
+    const { type, id } = currentRuleScope();
+    if (type !== 'group' || !id) {
+      if (inputEl) inputEl.checked = !enabled;
+      return showToast('请先选择或输入群号', 'info');
+    }
+    if (inputEl) inputEl.disabled = true;
+    try {
+      await postRulesUpdate(
+        { action: 'set_group_capability', group_id: String(id), capability, enabled },
+        capability === 'brain'
+          ? `已${enabled ? '开启' : '关闭'}群 ${id} 的大脑对话能力`
+          : `已${enabled ? '开启' : '关闭'}群 ${id} 的第三方插件与附属模块能力`
+      );
+      // 同步最新 capabilities / is_implicit_silent / 插件放行结果
+      const { type: curType, id: curId } = currentRuleScope();
+      if (curType === 'group' && curId) {
+        const ovData = await apiGet('overview', { group_id: curId });
+        state.rules.scopeOv = ovData || null;
+        state.rules.scopeOvKey = `group:${curId}`;
+        if (ovData?.policy) state.policy = ovData.policy;
+        if (ovData?.known_groups) state.knownGroups = ovData.known_groups;
+      }
+      await loadOverview(true);
+      refreshPolicyBanners();
+      if (state.tab === 'rules') renderRulesPanels();
+      updateSidebarStatus();
+    } catch (err) {
+      if (inputEl) inputEl.checked = !enabled;
+      showToast(errText(err), 'error');
+    } finally {
+      if (inputEl) inputEl.disabled = false;
+    }
+  }
+
   // ==========================================================================
   // 1. 总览 Overview
   // ==========================================================================
@@ -543,6 +764,7 @@
   function renderOverviewPage() {
     const container = $('#page-content');
     container.innerHTML = `
+      <div id="ov-policy-banner">${state.overview.data ? renderPolicyBannerHTML('compact') : ''}</div>
       <div id="ov-stats-wrap">${loadingBlock('正在读取运行概览…')}</div>
       <div class="card">
         <div class="card-header">
@@ -621,6 +843,11 @@
           <div class="stat-top"><span>门禁拦截模式</span><span class="stat-icon">${icon('shield')}</span></div>
           <div class="stat-value"><span class="badge ${guardOn ? 'badge-primary' : 'badge-warn'}">${guardOn ? '硬拦截开启' : '全部透传'}</span></div>
           <div class="stat-sub">第三方守护：${guardOn ? 'enable_third_party_guard = true' : 'enable_third_party_guard = false'}</div>
+          <button type="button" class="policy-stat-link" id="ov-gate-policy-line" data-action="goto-rules" title="点击前往「门禁与群规则」配置">
+            ${getPolicy().default_group_mode === 'silent'
+              ? '新群默认策略：<strong class="policy-safe-text">全群静默（需按群授权）</strong>'
+              : '新群默认策略：<strong class="policy-warn-text">默认放行</strong>'}
+          </button>
         </div>
         <div class="stat-card">
           <div class="stat-top"><span>附属模块</span><span class="stat-icon">${icon('grid')}</span></div>
@@ -633,6 +860,9 @@
           <div class="stat-sub">短期活跃会话：${esc(stCount)} 个 · 向量索引：${esc(stats.vector_index_size ?? ltCount)}</div>
         </div>
       </div>`;
+
+    const policySlot = $('#ov-policy-banner');
+    if (policySlot) policySlot.innerHTML = renderPolicyBannerHTML('compact');
 
     // 生效作用域预览
     const previewBox = $('#ov-preview-result');
@@ -741,20 +971,6 @@
   // ==========================================================================
   // 2. 门禁与群规则 Rules
   // ==========================================================================
-  function buildGroupDatalistOptions() {
-    const set = new Set();
-    const r = state.rules.data || {};
-    Object.keys(r.group_rules || {}).forEach((g) => set.add(g));
-    Object.keys(r.group_admins || {}).forEach((g) => set.add(g));
-    Object.keys(r.user_blacklist_group || {}).forEach((g) => set.add(g));
-    (r.brain_disabled_scopes || []).forEach((s) => {
-      if (String(s).startsWith('group:')) set.add(String(s).slice(6));
-    });
-    const ag = state.air.data?.config?.allowed_groups;
-    if (Array.isArray(ag)) ag.forEach((g) => { if (g && g !== '*') set.add(String(g)); });
-    return Array.from(set).map((g) => `<option value="${esc(g)}"></option>`).join('');
-  }
-
   function currentRuleScope() {
     const r = state.rules;
     const type = r.scopeType;
@@ -765,6 +981,7 @@
   function renderRulesPage() {
     const container = $('#page-content');
     container.innerHTML = `
+      <div id="rules-policy-banner">${renderPolicyBannerHTML('rules')}</div>
       <div class="card">
         <div class="scope-bar">
           <div class="field-group" style="min-width:200px">
@@ -788,12 +1005,56 @@
           </div>
         </div>
         <datalist id="rules-group-datalist">${buildGroupDatalistOptions()}</datalist>
+        <div id="rules-known-groups">${renderKnownGroupsHTML()}</div>
       </div>
       <div id="rules-panels" style="display:flex;flex-direction:column;gap:18px">
         ${state.rules.data ? '' : loadingBlock('正在加载门禁规则…')}
       </div>
     `;
     if (state.rules.data) renderRulesPanels();
+  }
+
+  function renderKnownGroupsHTML() {
+    if (state.rules.scopeType !== 'group') return '';
+    const all = knownGroupsSorted();
+    const expanded = state.rules.knownExpanded;
+    const shown = expanded ? all.slice(0, 48) : all.slice(0, 12);
+    const currentGid = state.rules.scopeGroup.trim();
+    return `
+      <div class="known-groups-box">
+        <div class="known-groups-head">
+          <span class="field-label" style="margin:0">${icon('users')} 已知活跃群（点击直接切换）</span>
+          <div class="form-row" style="gap:8px">
+            <span class="small muted">${all.length ? `共 ${all.length} 个最近收到过消息的群` : '机器人收到群消息后，这里会自动出现对应群号'}</span>
+            ${all.length > 12 ? `<button type="button" class="btn btn-sm btn-ghost" data-action="toggle-known-groups">${expanded ? '收起' : `展开更多（+${all.length - 12}）`}</button>` : ''}
+          </div>
+        </div>
+        ${all.length
+          ? `<div class="chip-list mt-8">
+              ${shown.map((g) => `
+                <button type="button" class="known-group-chip ${g.gid === currentGid ? 'active' : ''}" data-action="pick-known-group" data-gid="${esc(g.gid)}" title="最近活跃：${esc(fmtTime(g.last_seen))}">
+                  <span class="mono">${esc(g.gid)}</span>
+                  ${g.platform ? `<span class="known-group-platform">${esc(g.platform)}</span>` : ''}
+                  ${(state.rules.data?.group_rules || {})[g.gid] ? '<i class="dot ok" title="已配置独立规则"></i>' : ''}
+                </button>`).join('')}
+            </div>`
+          : ''}
+      </div>`;
+  }
+
+  function selectGroupScope(gid) {
+    state.rules.scopeType = 'group';
+    state.rules.scopeGroup = String(gid || '').trim();
+    const typeSel = $('#rules-scope-type');
+    if (typeSel) typeSel.value = 'group';
+    const groupWrap = $('#rules-scope-group-wrap');
+    if (groupWrap) groupWrap.hidden = false;
+    const umoWrap = $('#rules-scope-umo-wrap');
+    if (umoWrap) umoWrap.hidden = true;
+    const groupInput = $('#rules-scope-group');
+    if (groupInput) groupInput.value = state.rules.scopeGroup;
+    const kgWrap = $('#rules-known-groups');
+    if (kgWrap) kgWrap.innerHTML = renderKnownGroupsHTML();
   }
 
   function scopeRuleInfo(rules, type, id) {
@@ -825,6 +1086,10 @@
 
     const bucket = type === 'group' ? (rules.group_rules || {}) : (rules.umo_rules || {});
     const local = bucket[id];
+    // 默认全群静默下，未建独立规则桶的群所有插件/模块均不放行
+    if (type === 'group' && !local && getPolicy().default_group_mode === 'silent') {
+      return { allowed: false, origin: '默认全群静默', originClass: 'badge-info' };
+    }
     const localLabel = type === 'group' ? '本群设置' : '本会话设置';
     if (local && Array.isArray(local.plugins)) {
       const localIn = listHas(local.plugins, n);
@@ -868,8 +1133,70 @@
     const globalUb = rules.user_blacklist_global || [];
     const groupUb = (type === 'group' && id && rules.user_blacklist_group?.[id]) || [];
 
+    const scopeOv = type === 'group' && id && state.rules.scopeOvKey === `group:${id}` ? state.rules.scopeOv : null;
+    const scopeActive = scopeOv?.active_scope || {};
+    const isImplicitSilent = type === 'group' && Boolean(id) && (
+      scopeActive.is_implicit_silent !== undefined
+        ? Boolean(scopeActive.is_implicit_silent)
+        : (!info.exists && getPolicy().default_group_mode === 'silent')
+    );
+    const scopeRule = scopeActive.rule || info.rule;
+    const scopeMode = scopeRule.mode === 'whitelist' ? 'whitelist' : 'blacklist';
+    const scopePlugins = Array.isArray(scopeRule.plugins) ? scopeRule.plugins : [];
+    const fallbackCaps = isImplicitSilent
+      ? { brain: false, plugins: false }
+      : {
+          brain: scopeMode === 'whitelist' ? listHas(scopePlugins, 'brain') : !listHas(scopePlugins, 'brain'),
+          plugins: scopeMode === 'blacklist' ? !listHas(scopePlugins, '*') : scopePlugins.length > 0,
+        };
+    const caps = scopeActive.capabilities
+      ? { brain: Boolean(scopeActive.capabilities.brain), plugins: Boolean(scopeActive.capabilities.plugins) }
+      : fallbackCaps;
+
     wrap.innerHTML = `
       ${!scopeReady ? `<div class="callout callout-warn">${icon('alert')}<div>请先输入${type === 'group' ? '群号' : 'UMO'}，再配置此作用域的规则。</div></div>` : ''}
+
+      ${type === 'group' && id ? `
+        <div class="card capability-card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">${icon('shield')} 本群能力快捷开关</h3>
+              <p class="card-desc">当前群：<span class="mono">${esc(id)}</span> · 一键按群授权大脑或插件能力，立即生效</p>
+            </div>
+            <div class="card-actions">
+              ${isImplicitSilent
+                ? `<span class="badge badge-info implicit-silent-badge">${icon('shield')} 未配置 · 默认全群静默中（该群任何消息都不会触发回复）</span>`
+                : `<span class="badge ${caps.brain || caps.plugins ? 'badge-success' : 'badge-neutral'}">${caps.brain || caps.plugins ? '已单独授权' : '全能力已关闭（全静默）'}</span>`}
+              <button class="btn btn-danger-soft btn-sm" data-action="reset-scope" ${!scopeReady ? 'disabled' : ''}>${icon('trash')} 重置此作用域规则</button>
+            </div>
+          </div>
+          <div class="capability-grid">
+            <div class="capability-tile ${caps.brain ? 'on' : ''}">
+              <div class="capability-tile-icon brain">${icon('brain')}</div>
+              <div class="capability-tile-body">
+                <div class="capability-tile-title">大脑对话</div>
+                <div class="capability-tile-desc">允许本群通过 @ 或唤醒词触发大脑回复</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" data-change="toggle-group-capability" data-capability="brain" ${caps.brain ? 'checked' : ''} ${!scopeReady ? 'disabled' : ''} aria-label="大脑对话">
+                <span class="switch-slider"></span>
+              </label>
+            </div>
+            <div class="capability-tile ${caps.plugins ? 'on' : ''}">
+              <div class="capability-tile-icon plugin">${icon('grid')}</div>
+              <div class="capability-tile-body">
+                <div class="capability-tile-title">第三方插件与附属模块</div>
+                <div class="capability-tile-desc">允许本群使用第三方插件指令与附属模块功能</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" data-change="toggle-group-capability" data-capability="plugins" ${caps.plugins ? 'checked' : ''} ${!scopeReady ? 'disabled' : ''} aria-label="第三方插件与附属模块">
+                <span class="switch-slider"></span>
+              </label>
+            </div>
+          </div>
+          <div class="field-hint mt-12">提示：使用下方矩阵单独放行/禁用某个插件后，本群会切换为细粒度黑白名单模式；点击右上角「重置此作用域规则」可恢复为默认全群静默。</div>
+        </div>
+      ` : ''}
 
       <div class="grid-2">
         <div class="card">
@@ -878,7 +1205,7 @@
               <h3 class="card-title">${icon('shield')} 模式与大脑控制</h3>
               <p class="card-desc">目标：<span class="mono">${esc(info.label)}</span></p>
             </div>
-            <span class="badge ${info.exists ? 'badge-primary' : 'badge-neutral'}">${info.exists ? '已配置独立规则' : '尚未单独配置（回退全局）'}</span>
+            <span class="badge ${isImplicitSilent ? 'badge-info' : info.exists ? 'badge-primary' : 'badge-neutral'}">${isImplicitSilent ? '默认全群静默中（未单独配置）' : info.exists ? '已配置独立规则' : '尚未单独配置（回退全局）'}</span>
           </div>
           <div class="field-group mb-12">
             <span class="field-label">黑白名单模式</span>
@@ -912,7 +1239,7 @@
           `}
           <hr class="divider">
           <div class="form-row" style="justify-content:space-between">
-            <span class="small muted">重置后恢复默认${type === 'global' ? '黑名单空列表' : '继承全局规则'}</span>
+            <span class="small muted">重置后恢复默认${type === 'global' ? '黑名单空列表' : getPolicy().default_group_mode === 'silent' ? '全群静默（默认策略）' : '继承全局规则'}</span>
             <button class="btn btn-danger-soft btn-sm" data-action="reset-scope" ${!scopeReady ? 'disabled' : ''}>${icon('trash')} 重置此作用域规则</button>
           </div>
         </div>
@@ -1133,6 +1460,7 @@
         { action: 'set_plugin', scope_type: type, scope_id: scopeId, plugin_name: pluginName, allowed },
         `已${allowed ? '放行' : '禁用'}「${pluginName}」`
       );
+      if (type === 'group') await refreshRulesScopeOverview(true);
       renderRulesPanels();
       updateSidebarStatus();
     };
@@ -1767,6 +2095,26 @@
         return handleGlobalRefresh(btn, action === 'enable-direct-mode');
       case 'goto-brain':
         return setTab('brain');
+      case 'goto-rules':
+        return setTab('rules');
+      case 'enable-silent-policy':
+        return applyDefaultPolicy({ default_group_mode: 'silent' });
+      case 'toggle-known-groups':
+        state.rules.knownExpanded = !state.rules.knownExpanded;
+        if ($('#rules-known-groups')) $('#rules-known-groups').innerHTML = renderKnownGroupsHTML();
+        return;
+      case 'pick-known-group': {
+        selectGroupScope(btn.dataset.gid || '');
+        renderRulesPanels();
+        try {
+          await fetchRulesScopeOverview();
+          renderRulesPanels();
+          showToast(`已切换到群作用域：${state.rules.scopeGroup}`, 'info');
+        } catch (err) {
+          showToast(errText(err), 'error');
+        }
+        return;
+      }
 
       // Overview
       case 'apply-ov-preview':
@@ -1801,6 +2149,7 @@
           if (!val) return showToast(st === 'group' ? '请输入群号' : '请输入 UMO', 'info');
         }
         renderRulesPanels();
+        fetchRulesScopeOverview(true).then(() => renderRulesPanels());
         showToast(`已切换到作用域：${st === 'global' ? 'global' : `${st}:${state.rules[st === 'group' ? 'scopeGroup' : 'scopeUmo'].trim()}`}`, 'info');
         return;
       }
@@ -1813,6 +2162,7 @@
             { action: 'set_mode', scope_type: type, scope_id: type === 'global' ? null : id, mode: newMode },
             `已切换为${newMode === 'whitelist' ? '白名单' : '黑名单'}模式`
           ));
+          if (type === 'group') await refreshRulesScopeOverview(true);
           renderRulesPanels();
         } catch (err) {
           showToast(errText(err), 'error');
@@ -1831,6 +2181,7 @@
         if (!ok) return;
         try {
           await postRulesUpdate({ action: 'reset_scope', scope_type: type, scope_id: type === 'global' ? null : id }, '已重置该作用域规则');
+          if (type === 'group') await refreshRulesScopeOverview(true);
           renderRulesPanels();
           updateSidebarStatus();
         } catch (err) {
@@ -2154,6 +2505,7 @@
       case 'rules-scope-group':
         state.rules.scopeGroup = val;
         renderRulesPanels();
+        if ($('#rules-known-groups')) $('#rules-known-groups').innerHTML = renderKnownGroupsHTML();
         return;
       case 'rules-scope-umo':
         state.rules.scopeUmo = val;
@@ -2206,12 +2558,49 @@
       state.rules.scopeType = el.value;
       $('#rules-scope-group-wrap').hidden = el.value !== 'group';
       $('#rules-scope-umo-wrap').hidden = el.value !== 'umo';
+      if ($('#rules-known-groups')) $('#rules-known-groups').innerHTML = renderKnownGroupsHTML();
       renderRulesPanels();
+      fetchRulesScopeOverview().then(() => {
+        if (state.tab === 'rules') renderRulesPanels();
+      });
       return;
+    }
+    if (inputKey === 'rules-scope-group') {
+      state.rules.scopeGroup = el.value;
+      fetchRulesScopeOverview(true).then(() => {
+        if (state.tab === 'rules') renderRulesPanels();
+      });
     }
 
     const changeKey = el.dataset?.change;
     if (!changeKey) return;
+
+    if (changeKey === 'toggle-default-group-mode') {
+      // 开关打开 = 全群静默(silent)；关闭 = 默认放行(normal)，需二次确认
+      const nextMode = el.checked ? 'silent' : 'normal';
+      applyDefaultPolicy(
+        { default_group_mode: nextMode },
+        nextMode === 'normal'
+          ? {
+              title: '切换为默认放行模式？',
+              message: '切回默认放行后，未配置的群将按全局黑白名单允许回复。确定继续？',
+              confirmText: '确认切回默认放行',
+              danger: true,
+            }
+          : null
+      );
+      return;
+    }
+
+    if (changeKey === 'toggle-private-default-brain') {
+      applyDefaultPolicy({ private_default_brain: Boolean(el.checked) });
+      return;
+    }
+
+    if (changeKey === 'toggle-group-capability') {
+      applyGroupCapability(el.dataset.capability || 'brain', Boolean(el.checked), el);
+      return;
+    }
 
     if (changeKey === 'toggle-scope-brain') {
       const enabled = el.checked;
@@ -2220,6 +2609,7 @@
       apiPost('rules/update', { action: 'brain_scope', scope_type: type, scope_id: id, enabled })
         .then(async () => {
           await loadRules(true);
+          if (type === 'group') await refreshRulesScopeOverview(true);
           showToast(enabled ? '已在此作用域开启大脑' : '已在此作用域单独关闭大脑');
           renderRulesPanels();
         })
