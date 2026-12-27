@@ -1,0 +1,2371 @@
+/* Paper Gate · 门禁与大脑面板
+ * 纯原生 ES6+，无构建、无外部依赖。
+ * 安全约定：任何写入 innerHTML 的动态字符串一律经过 esc() 转义；弹窗/Toast 文本使用 textContent。
+ */
+(() => {
+  'use strict';
+
+  const PLUGIN_NAME = 'paper_gate';
+  const API_BASE = `/api/v1/plugins/extensions/${PLUGIN_NAME}`;
+
+  const PAGE_META = {
+    overview: { title: '总览', subtitle: '门禁、大脑与附属模块运行态势' },
+    rules: { title: '门禁与群规则', subtitle: '按全局、群号或精确 UMO 配置黑白名单、大脑开关与管理员' },
+    modules: { title: '附属模块', subtitle: '管理 Paper Gate 内置模块的加载、热重载与卸载' },
+    brain: { title: '大脑与人设', subtitle: '全局大脑开关、门禁全局策略与在线人设文件编辑' },
+    memory: { title: '记忆库', subtitle: '查看与维护长期记忆，回顾会话短期上下文与触发反思' },
+    air: { title: '读空气', subtitle: '管理群聊氛围旁听、插话白名单与节奏参数' },
+  };
+
+  const GATE_FLAGS = [
+    { key: 'admin_bypass', label: '管理员豁免', desc: 'AstrBot 管理员不受黑白名单与用户黑名单限制，可直接使用被禁功能。' },
+    { key: 'protect_builtin_commands', label: '保护内置指令', desc: '始终放行 AstrBot 内置指令（builtin_commands），避免门禁把自己锁死。' },
+    { key: 'block_llm_when_blocked', label: '拦截时阻断 LLM', desc: '当用户命中黑名单或处于白名单拦截态时，同时阻断默认 LLM 闲聊兜底。' },
+    { key: 'enable_third_party_guard', label: '第三方插件硬拦截总开关', desc: '关闭后第三方插件拦截层立即全部透传（仅保留规则记录），请谨慎关闭。' },
+    { key: 'module_error_reply', label: '模块异常回复提示', desc: '附属模块执行出错时向群内回复错误提示，关闭则静默记录日志。' },
+  ];
+
+  const AIR_PARAMS = [
+    { key: 'quiet_seconds', label: '静默触发等待', unit: '秒', step: '0.5', min: 0.1, desc: '群聊安静多少秒后触发一次插话判定（防抖攒批）' },
+    { key: 'max_batch_size', label: '最大攒批消息数', unit: '条', step: '1', min: 1, desc: '未等到静默时长但攒满该条数时立即触发判定' },
+    { key: 'min_reply_interval', label: '两次发言最小间隔', unit: '秒', step: '1', min: 1, desc: '同一群内机器人两次主动插话之间的最短间隔' },
+    { key: 'max_replies_per_hour', label: '每小时最多插话', unit: '条/小时', step: '1', min: 1, desc: '同一群一小时内允许的最多主动插话条数' },
+    { key: 'bot_cooldown_after_reply', label: '发言后冷却观察期', unit: '秒', step: '1', min: 0, desc: '机器人刚发言后保持安静旁听的秒数，避免自嗨刷屏' },
+    { key: 'max_records', label: '群缓冲容量上限', unit: '条', step: '1', min: 1, desc: '每个群在内存中保留的最近群聊消息条数上限' },
+  ];
+
+  // ------------------------------ 全局状态 ------------------------------
+  const state = {
+    tab: 'overview',
+    bridge: null,
+    mode: 'init', // init | bridge | direct | unavailable
+    collapsed: false,
+    globalSearch: '',
+    overview: {
+      data: null,
+      loading: false,
+      loaded: false,
+      error: null,
+      previewType: 'global',
+      previewGroup: '',
+      previewUmo: '',
+      previewLabel: '全局默认作用域',
+      tpQuery: '',
+    },
+    rules: {
+      data: null,
+      loading: false,
+      loaded: false,
+      scopeType: 'global',
+      scopeGroup: '',
+      scopeUmo: '',
+      matrixQuery: '',
+      matrixFilter: 'all',
+      gadminInput: '',
+      gBlackInput: '',
+      uBlackInput: '',
+    },
+    modules: { actionLoading: '' },
+    brain: {
+      persona: null,
+      personaLoading: false,
+      personaLoaded: false,
+      disableGroupInput: '',
+    },
+    memory: {
+      scopes: [],
+      umos: [],
+      scopesLoaded: false,
+      subTab: 'long',
+      scopeFilter: '',
+      longItems: [],
+      longStats: null,
+      longLoading: false,
+      shortUmo: '',
+      shortInput: '',
+      shortData: null,
+      shortStats: null,
+      shortLoading: false,
+    },
+    air: {
+      data: null,
+      loading: false,
+      loaded: false,
+      groupInput: '',
+      savingConfig: false,
+    },
+  };
+
+  const inflight = new Map();
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+  // ------------------------------ 工具函数 ------------------------------
+  function esc(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function icon(id, cls = '') {
+    return `<svg class="icon ${cls}" aria-hidden="true"><use href="#i-${esc(id)}"></use></svg>`;
+  }
+
+  function unwrap(res) {
+    if (res && typeof res === 'object' && res.status === 'ok' && 'data' in res) {
+      return res.data;
+    }
+    return res;
+  }
+
+  function fmtTime(ts) {
+    if (!ts || Number(ts) <= 0) return '—';
+    try {
+      const num = Number(ts);
+      const ms = num < 1e12 ? num * 1000 : num;
+      return new Date(ms).toLocaleString('zh-CN', { hour12: false });
+    } catch {
+      return String(ts);
+    }
+  }
+
+  function normalizePluginName(name) {
+    const n = String(name || '').trim().toLowerCase();
+    if (n === 'astrbot' || n === 'group_context') return 'group_context';
+    return n;
+  }
+
+  function listHas(list, name) {
+    if (!Array.isArray(list)) return false;
+    return list.includes(name) || list.includes('*');
+  }
+
+  // ------------------------------ Bridge 与 API 封装 ------------------------------
+  function whenBridgeReady(cb, timeoutMs = 5000) {
+    const started = Date.now();
+    let finished = false;
+
+    const tryBridge = async () => {
+      if (finished) return true;
+      const bridge = window.AstrBotPluginView || window.AstrBotPluginPage;
+      if (bridge) {
+        try {
+          if (typeof bridge.ready === 'function') await bridge.ready();
+          finished = true;
+          state.bridge = bridge;
+          state.mode = 'bridge';
+          cb('bridge', bridge);
+          return true;
+        } catch (err) {
+          console.warn('[PaperGate] bridge.ready() 失败:', err);
+        }
+      }
+      return false;
+    };
+
+    tryBridge().then((ok) => {
+      if (ok || finished) return;
+      const timer = setInterval(async () => {
+        if (finished || (await tryBridge())) {
+          clearInterval(timer);
+          return;
+        }
+        if (Date.now() - started >= timeoutMs) {
+          finished = true;
+          clearInterval(timer);
+          state.mode = 'unavailable';
+          cb('unavailable', null);
+        }
+      }, 100);
+    });
+  }
+
+  function cleanParams(params) {
+    const out = {};
+    for (const [k, v] of Object.entries(params || {})) {
+      if (v === undefined || v === null || v === '') continue;
+      out[k] = v;
+    }
+    return out;
+  }
+
+  async function directFetch(method, endpoint, paramsOrBody) {
+    const token = localStorage.getItem('token');
+    if (!token) {
+      throw new Error('未获取到登录 Token，请在 AstrBot WebUI 内打开本面板');
+    }
+    const ep = String(endpoint || '').replace(/^\/+/, '');
+    let url = `${API_BASE}/${ep}`;
+    const headers = { Authorization: `Bearer ${token}` };
+    const opts = { method, headers };
+    if (method === 'GET') {
+      const qs = new URLSearchParams(cleanParams(paramsOrBody)).toString();
+      if (qs) url += `?${qs}`;
+    } else {
+      headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(paramsOrBody || {});
+    }
+    const resp = await fetch(url, opts);
+    let body = null;
+    try {
+      body = await resp.json();
+    } catch {
+      throw new Error(`HTTP ${resp.status}：响应不是有效 JSON`);
+    }
+    if (!resp.ok || body?.status === 'error') {
+      throw new Error(body?.message || `请求失败 (HTTP ${resp.status})`);
+    }
+    return unwrap(body);
+  }
+
+  async function apiGet(endpoint, params = {}) {
+    if (state.bridge) {
+      return unwrap(await state.bridge.apiGet(endpoint, cleanParams(params)));
+    }
+    if (state.mode === 'direct' || state.mode === 'unavailable') {
+      return directFetch('GET', endpoint, params);
+    }
+    throw new Error('Bridge 尚未就绪');
+  }
+
+  async function apiPost(endpoint, body = {}) {
+    if (state.bridge) {
+      return unwrap(await state.bridge.apiPost(endpoint, body));
+    }
+    if (state.mode === 'direct' || state.mode === 'unavailable') {
+      return directFetch('POST', endpoint, body);
+    }
+    throw new Error('Bridge 尚未就绪');
+  }
+
+  function errText(err) {
+    if (!err) return '未知错误';
+    return String(err.message || err);
+  }
+
+  // ------------------------------ Toast & 确认弹窗 ------------------------------
+  function showToast(message, type = 'success') {
+    const stack = $('#toast-stack');
+    const el = document.createElement('div');
+    el.className = `toast toast-${type}`;
+    const iconWrap = document.createElement('span');
+    iconWrap.innerHTML = icon(type === 'error' ? 'alert' : type === 'info' ? 'info' : 'check');
+    const body = document.createElement('div');
+    body.className = 'toast-body';
+    body.textContent = String(message || '');
+    el.append(iconWrap, body);
+    stack.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = '0';
+      el.style.transition = 'opacity 0.25s';
+      setTimeout(() => el.remove(), 260);
+    }, type === 'error' ? 6000 : 3600);
+  }
+
+  let modalResolve = null;
+  function confirmDialog({ title, message, confirmText = '确认', danger = false }) {
+    const root = $('#modal-root');
+    root.innerHTML = '';
+    if (modalResolve) {
+      modalResolve(false);
+      modalResolve = null;
+    }
+
+    const backdrop = document.createElement('div');
+    backdrop.className = 'modal-backdrop';
+    const modal = document.createElement('div');
+    modal.className = 'modal';
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+
+    const head = document.createElement('div');
+    head.className = 'modal-head';
+    const iconBox = document.createElement('div');
+    iconBox.className = `modal-icon${danger ? ' danger' : ''}`;
+    iconBox.innerHTML = icon(danger ? 'trash' : 'alert');
+    const h3 = document.createElement('h3');
+    h3.className = 'modal-title';
+    h3.textContent = title || '请确认操作';
+    head.append(iconBox, h3);
+
+    const p = document.createElement('p');
+    p.className = 'modal-msg';
+    p.textContent = message || '';
+
+    const actions = document.createElement('div');
+    actions.className = 'modal-actions';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.className = 'btn btn-secondary';
+    cancelBtn.textContent = '取消';
+    const okBtn = document.createElement('button');
+    okBtn.className = `btn ${danger ? 'btn-danger' : 'btn-primary'}`;
+    okBtn.textContent = confirmText;
+
+    const close = (result) => {
+      root.innerHTML = '';
+      document.removeEventListener('keydown', onKey);
+      const r = modalResolve;
+      modalResolve = null;
+      if (r) r(result);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') close(false);
+    };
+
+    cancelBtn.addEventListener('click', () => close(false));
+    okBtn.addEventListener('click', () => close(true));
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) close(false);
+    });
+    document.addEventListener('keydown', onKey);
+
+    actions.append(cancelBtn, okBtn);
+    modal.append(head, p, actions);
+    backdrop.appendChild(modal);
+    root.appendChild(backdrop);
+    cancelBtn.focus();
+
+    return new Promise((resolve) => {
+      modalResolve = resolve;
+    });
+  }
+
+  function withBtnLoading(btn, promise) {
+    if (!btn) return promise;
+    const original = btn.innerHTML;
+    const wasDisabled = btn.disabled;
+    btn.disabled = true;
+    btn.innerHTML = `<span class="spinner"></span><span>处理中…</span>`;
+    return Promise.resolve(promise).finally(() => {
+      btn.disabled = wasDisabled;
+      btn.innerHTML = original;
+    });
+  }
+
+  // ------------------------------ 数据加载器 ------------------------------
+  function loadOverview(force = false, params = {}) {
+    const isDefaultPreview = !params.group_id && !params.umo;
+    if (!force && state.overview.data && isDefaultPreview) {
+      return Promise.resolve(state.overview.data);
+    }
+    if (!force && inflight.has('overview')) return inflight.get('overview');
+    state.overview.loading = true;
+    const p = apiGet('overview', params)
+      .then((data) => {
+        state.overview.data = data || {};
+        state.overview.error = null;
+        state.overview.loaded = true;
+        return state.overview.data;
+      })
+      .catch((err) => {
+        state.overview.error = errText(err);
+        throw err;
+      })
+      .finally(() => {
+        state.overview.loading = false;
+        inflight.delete('overview');
+      });
+    inflight.set('overview', p);
+    return p;
+  }
+
+  function loadRules(force = false) {
+    if (!force && state.rules.data) return Promise.resolve(state.rules.data);
+    if (!force && inflight.has('rules')) return inflight.get('rules');
+    state.rules.loading = true;
+    const p = apiGet('rules')
+      .then((data) => {
+        state.rules.data = data || {};
+        state.rules.loaded = true;
+        return state.rules.data;
+      })
+      .finally(() => {
+        state.rules.loading = false;
+        inflight.delete('rules');
+      });
+    inflight.set('rules', p);
+    return p;
+  }
+
+  function updateSidebarStatus() {
+    const el = $('#sidebar-status');
+    if (!el) return;
+    const ov = state.overview.data;
+    const brainOn = Boolean(ov?.brain?.enable);
+    const guardOn = Boolean(ov?.config?.enable_third_party_guard ?? true);
+    const modCount = Array.isArray(ov?.modules) ? ov.modules.length : 0;
+    const failCount = ov?.failed_modules ? Object.keys(ov.failed_modules).length : 0;
+    const modeText =
+      state.mode === 'bridge' ? 'Bridge 已连接' : state.mode === 'direct' ? '直接 API 模式' : '连接中…';
+
+    el.innerHTML = `
+      <div class="status-title">
+        <span class="status-title-text">运行状态</span>
+        <button class="icon-btn" data-action="refresh-all" title="刷新全部状态" aria-label="刷新全部状态">${icon('refresh')}</button>
+      </div>
+      <div class="status-body">
+        <div class="status-row"><span><i class="dot ok"></i>Paper Gate</span><span>${esc(modeText)}</span></div>
+        <div class="status-row"><span><i class="dot ${brainOn ? 'ok' : 'off'}"></i>AI 大脑</span><span>${ov ? (brainOn ? '已开启' : '已关闭') : '—'}</span></div>
+        <div class="status-row"><span><i class="dot ${guardOn ? 'ok' : 'warn'}"></i>第三方守护</span><span>${ov ? (guardOn ? '拦截中' : '已透传') : '—'}</span></div>
+        <div class="status-row"><span><i class="dot ${failCount ? 'err' : 'ok'}"></i>附属模块</span><span>${ov ? `${modCount} 正常 / ${failCount} 失败` : '—'}</span></div>
+      </div>`;
+  }
+
+  function showBridgeBanner(htmlContent) {
+    const banner = $('#bridge-banner');
+    banner.hidden = false;
+    banner.innerHTML = htmlContent;
+  }
+
+  // ------------------------------ 页面切换与刷新 ------------------------------
+  function setTab(tab, skipRender = false) {
+    if (!PAGE_META[tab]) tab = 'overview';
+    state.tab = tab;
+    try {
+      history.replaceState(null, '', `#${tab}`);
+    } catch {}
+    $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+    $('#page-title').textContent = PAGE_META[tab].title;
+    $('#page-subtitle').textContent = PAGE_META[tab].subtitle;
+    if (!skipRender) {
+      renderCurrentPage();
+      ensureTabData(tab);
+    }
+  }
+
+  async function ensureTabData(tab) {
+    try {
+      if (tab === 'overview') {
+        if (!state.overview.data) await loadOverview(true);
+        if (!state.rules.data) await loadRules(false);
+        renderOverviewResults();
+      } else if (tab === 'rules') {
+        await Promise.all([loadRules(false), loadOverview(false)]);
+        renderRulesPanels();
+      } else if (tab === 'modules') {
+        await loadOverview(false);
+        renderModulesGrid();
+      } else if (tab === 'brain') {
+        await Promise.all([loadOverview(false), loadRules(false)]);
+        renderBrainStaticSections();
+        if (!state.brain.personaLoaded && !state.brain.personaLoading) {
+          await loadPersona();
+        } else {
+          renderPersonaEditor();
+        }
+      } else if (tab === 'memory') {
+        if (!state.memory.scopesLoaded) await loadMemoryScopes();
+        if (state.memory.subTab === 'long') await loadLongMemory();
+        else await loadShortMemory(state.memory.shortUmo || state.memory.shortInput);
+      } else if (tab === 'air') {
+        await loadAirReader(false);
+      }
+    } catch (err) {
+      showToast(errText(err), 'error');
+    }
+  }
+
+  async function refreshCurrentPage(btn) {
+    const task = async () => {
+      try {
+        if (state.tab === 'overview') {
+          await Promise.all([loadOverview(true, currentOverviewParams()), loadRules(true)]);
+          renderOverviewResults();
+        } else if (state.tab === 'rules') {
+          await Promise.all([loadRules(true), loadOverview(true)]);
+          renderRulesPanels();
+        } else if (state.tab === 'modules') {
+          await loadOverview(true);
+          renderModulesGrid();
+        } else if (state.tab === 'brain') {
+          await Promise.all([loadOverview(true), loadRules(true), loadPersona()]);
+          renderBrainStaticSections();
+        } else if (state.tab === 'memory') {
+          await loadMemoryScopes(true);
+          if (state.memory.subTab === 'long') await loadLongMemory();
+          else await loadShortMemory(state.memory.shortUmo || state.memory.shortInput);
+        } else if (state.tab === 'air') {
+          await loadAirReader(true);
+        }
+        updateSidebarStatus();
+        showToast('已刷新最新数据');
+      } catch (err) {
+        showToast(errText(err), 'error');
+        renderCurrentPage();
+      }
+    };
+    return btn ? withBtnLoading(btn, task()) : task();
+  }
+
+  function renderCurrentPage() {
+    updateSidebarStatus();
+    const container = $('#page-content');
+    if (state.mode === 'unavailable' && !state.overview.data) {
+      container.innerHTML = `
+        <div class="card">
+          <div class="empty-state">
+            正在尝试连接 AstrBot Bridge，或点击顶部「启用直接 API 模式」使用登录 Token 直接请求接口。<br>
+            若直接打开本页，请确保当前浏览器已在 AstrBot WebUI 登录（localStorage 中存在 token）。
+          </div>
+        </div>`;
+      return;
+    }
+
+    if (state.tab === 'overview') return renderOverviewPage();
+    if (state.tab === 'rules') return renderRulesPage();
+    if (state.tab === 'modules') return renderModulesPage();
+    if (state.tab === 'brain') return renderBrainPage();
+    if (state.tab === 'memory') return renderMemoryPage();
+    if (state.tab === 'air') return renderAirPage();
+  }
+
+  function loadingBlock(text = '正在加载数据…') {
+    return `<div class="loading-block"><span class="spinner"></span><span>${esc(text)}</span></div>`;
+  }
+
+  function emptyBlock(text) {
+    return `<div class="empty-state">${esc(text)}</div>`;
+  }
+
+  // ==========================================================================
+  // 1. 总览 Overview
+  // ==========================================================================
+  function currentOverviewParams() {
+    const o = state.overview;
+    if (o.previewType === 'group' && o.previewGroup.trim()) return { group_id: o.previewGroup.trim() };
+    if (o.previewType === 'umo' && o.previewUmo.trim()) return { umo: o.previewUmo.trim() };
+    return {};
+  }
+
+  function renderOverviewPage() {
+    const container = $('#page-content');
+    container.innerHTML = `
+      <div id="ov-stats-wrap">${loadingBlock('正在读取运行概览…')}</div>
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">${icon('link')} 当前作用域规则预览</h3>
+            <p class="card-desc">实时模拟某个群或会话的生效规则，不会修改任何配置</p>
+          </div>
+        </div>
+        <div class="scope-bar">
+          <div class="field-group">
+            <label class="field-label" for="ov-preview-type">预览类型</label>
+            <select class="select" id="ov-preview-type" data-input="ov-preview-type">
+              <option value="global" ${state.overview.previewType === 'global' ? 'selected' : ''}>全局默认规则 (global)</option>
+              <option value="group" ${state.overview.previewType === 'group' ? 'selected' : ''}>指定群号规则 (group)</option>
+              <option value="umo" ${state.overview.previewType === 'umo' ? 'selected' : ''}>精确会话 UMO (umo)</option>
+            </select>
+          </div>
+          <div class="scope-field" id="ov-preview-group-wrap" ${state.overview.previewType === 'group' ? '' : 'hidden'}>
+            <label class="field-label" for="ov-preview-group">群号</label>
+            <input class="input" id="ov-preview-group" data-input="ov-preview-group" placeholder="输入群号，如 123456789" value="${esc(state.overview.previewGroup)}" list="ov-group-datalist">
+          </div>
+          <div class="scope-field" id="ov-preview-umo-wrap" ${state.overview.previewType === 'umo' ? '' : 'hidden'}>
+            <label class="field-label" for="ov-preview-umo">UMO（unified_msg_origin）</label>
+            <input class="input" id="ov-preview-umo" data-input="ov-preview-umo" placeholder="如 aiocqhttp:GroupMessage:123456" value="${esc(state.overview.previewUmo)}">
+          </div>
+          <button class="btn btn-primary" data-action="apply-ov-preview">${icon('search')} 预览生效规则</button>
+        </div>
+        <datalist id="ov-group-datalist">${buildGroupDatalistOptions()}</datalist>
+        <div class="mt-16" id="ov-preview-result"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">${icon('grid')} 第三方插件放行速览</h3>
+            <p class="card-desc" id="ov-tp-desc">列表中的放行状态对应上方当前预览作用域</p>
+          </div>
+          <div style="width:250px;max-width:100%">
+            <input class="input" data-input="ov-tp-query" placeholder="搜索插件名或显示名…" value="${esc(state.overview.tpQuery)}">
+          </div>
+        </div>
+        <div id="ov-tp-body"></div>
+      </div>
+    `;
+    renderOverviewResults();
+  }
+
+  function renderOverviewResults() {
+    const statsWrap = $('#ov-stats-wrap');
+    if (!statsWrap) return;
+    const ov = state.overview.data;
+    if (!ov) {
+      statsWrap.innerHTML = state.overview.loading
+        ? loadingBlock()
+        : `<div class="callout callout-warn">${icon('alert')}<div>概览加载失败：${esc(state.overview.error || '未知错误')}</div></div>`;
+      return;
+    }
+
+    const brainOn = Boolean(ov.brain?.enable);
+    const providerId = ov.brain?.provider_id || ov.brain?.chat_provider_id || '未单独指定（用会话默认模型）';
+    const guardOn = Boolean(ov.config?.enable_third_party_guard ?? true);
+    const mods = Array.isArray(ov.modules) ? ov.modules : [];
+    const failed = ov.failed_modules ? Object.keys(ov.failed_modules) : [];
+    const stats = ov.memory?.stats || {};
+    const ltCount = stats.long_term_count ?? 0;
+    const stCount = stats.short_term_sessions ?? 0;
+
+    statsWrap.innerHTML = `
+      <div class="grid-4">
+        <div class="stat-card">
+          <div class="stat-top"><span>大脑全局状态</span><span class="stat-icon">${icon('brain')}</span></div>
+          <div class="stat-value"><span class="badge ${brainOn ? 'badge-success' : 'badge-neutral'}">${brainOn ? '已开启' : '已关闭'}</span></div>
+          <div class="stat-sub">Provider：${esc(providerId)}</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-top"><span>门禁拦截模式</span><span class="stat-icon">${icon('shield')}</span></div>
+          <div class="stat-value"><span class="badge ${guardOn ? 'badge-primary' : 'badge-warn'}">${guardOn ? '硬拦截开启' : '全部透传'}</span></div>
+          <div class="stat-sub">第三方守护：${guardOn ? 'enable_third_party_guard = true' : 'enable_third_party_guard = false'}</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-top"><span>附属模块</span><span class="stat-icon">${icon('grid')}</span></div>
+          <div class="stat-value">${mods.length} <span class="small muted" style="font-weight:400">已加载</span>${failed.length ? `<span class="badge badge-danger">${failed.length} 失败</span>` : ''}</div>
+          <div class="stat-sub">${failed.length ? `失败：${esc(failed.join('、'))}` : '全部模块加载正常'}</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-top"><span>记忆库规模</span><span class="stat-icon">${icon('db')}</span></div>
+          <div class="stat-value">${esc(ltCount)} <span class="small muted" style="font-weight:400">条长期记忆</span></div>
+          <div class="stat-sub">短期活跃会话：${esc(stCount)} 个 · 向量索引：${esc(stats.vector_index_size ?? ltCount)}</div>
+        </div>
+      </div>`;
+
+    // 生效作用域预览
+    const previewBox = $('#ov-preview-result');
+    const active = ov.active_scope || {};
+    const rule = active.rule || state.rules.data?.global_rule || { mode: 'blacklist', plugins: [] };
+    const mode = rule.mode === 'whitelist' ? 'whitelist' : 'blacklist';
+    const plugins = Array.isArray(rule.plugins) ? rule.plugins : [];
+    state.overview.previewLabel = active.scope || (state.overview.previewType === 'global' ? 'global' : '');
+
+    const semanticsText =
+      mode === 'whitelist'
+        ? '白名单模式：下方列出的名称是本作用域【放行】的功能；未列入的第三方插件、附属模块以及默认大脑闲聊（brain 需显式加入）都会被拦截。'
+        : '黑名单模式：下方列出的名称是本作用域【禁用】的功能；未列出的功能默认放行（仍受全局规则与其他开关约束）。';
+
+    previewBox.innerHTML = `
+      <div class="callout ${mode === 'whitelist' ? 'callout-warn' : ''} mb-12">
+        ${icon('info')}
+        <div><strong>名单语义说明：</strong>${esc(semanticsText)}</div>
+      </div>
+      <div class="form-row mb-12">
+        <span class="muted small">生效作用域：</span>
+        <span class="badge badge-primary mono">${esc(active.scope || 'global')}</span>
+        <span class="badge ${mode === 'whitelist' ? 'badge-warn' : 'badge-neutral'}">${mode === 'whitelist' ? '白名单模式 (whitelist)' : '黑名单模式 (blacklist)'}</span>
+        <span class="muted small">名单项数：${plugins.length}</span>
+      </div>
+      <div class="chip-list">
+        ${plugins.length
+          ? plugins.map((p) => `<span class="chip ${mode === 'whitelist' ? 'chip-allow' : 'chip-block'}">${esc(p)}<span class="small muted">${mode === 'whitelist' ? '放行' : '禁用'}</span></span>`).join('')
+          : `<span class="muted small">${mode === 'whitelist' ? '白名单为空：当前作用域下普通成员的第三方功能与默认闲聊均会被拦截。' : '黑名单为空：未禁用任何功能。'}</span>`}
+      </div>`;
+
+    renderOverviewTpTable();
+  }
+
+  function renderOverviewTpTable() {
+    const body = $('#ov-tp-body');
+    if (!body) return;
+    const ov = state.overview.data;
+    if (!ov) {
+      body.innerHTML = loadingBlock('加载第三方插件…');
+      return;
+    }
+    const q = (state.overview.tpQuery || state.globalSearch || '').trim().toLowerCase();
+    const all = Array.isArray(ov.third_party_plugins) ? ov.third_party_plugins : [];
+    const filtered = all.filter((p) => {
+      if (!q) return true;
+      return String(p.name || '').toLowerCase().includes(q) || String(p.display_name || '').toLowerCase().includes(q);
+    });
+    const canGroupAction = state.overview.previewType === 'group' && Boolean(state.overview.previewGroup.trim());
+
+    if (!filtered.length) {
+      body.innerHTML = emptyBlock(all.length ? '没有匹配的第三方插件' : '当前没有已安装的第三方插件');
+      return;
+    }
+
+    body.innerHTML = `
+      <div class="table-wrap">
+        <table class="pg-table">
+          <thead><tr><th>插件</th><th>运行状态</th><th>预览作用域下状态</th><th>快捷操作</th></tr></thead>
+          <tbody>
+            ${filtered.map((p) => `
+              <tr>
+                <td>
+                  <div style="font-weight:600">${esc(p.display_name || p.name)}</div>
+                  <div class="small muted mono">${esc(p.name)}</div>
+                </td>
+                <td>
+                  <span class="badge ${p.activated ? 'badge-success' : 'badge-neutral'}">${p.activated ? '已激活' : '未激活'}</span>
+                  ${p.reserved ? '<span class="badge badge-info">保留插件</span>' : ''}
+                </td>
+                <td><span class="badge ${p.allowed ? 'badge-success' : 'badge-danger'}">${p.allowed ? '放行可用' : '已拦截'}</span></td>
+                <td>
+                  ${canGroupAction
+                    ? `<div class="row-actions">
+                        <button class="btn btn-sm btn-success-soft" data-action="ov-quick-plugin" data-name="${esc(p.name)}" data-allowed="true" ${p.allowed ? 'disabled' : ''}>在本群放行</button>
+                        <button class="btn btn-sm btn-danger-soft" data-action="ov-quick-plugin" data-name="${esc(p.name)}" data-allowed="false" ${!p.allowed ? 'disabled' : ''}>在本群禁用</button>
+                      </div>`
+                    : '<span class="small muted">选择「指定群号规则」后可按群快捷放行/禁用</span>'}
+                </td>
+              </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>`;
+  }
+
+  async function applyOverviewPreview() {
+    const o = state.overview;
+    const params = currentOverviewParams();
+    if (o.previewType === 'group' && !params.group_id) {
+      showToast('请输入要预览的群号', 'info');
+      return;
+    }
+    if (o.previewType === 'umo' && !params.umo) {
+      showToast('请输入要预览的 UMO', 'info');
+      return;
+    }
+    const btn = $('[data-action="apply-ov-preview"]');
+    try {
+      await withBtnLoading(btn, loadOverview(true, params));
+      renderOverviewResults();
+    } catch (err) {
+      showToast(errText(err), 'error');
+    }
+  }
+
+  // ==========================================================================
+  // 2. 门禁与群规则 Rules
+  // ==========================================================================
+  function buildGroupDatalistOptions() {
+    const set = new Set();
+    const r = state.rules.data || {};
+    Object.keys(r.group_rules || {}).forEach((g) => set.add(g));
+    Object.keys(r.group_admins || {}).forEach((g) => set.add(g));
+    Object.keys(r.user_blacklist_group || {}).forEach((g) => set.add(g));
+    (r.brain_disabled_scopes || []).forEach((s) => {
+      if (String(s).startsWith('group:')) set.add(String(s).slice(6));
+    });
+    const ag = state.air.data?.config?.allowed_groups;
+    if (Array.isArray(ag)) ag.forEach((g) => { if (g && g !== '*') set.add(String(g)); });
+    return Array.from(set).map((g) => `<option value="${esc(g)}"></option>`).join('');
+  }
+
+  function currentRuleScope() {
+    const r = state.rules;
+    const type = r.scopeType;
+    const id = type === 'global' ? '' : type === 'group' ? r.scopeGroup.trim() : r.scopeUmo.trim();
+    return { type, id };
+  }
+
+  function renderRulesPage() {
+    const container = $('#page-content');
+    container.innerHTML = `
+      <div class="card">
+        <div class="scope-bar">
+          <div class="field-group" style="min-width:200px">
+            <label class="field-label" for="rules-scope-type">规则作用域</label>
+            <select class="select" id="rules-scope-type" data-input="rules-scope-type">
+              <option value="global" ${state.rules.scopeType === 'global' ? 'selected' : ''}>全局规则 (global)</option>
+              <option value="group" ${state.rules.scopeType === 'group' ? 'selected' : ''}>群号规则 (group)</option>
+              <option value="umo" ${state.rules.scopeType === 'umo' ? 'selected' : ''}>精确 UMO 规则 (umo)</option>
+            </select>
+          </div>
+          <div class="scope-field" id="rules-scope-group-wrap" ${state.rules.scopeType === 'group' ? '' : 'hidden'}>
+            <label class="field-label" for="rules-scope-group">目标群号</label>
+            <input class="input" id="rules-scope-group" data-input="rules-scope-group" list="rules-group-datalist" placeholder="输入群号（支持搜索已有群）" value="${esc(state.rules.scopeGroup)}">
+          </div>
+          <div class="scope-field" id="rules-scope-umo-wrap" ${state.rules.scopeType === 'umo' ? '' : 'hidden'}>
+            <label class="field-label" for="rules-scope-umo">目标 UMO</label>
+            <input class="input" id="rules-scope-umo" data-input="rules-scope-umo" placeholder="如 aiocqhttp:GroupMessage:123456" value="${esc(state.rules.scopeUmo)}">
+          </div>
+          <div class="field-group" style="flex:0;min-width:0">
+            <button class="btn btn-soft" data-action="apply-rules-scope">${icon('check')} 切换到此作用域</button>
+          </div>
+        </div>
+        <datalist id="rules-group-datalist">${buildGroupDatalistOptions()}</datalist>
+      </div>
+      <div id="rules-panels" style="display:flex;flex-direction:column;gap:18px">
+        ${state.rules.data ? '' : loadingBlock('正在加载门禁规则…')}
+      </div>
+    `;
+    if (state.rules.data) renderRulesPanels();
+  }
+
+  function scopeRuleInfo(rules, type, id) {
+    const globalRule = rules.global_rule || { mode: 'blacklist', plugins: [] };
+    if (type === 'global') {
+      return { rule: globalRule, exists: true, inheritedMode: false, label: 'global' };
+    }
+    const bucket = type === 'group' ? (rules.group_rules || {}) : (rules.umo_rules || {});
+    const found = bucket[id];
+    if (found) return { rule: found, exists: true, inheritedMode: false, label: `${type}:${id}` };
+    return {
+      rule: { mode: globalRule.mode || 'blacklist', plugins: [] },
+      exists: false,
+      inheritedMode: true,
+      label: id ? `${type}:${id}` : type,
+    };
+  }
+
+  function computeItemStatus(rules, type, id, name) {
+    const n = normalizePluginName(name);
+    const globalRule = rules.global_rule || { mode: 'blacklist', plugins: [] };
+    const gIn = listHas(globalRule.plugins, n);
+    const globalAllowed = globalRule.mode === 'whitelist' ? gIn : !gIn;
+
+    if (type === 'global') {
+      return { allowed: globalAllowed, origin: '全局规则', originClass: 'badge-primary' };
+    }
+    if (!id) return { allowed: globalAllowed, origin: '继承全局', originClass: 'badge-neutral' };
+
+    const bucket = type === 'group' ? (rules.group_rules || {}) : (rules.umo_rules || {});
+    const local = bucket[id];
+    const localLabel = type === 'group' ? '本群设置' : '本会话设置';
+    if (local && Array.isArray(local.plugins)) {
+      const localIn = listHas(local.plugins, n);
+      if (localIn) {
+        return {
+          allowed: local.mode === 'whitelist',
+          origin: localLabel,
+          originClass: 'badge-warn',
+        };
+      }
+    }
+    return { allowed: globalAllowed, origin: '继承全局', originClass: 'badge-neutral' };
+  }
+
+  function renderRulesPanels() {
+    const wrap = $('#rules-panels');
+    if (!wrap) return;
+    const rules = state.rules.data;
+    const ov = state.overview.data;
+    if (!rules) {
+      wrap.innerHTML = loadingBlock('正在加载门禁规则…');
+      return;
+    }
+
+    const { type, id } = currentRuleScope();
+    const scopeReady = type === 'global' || Boolean(id);
+    const info = scopeRuleInfo(rules, type, id);
+    const mode = info.rule.mode === 'whitelist' ? 'whitelist' : 'blacklist';
+    const scopeKey = type === 'global' ? '' : `${type}:${id}`;
+    const disabledScopes = rules.brain_disabled_scopes || [];
+    const brainDisabledHere = scopeKey ? disabledScopes.includes(scopeKey) : false;
+    const brainGlobalOn = Boolean(ov?.brain?.enable);
+    const scopeNoun = type === 'group' ? '本群' : '本会话';
+    const listNoun = type === 'global' ? '全局名单' : type === 'group' ? '本群名单' : '该会话名单';
+
+    const modeExplanation = mode === 'whitelist'
+      ? `当前为白名单模式：${listNoun}内的功能对普通成员放行，未列入的第三方功能与默认 LLM 闲聊均被拦截；大脑需显式加入白名单（放行 brain）才会回复。`
+      : `当前为黑名单模式：${listNoun}内的功能会被禁用，其余功能默认放行；注意大脑是否开启还受「大脑与人设」全局开关和单独关闭列表控制。`;
+
+    const admins = (type === 'group' && id && rules.group_admins?.[id]) || [];
+    const globalUb = rules.user_blacklist_global || [];
+    const groupUb = (type === 'group' && id && rules.user_blacklist_group?.[id]) || [];
+
+    wrap.innerHTML = `
+      ${!scopeReady ? `<div class="callout callout-warn">${icon('alert')}<div>请先输入${type === 'group' ? '群号' : 'UMO'}，再配置此作用域的规则。</div></div>` : ''}
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">${icon('shield')} 模式与大脑控制</h3>
+              <p class="card-desc">目标：<span class="mono">${esc(info.label)}</span></p>
+            </div>
+            <span class="badge ${info.exists ? 'badge-primary' : 'badge-neutral'}">${info.exists ? '已配置独立规则' : '尚未单独配置（回退全局）'}</span>
+          </div>
+          <div class="field-group mb-12">
+            <span class="field-label">黑白名单模式</span>
+            <div class="segmented">
+              <button class="${mode === 'blacklist' ? 'active' : ''}" data-action="set-scope-mode" data-mode="blacklist" ${!scopeReady ? 'disabled' : ''}>黑名单模式</button>
+              <button class="${mode === 'whitelist' ? 'active' : ''}" data-action="set-scope-mode" data-mode="whitelist" ${!scopeReady ? 'disabled' : ''}>白名单模式</button>
+            </div>
+          </div>
+          <div class="callout ${mode === 'whitelist' ? 'callout-warn' : ''} mb-12">${icon('info')}<div>${esc(modeExplanation)}</div></div>
+
+          ${type !== 'global' ? `
+            <div class="switch-row">
+              <div class="switch-text">
+                <div class="switch-name">大脑在${type === 'group' ? '本群' : '此 UMO'}启用</div>
+                <div class="switch-desc">${brainDisabledHere ? `已被单独关闭${!brainGlobalOn ? '（且全局大脑也处于关闭状态）' : ''}` : '未被单独关闭'}${!brainGlobalOn ? ' · 全局大脑当前为关闭' : ''}</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" data-change="toggle-scope-brain" ${!brainDisabledHere && brainGlobalOn ? 'checked' : ''} ${!brainGlobalOn || !scopeReady ? 'disabled' : ''}>
+                <span class="switch-slider"></span>
+              </label>
+            </div>
+            ${!brainGlobalOn ? '<div class="small muted">提示：全局大脑已关闭，需先在「大脑与人设」开启全局大脑。</div>' : ''}
+          ` : `
+            <div class="switch-row">
+              <div class="switch-text">
+                <div class="switch-name">全局大脑开关</div>
+                <div class="switch-desc">当前全局大脑${brainGlobalOn ? '已开启' : '已关闭'}，请到「大脑与人设」页面切换全局总开关</div>
+              </div>
+              <button class="btn btn-sm btn-soft" data-action="goto-brain">前往设置</button>
+            </div>
+          `}
+          <hr class="divider">
+          <div class="form-row" style="justify-content:space-between">
+            <span class="small muted">重置后恢复默认${type === 'global' ? '黑名单空列表' : '继承全局规则'}</span>
+            <button class="btn btn-danger-soft btn-sm" data-action="reset-scope" ${!scopeReady ? 'disabled' : ''}>${icon('trash')} 重置此作用域规则</button>
+          </div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:18px">
+          ${type === 'group' && id ? `
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">${icon('users')} 群管理员（L0.5）</h3>
+                  <p class="card-desc">群 ${esc(id)} 的 L0.5 管理员可自助调整本群功能放行，但无权任免其他群管理员</p>
+                </div>
+                <span class="badge badge-info">${admins.length} 人</span>
+              </div>
+              <div class="chip-list mb-12">
+                ${admins.length
+                  ? admins.map((u) => `<span class="chip mono">${esc(u)}<button class="chip-remove" data-action="remove-gadmin" data-uid="${esc(u)}" title="移除群管理员">${icon('x')}</button></span>`).join('')
+                  : '<span class="small muted">尚未设置群管理员</span>'}
+              </div>
+              <div class="form-row">
+                <input class="input" style="flex:1" data-input="gadmin-input" placeholder="用户 ID（可加平台前缀如 telegram:123）" value="${esc(state.rules.gadminInput)}">
+                <button class="btn btn-primary" data-action="add-gadmin">${icon('plus')} 添加管理员</button>
+              </div>
+            </div>
+          ` : ''}
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">${icon('shield')} 用户黑名单</h3>
+                <p class="card-desc">黑名单用户的消息会被门禁直接拦截；支持 <span class="mono">platform:用户ID</span> 防止 QQ 与 Telegram 撞号</p>
+              </div>
+            </div>
+            <div class="mb-16">
+              <div class="form-row mb-8" style="justify-content:space-between">
+                <strong class="small">全局黑名单（对所有群与私聊生效）</strong>
+                <span class="badge badge-neutral">${globalUb.length}</span>
+              </div>
+              <div class="chip-list mb-8">
+                ${globalUb.length
+                  ? globalUb.map((u) => `<span class="chip chip-block mono">${esc(u)}<button class="chip-remove" data-action="remove-user-black" data-uid="${esc(u)}" data-gid="" title="移出全局黑名单">${icon('x')}</button></span>`).join('')
+                  : '<span class="small muted">全局黑名单为空</span>'}
+              </div>
+              <div class="form-row">
+                <input class="input" style="flex:1;min-width:180px" data-input="uBlack-input" placeholder="用户ID 或 平台:用户ID" value="${esc(state.rules.uBlackInput)}">
+                <button class="btn btn-secondary btn-sm" data-action="add-user-black" data-gid="">拉黑到全局</button>
+              </div>
+            </div>
+            ${type === 'group' && id ? `
+              <hr class="divider">
+              <div class="form-row mb-8" style="justify-content:space-between">
+                <strong class="small">群级黑名单（仅群 ${esc(id)}）</strong>
+                <span class="badge badge-neutral">${groupUb.length}</span>
+              </div>
+              <div class="chip-list mb-8">
+                ${groupUb.length
+                  ? groupUb.map((u) => `<span class="chip chip-block mono">${esc(u)}<button class="chip-remove" data-action="remove-user-black" data-uid="${esc(u)}" data-gid="${esc(id)}" title="移出本群黑名单">${icon('x')}</button></span>`).join('')
+                  : '<span class="small muted">本群黑名单为空</span>'}
+              </div>
+              <div class="form-row">
+                <input class="input" style="flex:1;min-width:180px" data-input="gBlack-input" placeholder="用户ID 或 平台:用户ID" value="${esc(state.rules.gBlackInput)}">
+                <button class="btn btn-danger-soft btn-sm" data-action="add-user-black" data-gid="${esc(id)}">拉黑到本群</button>
+              </div>
+            ` : ''}
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">${icon('grid')} 插件与附属模块放行矩阵</h3>
+            <p class="card-desc">针对作用域：<span class="mono">${esc(info.label)}</span>（普通成员视角，未启用管理员豁免）</p>
+          </div>
+          <div class="form-row">
+            <input class="input input-inline" data-input="matrix-query" placeholder="搜索名称或描述…" value="${esc(state.rules.matrixQuery)}">
+            <div class="filter-tabs">
+              ${[
+                ['all', '全部'], ['allowed', '仅看放行'], ['blocked', '仅看禁用'],
+                ['module', '仅模块'], ['plugin', '仅第三方'], ['brain', '大脑'],
+              ].map(([k, label]) => `<button class="filter-tab ${state.rules.matrixFilter === k ? 'active' : ''}" data-action="matrix-filter" data-filter="${k}">${label}</button>`).join('')}
+            </div>
+          </div>
+        </div>
+        <div class="callout mb-12">${icon('info')}<div>${esc(modeExplanation)}${type !== 'global' ? ' 状态标签「本群设置 / 本会话设置」表示名单已显式包含该名称；「继承全局」表示回退按全局规则判定。' : ''}</div></div>
+        <div id="matrix-table-wrap">${renderMatrixTableHTML(scopeReady)}</div>
+      </div>
+    `;
+  }
+
+  function buildMatrixItems() {
+    const items = [
+      { name: 'brain', display: '统一 AI 大脑', desc: '自研大脑闲聊回复（目标名 brain，白名单模式下需显式放行）', kind: 'brain', kindLabel: '大脑' },
+    ];
+    const ov = state.overview.data || {};
+    (Array.isArray(ov.modules) ? ov.modules : []).forEach((m) => {
+      const name = m.name || m.stem || m.display_name;
+      items.push({
+        name,
+        display: m.display_name || m.name || m.stem,
+        desc: m.description || (m.version ? `版本 v${m.version}` : '附属模块'),
+        kind: 'module',
+        kindLabel: '模块',
+        commands: Array.isArray(m.commands) ? m.commands : [],
+      });
+    });
+    (Array.isArray(ov.third_party_plugins) ? ov.third_party_plugins : []).forEach((p) => {
+      items.push({
+        name: p.name,
+        display: p.display_name || p.name,
+        desc: `${p.activated ? '已激活' : '未激活'}${p.reserved ? ' · 框架保留插件' : ''}`,
+        kind: 'plugin',
+        kindLabel: '插件',
+        activated: p.activated,
+      });
+    });
+    return items;
+  }
+
+  function renderMatrixTableHTML(scopeReady) {
+    const rules = state.rules.data;
+    if (!rules) return loadingBlock();
+    const { type, id } = currentRuleScope();
+    const q = (state.rules.matrixQuery || state.globalSearch || '').trim().toLowerCase();
+    const filter = state.rules.matrixFilter;
+
+    const rows = buildMatrixItems().filter((it) => {
+      if (!it.name) return false;
+      if (filter === 'module' && it.kind !== 'module') return false;
+      if (filter === 'plugin' && it.kind !== 'plugin') return false;
+      if (filter === 'brain' && it.kind !== 'brain') return false;
+      const st = computeItemStatus(rules, type, id, it.name);
+      if (filter === 'allowed' && !st.allowed) return false;
+      if (filter === 'blocked' && st.allowed) return false;
+      if (q) {
+        const hay = `${it.name} ${it.display} ${it.desc}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (!rows.length) return emptyBlock('没有符合当前筛选条件的项目');
+
+    return `
+      <div class="table-wrap">
+        <table class="pg-table">
+          <thead><tr><th>类型</th><th>名称与说明</th><th>当前状态</th><th>来源</th><th style="width:160px">放行 / 禁用</th></tr></thead>
+          <tbody>
+            ${rows.map((it) => {
+              const st = computeItemStatus(rules, type, id, it.name);
+              const kindBadge = it.kind === 'brain' ? 'badge-primary' : it.kind === 'module' ? 'badge-info' : 'badge-neutral';
+              return `
+                <tr>
+                  <td><span class="badge ${kindBadge}">${esc(it.kindLabel)}</span></td>
+                  <td style="min-width:220px">
+                    <div style="font-weight:600">${esc(it.display || it.name)} <span class="muted mono small">${esc(it.name)}</span></div>
+                    <div class="small muted">${esc(it.desc)}</div>
+                  </td>
+                  <td><span class="badge ${st.allowed ? 'badge-success' : 'badge-danger'}">${st.allowed ? '已放行' : '已禁用'}</span></td>
+                  <td><span class="badge ${st.originClass}">${esc(st.origin)}</span></td>
+                  <td>
+                    ${scopeReady
+                      ? `<div class="row-actions">
+                          <button class="btn btn-sm ${st.allowed ? 'btn-success-soft' : 'btn-secondary'}" data-action="matrix-set" data-name="${esc(it.name)}" data-allowed="true" ${st.allowed ? 'disabled' : ''}>放行</button>
+                          <button class="btn btn-sm ${!st.allowed ? 'btn-danger-soft' : 'btn-secondary'}" data-action="matrix-set" data-name="${esc(it.name)}" data-allowed="false" ${!st.allowed ? 'disabled' : ''}>禁用</button>
+                        </div>`
+                      : '<span class="small muted">先填写作用域 ID</span>'}
+                  </td>
+                </tr>`;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>`;
+  }
+
+  function refreshMatrixOnly() {
+    const wrap = $('#matrix-table-wrap');
+    if (!wrap) return;
+    const { type, id } = currentRuleScope();
+    wrap.innerHTML = renderMatrixTableHTML(type === 'global' || Boolean(id));
+  }
+
+  async function postRulesUpdate(body, successMsg) {
+    const res = await apiPost('rules/update', body);
+    // 后端 update_rules 返回最新规则文档；若返回其他结构则重新拉取
+    if (res && typeof res === 'object' && res.global_rule) {
+      state.rules.data = res;
+    } else {
+      state.rules.data = null;
+      await loadRules(true);
+    }
+    if (successMsg) showToast(successMsg);
+    return res;
+  }
+
+  async function ensureScopeBucket(type, id) {
+    if (type === 'global' || !id) return;
+    if (!state.rules.data) {
+      try { state.rules.data = await loadRules(true); } catch {}
+    }
+    const rules = state.rules.data || {};
+    const bucket = type === 'group' ? rules.group_rules : rules.umo_rules;
+    // 非全局作用域尚未建桶时，先补齐当前全局模式，避免后端默认按 blacklist 创建空桶
+    const curMode = bucket?.[id]?.mode || rules.global_rule?.mode || 'blacklist';
+    if (!bucket || !bucket[id]) {
+      await apiPost('rules/update', { action: 'set_mode', scope_type: type, scope_id: id, mode: curMode });
+    }
+  }
+
+  async function handleMatrixSet(btn, pluginName, allowed) {
+    const { type, id } = currentRuleScope();
+    const scopeId = type === 'global' ? null : id;
+    if (type !== 'global' && !id) return showToast('请先填写群号或 UMO', 'info');
+
+    const action = async () => {
+      await ensureScopeBucket(type, id);
+      await postRulesUpdate(
+        { action: 'set_plugin', scope_type: type, scope_id: scopeId, plugin_name: pluginName, allowed },
+        `已${allowed ? '放行' : '禁用'}「${pluginName}」`
+      );
+      renderRulesPanels();
+      updateSidebarStatus();
+    };
+    try {
+      await withBtnLoading(btn, action());
+    } catch (err) {
+      showToast(errText(err), 'error');
+    }
+  }
+
+  // ==========================================================================
+  // 3. 附属模块 Modules
+  // ==========================================================================
+  function renderModulesPage() {
+    const container = $('#page-content');
+    container.innerHTML = `
+      <div class="card">
+        <div class="card-header" style="margin-bottom:0">
+          <div>
+            <h3 class="card-title">${icon('grid')} 附属模块生命周期管理</h3>
+            <p class="card-desc">模块由 Paper Gate 内部总控加载与分发，不会注册为独立 AstrBot 插件</p>
+          </div>
+          <div class="card-actions">
+            <button class="btn btn-secondary" data-action="modules-action" data-module-action="reload" data-module="">${icon('refresh')} 重载全部模块</button>
+            <button class="btn btn-primary" data-action="modules-action" data-module-action="load_all">${icon('plus')} 全部重载并扫描新模块</button>
+          </div>
+        </div>
+      </div>
+      <div id="modules-content">${loadingBlock()}</div>
+    `;
+    if (state.overview.data) renderModulesGrid();
+  }
+
+  function renderModulesGrid() {
+    const wrap = $('#modules-content');
+    if (!wrap) return;
+    const ov = state.overview.data;
+    if (!ov) {
+      wrap.innerHTML = loadingBlock();
+      return;
+    }
+    const mods = Array.isArray(ov.modules) ? ov.modules : [];
+    const failedEntries = Object.entries(ov.failed_modules || {});
+
+    const cards = mods.map((m) => {
+      const name = m.name || m.stem || '';
+      const cmds = Array.isArray(m.commands) ? m.commands : [];
+      const previewCmds = cmds.slice(0, 8).map((c) => `<span class="badge badge-neutral mono">/${esc(c.name)}</span>`).join(' ');
+      return `
+        <div class="card" style="display:flex;flex-direction:column;justify-content:space-between;gap:12px">
+          <div>
+            <div class="form-row mb-8" style="justify-content:space-between">
+              <span class="badge badge-success">运行中</span>
+              <span class="small muted mono">v${esc(m.version || '1.0.0')}</span>
+            </div>
+            <h3 style="margin:0 0 4px;font-size:16px">${esc(m.display_name || m.name || m.stem)}</h3>
+            <div class="small muted mono mb-8">${esc(name)}</div>
+            <p class="small muted" style="margin:0 0 10px">${esc(m.description || '暂无模块描述')}</p>
+            <div class="small muted mb-8">指令 ${cmds.length} 个 · 监听器 ${esc(m.listener_count ?? 0)} 个</div>
+            ${previewCmds ? `<div class="chip-list">${previewCmds}</div>` : ''}
+          </div>
+          <div class="form-row" style="border-top:1px solid var(--pg-border);padding-top:12px;justify-content:flex-end">
+            <button class="btn btn-sm btn-secondary" data-action="modules-action" data-module-action="reload" data-module="${esc(name)}">${icon('refresh')} 重载</button>
+            <button class="btn btn-sm btn-danger-soft" data-action="modules-unload" data-module="${esc(name)}">卸载</button>
+          </div>
+        </div>`;
+    });
+
+    const failedCards = failedEntries.map(([stem, reason]) => `
+      <div class="card" style="border-color:var(--pg-danger-border);display:flex;flex-direction:column;justify-content:space-between;gap:12px">
+        <div>
+          <div class="form-row mb-8" style="justify-content:space-between">
+            <span class="badge badge-danger">加载失败</span>
+          </div>
+          <h3 style="margin:0 0 6px;font-size:16px">${esc(stem)}</h3>
+          <p class="small" style="margin:0;color:var(--pg-danger);white-space:pre-wrap;word-break:break-word">${esc(reason)}</p>
+        </div>
+        <div class="form-row" style="justify-content:flex-end">
+          <button class="btn btn-sm btn-soft" data-action="modules-action" data-module-action="reload" data-module="${esc(stem)}">${icon('refresh')} 尝试重载</button>
+        </div>
+      </div>`);
+
+    wrap.innerHTML = (cards.length || failedCards.length)
+      ? `<div class="grid-modules">${cards.join('')}${failedCards.join('')}</div>`
+      : `<div class="card">${emptyBlock('当前未加载任何附属模块，可点击右上角「全部重载并扫描新模块」扫描 modules/ 目录')}</div>`;
+  }
+
+  async function handleModuleAction(action, moduleName, btn) {
+    try {
+      const res = await withBtnLoading(btn, apiPost('modules/control', { action, module: moduleName || undefined })) || {};
+      if (Array.isArray(res.modules) && state.overview.data) {
+        state.overview.data.modules = res.modules;
+        state.overview.data.failed_modules = res.failed_modules || {};
+      } else {
+        await loadOverview(true);
+      }
+      showToast(action === 'unload' ? `模块 ${moduleName} 已卸载` : action === 'load_all' ? '已重新扫描并加载全部模块' : `模块${moduleName ? '「' + moduleName + '」' : '组'}重载完成`);
+      renderModulesGrid();
+      updateSidebarStatus();
+    } catch (err) {
+      showToast(errText(err), 'error');
+    }
+  }
+
+  // ==========================================================================
+  // 4. 大脑与人设 Brain & Persona
+  // ==========================================================================
+  function renderBrainPage() {
+    const container = $('#page-content');
+    container.innerHTML = `
+      <div class="grid-2">
+        <div class="card" id="brain-global-card">${loadingBlock('加载大脑配置…')}</div>
+        <div class="card" id="brain-disabled-card"></div>
+      </div>
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">${icon('shield')} 门禁全局开关</h3>
+            <p class="card-desc">修改后立即保存到插件配置并生效（失败自动回滚开关）</p>
+          </div>
+        </div>
+        <div id="gate-flags-wrap"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">${icon('brain')} 在线人设编辑器</h3>
+            <p class="card-desc" id="persona-path-label">外部人设卡文件（persona.md）</p>
+          </div>
+          <div class="card-actions">
+            <button class="btn btn-secondary" data-action="persona-reload">${icon('refresh')} 放弃修改重新加载</button>
+            <button class="btn btn-primary" data-action="persona-save">${icon('save')} 保存人设</button>
+          </div>
+        </div>
+        <div id="persona-warning-wrap"></div>
+        <div id="persona-editor-wrap">${loadingBlock('读取人设文件…')}</div>
+        <div class="callout mt-12">${icon('info')}<div><strong>安全说明：</strong>身份保护规则（防越狱、平台身份与底线约束）由代码在发送前自动追加，无需在此重复编写；此处专注撰写角色性格、口吻、背景与对话风格即可。</div></div>
+      </div>
+    `;
+    if (state.overview.data) renderBrainStaticSections();
+    if (state.brain.personaLoaded && state.brain.persona) renderPersonaEditor();
+  }
+
+  function renderBrainStaticSections() {
+    const ov = state.overview.data;
+    const rules = state.rules.data;
+    const globalCard = $('#brain-global-card');
+    if (!globalCard || !ov) return;
+
+    const brain = ov.brain || {};
+    const mem = ov.memory || {};
+    const providerId = brain.provider_id || brain.chat_provider_id || '默认对话模型';
+    globalCard.innerHTML = `
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">${icon('brain')} 全局大脑控制</h3>
+          <p class="card-desc">关闭后所有群与会话均不会进入自研大脑对话</p>
+        </div>
+        <span class="badge ${brain.enable ? 'badge-success' : 'badge-neutral'}">${brain.enable ? '全局开启' : '全局关闭'}</span>
+      </div>
+      <div class="switch-row">
+        <div class="switch-text">
+          <div class="switch-name">启用 AI 大脑（brain.enable）</div>
+          <div class="switch-desc">关闭属危险操作，会同时停止自研大脑对全局消息的接管</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" data-change="toggle-global-brain" ${brain.enable ? 'checked' : ''}>
+          <span class="switch-slider"></span>
+        </label>
+      </div>
+      <div class="mt-12 small muted">
+        <div>对话模型 Provider：<span class="mono">${esc(providerId)}</span></div>
+        <div class="mt-8">记忆共享范围 shared_scope：<span class="badge badge-info mono">${esc(mem.shared_scope || 'per_group')}</span></div>
+        <div class="mt-8">长期记忆启用：${mem.enable_long_term !== false ? '是' : '否'} · 记忆总开关：${mem.enable_memory !== false ? '开启' : '关闭'}</div>
+      </div>
+      ${brain.enable ? '' : '<div class="callout callout-warn mt-12">' + icon('alert') + '<div>当前全局大脑处于关闭状态，下方所有群的单独开关不会生效。</div></div>'}
+    `;
+
+    const disabledCard = $('#brain-disabled-card');
+    const scopes = rules?.brain_disabled_scopes || [];
+    disabledCard.innerHTML = `
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">${icon('users')} 被单独关闭大脑的群/会话</h3>
+          <p class="card-desc">这些群或 UMO 即使在大脑全局开启时也不会回复闲聊</p>
+        </div>
+        <span class="badge badge-neutral">${scopes.length}</span>
+      </div>
+      <div class="chip-list mb-12">
+        ${scopes.length
+          ? scopes.map((s) => `<span class="chip mono">${esc(s)}<button class="chip-remove" data-action="restore-brain-scope" data-scope="${esc(s)}" title="恢复开启大脑">${icon('check')}</button></span>`).join('')
+          : '<span class="small muted">没有单独关闭大脑的群或会话</span>'}
+      </div>
+      ${scopes.length ? `<div class="mb-12"><button class="btn btn-sm btn-soft" data-action="restore-all-brain">一键恢复全部单独关闭项</button></div>` : ''}
+      <div class="field-label">按群号添加「单独关闭大脑」</div>
+      <div class="form-row">
+        <input class="input" style="flex:1" data-input="brain-disable-group" placeholder="输入群号，如 123456" value="${esc(state.brain.disableGroupInput)}">
+        <button class="btn btn-danger-soft" data-action="disable-brain-group">单独关闭该群大脑</button>
+      </div>
+      ${scopes.length ? '<div class="field-hint">提示：点击标签右侧 ✓ 图标即可恢复该项大脑开启。</div>' : ''}
+    `;
+
+    const flagsWrap = $('#gate-flags-wrap');
+    flagsWrap.innerHTML = GATE_FLAGS.map((f) => {
+      const val = Boolean(ov.config?.[f.key] ?? true);
+      return `
+        <div class="switch-row">
+          <div class="switch-text">
+            <div class="switch-name">${esc(f.label)} <span class="mono small muted">${esc(f.key)}</span></div>
+            <div class="switch-desc">${esc(f.desc)}</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-change="toggle-gate-flag" data-flag="${esc(f.key)}" ${val ? 'checked' : ''}>
+            <span class="switch-slider"></span>
+          </label>
+        </div>`;
+    }).join('');
+  }
+
+  async function loadPersona() {
+    state.brain.personaLoading = true;
+    const wrap = $('#persona-editor-wrap');
+    if (wrap) wrap.innerHTML = loadingBlock('读取人设文件…');
+    try {
+      const data = await apiGet('persona');
+      state.brain.persona = data || { content: '', path: '', exists: false, using_file: false };
+      state.brain.personaLoaded = true;
+      renderPersonaEditor();
+    } catch (err) {
+      if (wrap) wrap.innerHTML = `<div class="callout callout-danger">${icon('alert')}<div>人设接口读取失败：${esc(errText(err))}</div></div>`;
+      state.brain.personaLoaded = false;
+      throw err;
+    } finally {
+      state.brain.personaLoading = false;
+    }
+  }
+
+  function renderPersonaEditor() {
+    const p = state.brain.persona;
+    const wrap = $('#persona-editor-wrap');
+    if (!wrap || !p) return;
+    const pathLabel = $('#persona-path-label');
+    if (pathLabel) pathLabel.textContent = `文件路径：${p.path || 'persona/persona.md'} · ${p.exists ? '文件已存在' : '文件尚未创建'}`;
+    const warn = $('#persona-warning-wrap');
+    if (warn) {
+      warn.innerHTML = p.using_file
+        ? `<div class="callout callout-success mb-12">${icon('check')}<div>当前正在使用外部人设文件，保存后下轮对话自动生效。</div></div>`
+        : `<div class="callout callout-warn mb-12">${icon('alert')}<div>当前未使用外部人设文件（文件不存在或为空），大脑将回退使用配置里的 system_prompt；保存非空内容后将自动启用文件人设。</div></div>`;
+    }
+    const content = String(p.content || '');
+    const lines = content.split('\n').length;
+    wrap.innerHTML = `
+      <div class="editor-shell">
+        <div class="editor-meta">
+          <span>UTF-8 纯文本 · Markdown / 自由格式均可</span>
+          <span id="editor-stats">${lines} 行 · ${content.length} 字符</span>
+        </div>
+        <div class="editor-body">
+          <div class="editor-gutter" id="editor-gutter">${Array.from({ length: lines }, (_, i) => i + 1).join('\n')}</div>
+          <textarea id="persona-editor" class="persona-editor" spellcheck="false" placeholder="在此编写人设卡内容，例如角色身份、性格特点、说话风格、爱好与习惯…">${esc(content)}</textarea>
+        </div>
+      </div>
+    `;
+    const ta = $('#persona-editor');
+    const gutter = $('#editor-gutter');
+    ta.addEventListener('input', () => {
+      const text = ta.value;
+      const count = text.split('\n').length;
+      const last = Number(gutter.dataset.lastLines || count);
+      if (count !== last) {
+        gutter.textContent = Array.from({ length: count }, (_, i) => i + 1).join('\n');
+        gutter.dataset.lastLines = String(count);
+      }
+      $('#editor-stats').textContent = `${count} 行 · ${text.length} 字符`;
+    });
+    ta.addEventListener('scroll', () => {
+      gutter.scrollTop = ta.scrollTop;
+    });
+  }
+
+  // ==========================================================================
+  // 5. 记忆库 Memory
+  // ==========================================================================
+  function renderMemoryPage() {
+    const m = state.memory;
+    const container = $('#page-content');
+    container.innerHTML = `
+      <div class="grid-4" id="memory-stats-row"></div>
+      <div class="card">
+        <div class="card-header">
+          <div class="segmented">
+            <button class="${m.subTab === 'long' ? 'active' : ''}" data-action="memory-subtab" data-sub="long">长期记忆</button>
+            <button class="${m.subTab === 'short' ? 'active' : ''}" data-action="memory-subtab" data-sub="short">短期会话</button>
+          </div>
+          <div class="card-actions">
+            ${m.subTab === 'long'
+              ? `<select class="select" style="width:auto;min-width:190px" data-change="memory-scope-filter">
+                   <option value="" ${!m.scopeFilter ? 'selected' : ''}>全部作用域 (scope)</option>
+                   ${m.scopes.map((s) => `<option value="${esc(s.key)}" ${m.scopeFilter === s.key ? 'selected' : ''}>${esc(s.label)}</option>`).join('')}
+                 </select>
+                 <button class="btn btn-secondary btn-sm" data-action="memory-refresh">${icon('refresh')} 刷新</button>`
+              : '<button class="btn btn-secondary btn-sm" data-action="memory-refresh">' + icon('refresh') + ' 刷新会话</button>'}
+          </div>
+        </div>
+
+        ${m.subTab === 'long' ? `
+          <div class="card" style="background:var(--pg-surface-2);box-shadow:none;margin-bottom:16px">
+            <div class="field-label">手动添加长期记忆</div>
+            <textarea class="textarea mb-8" rows="2" data-input="mem-add-text" placeholder="输入要记住的事实、喜好或约定…">${esc(m.addText || '')}</textarea>
+            <div class="form-row">
+              <input class="input input-inline" data-input="mem-add-scope" placeholder="scope_key，默认 global" value="${esc(m.addScope || m.scopeFilter || 'global')}">
+              <label class="small muted">重要度
+                <select class="select input-inline" style="min-width:72px;margin-left:4px" data-change="mem-add-importance">
+                  ${[1, 2, 3, 4, 5].map((n) => `<option value="${n}" ${Number(m.addImportance || 3) === n ? 'selected' : ''}>${n}</option>`).join('')}
+                </select>
+              </label>
+              <button class="btn btn-primary btn-sm" data-action="mem-add-submit">${icon('plus')} 添加记忆</button>
+            </div>
+          </div>
+          <div id="memory-long-list">${loadingBlock()}</div>
+        ` : `
+          <div class="form-row mb-16">
+            <div class="scope-field" style="max-width:none">
+              <input class="input mono" data-input="mem-short-umo" list="mem-umo-datalist" placeholder="输入或选择会话 UMO（如 aiocqhttp:GroupMessage:123456）" value="${esc(m.shortInput || m.shortUmo)}">
+              <datalist id="mem-umo-datalist">${m.umos.map((u) => `<option value="${esc(u)}"></option>`).join('')}</datalist>
+            </div>
+            <button class="btn btn-primary" data-action="mem-load-short">查询会话</button>
+            <button class="btn btn-soft" data-action="mem-reflect" ${!(m.shortUmo || m.shortInput) ? 'disabled' : ''}>${icon('spark')} 触发反思提炼长期记忆</button>
+            <button class="btn btn-danger-soft" data-action="mem-clear-short" ${!(m.shortUmo || m.shortInput) ? 'disabled' : ''}>清空该会话短期记忆</button>
+          </div>
+          <div id="memory-short-view">${loadingBlock()}</div>
+        `}
+      </div>
+    `;
+    renderMemoryStats();
+    if (m.subTab === 'long') {
+      if (!m.longItems && !m.longLoading) loadLongMemory();
+      else renderLongMemoryList();
+    } else {
+      renderShortMemoryView();
+    }
+  }
+
+  function renderMemoryStats() {
+    const row = $('#memory-stats-row');
+    if (!row) return;
+    const stats = (state.memory.subTab === 'long' ? state.memory.longStats : state.memory.shortStats) || state.overview.data?.memory?.stats || {};
+    row.innerHTML = `
+      <div class="stat-card"><div class="stat-top"><span>长期记忆条数</span></div><div class="stat-value">${esc(stats.long_term_count ?? '—')}</div></div>
+      <div class="stat-card"><div class="stat-top"><span>向量索引规模</span></div><div class="stat-value">${esc(stats.vector_index_size ?? '—')}</div></div>
+      <div class="stat-card"><div class="stat-top"><span>短期会话数</span></div><div class="stat-value">${esc(stats.short_term_sessions ?? '—')}</div></div>
+      <div class="stat-card"><div class="stat-top"><span>短期对话轮数</span></div><div class="stat-value">${esc(stats.short_term_turns ?? '—')}</div></div>
+    `;
+  }
+
+  async function loadMemoryScopes(force = false) {
+    if (state.memory.scopesLoaded && !force) return;
+    try {
+      const data = await apiGet('memory/scopes');
+      const rawScopes = Array.isArray(data?.scopes) ? data.scopes : [];
+      state.memory.scopes = rawScopes.map((s) => {
+        if (typeof s === 'string') return { key: s, label: s };
+        const key = s.scope_key || s.key || s.value || '';
+        return { key, label: s.label ? `${s.label} (${key})` : key };
+      }).filter((s) => s.key);
+      state.memory.umos = Array.isArray(data?.umos) ? data.umos.map(String) : [];
+      state.memory.scopesLoaded = true;
+    } catch (err) {
+      showToast(`作用域列表加载失败：${errText(err)}`, 'error');
+    }
+  }
+
+  async function loadLongMemory() {
+    state.memory.longLoading = true;
+    const box = $('#memory-long-list');
+    if (box) box.innerHTML = loadingBlock('检索长期记忆中…');
+    try {
+      const data = await apiGet('memory', { scope: state.memory.scopeFilter || undefined, limit: 300 });
+      state.memory.longItems = Array.isArray(data?.long_term) ? data.long_term : [];
+      if (data?.stats) state.memory.longStats = data.stats;
+      renderLongMemoryList();
+      renderMemoryStats();
+    } catch (err) {
+      if (box) box.innerHTML = `<div class="callout callout-danger">${icon('alert')}<div>${esc(errText(err))}</div></div>`;
+      showToast(errText(err), 'error');
+    } finally {
+      state.memory.longLoading = false;
+    }
+  }
+
+  function renderLongMemoryList() {
+    const box = $('#memory-long-list');
+    if (!box) return;
+    const items = state.memory.longItems || [];
+    if (!items.length) {
+      box.innerHTML = emptyBlock('当前筛选条件下暂无长期记忆');
+      return;
+    }
+    const impBadge = (imp) => {
+      const n = Number(imp || 3);
+      const cls = n >= 4 ? 'badge-danger' : n >= 3 ? 'badge-warn' : 'badge-neutral';
+      return `<span class="badge ${cls}" title="重要度">重要度 ${esc(n)}</span>`;
+    };
+    box.innerHTML = `<div style="display:flex;flex-direction:column;gap:10px">${items.map((it, idx) => `
+      <div class="memory-item">
+        <div class="memory-text">${esc(it.text || it.content || '')}</div>
+        <div class="memory-meta">
+          <div class="memory-tags">
+            <span class="badge badge-info mono">${esc(it.scope_key || 'global')}</span>
+            ${impBadge(it.importance)}
+            <span class="small muted">来源：${esc(it.source_name || '对话沉淀')}</span>
+            <span class="small muted">${fmtTime(it.created_at)}</span>
+          </div>
+          <button class="btn btn-sm btn-danger-soft" data-action="mem-delete" data-id="${esc(it.id)}">删除</button>
+        </div>
+      </div>`).join('')}</div>`;
+  }
+
+  async function loadShortMemory(umo) {
+    const target = String(umo || '').trim();
+    if (!target) {
+      const box = $('#memory-short-view');
+      if (box) box.innerHTML = emptyBlock('请输入或选择要查看的会话 UMO');
+      return;
+    }
+    state.memory.shortLoading = true;
+    const box = $('#memory-short-view');
+    if (box) box.innerHTML = loadingBlock('加载短期会话…');
+    try {
+      const data = await apiGet('memory', { umo: target });
+      state.memory.shortUmo = target;
+      state.memory.shortInput = target;
+      state.memory.shortData = data?.short_term || { summary: '', messages: [] };
+      if (data?.stats) state.memory.shortStats = data.stats;
+      renderShortMemoryView();
+      renderMemoryStats();
+    } catch (err) {
+      if (box) box.innerHTML = `<div class="callout callout-danger">${icon('alert')}<div>${esc(errText(err))}</div></div>`;
+      showToast(errText(err), 'error');
+    } finally {
+      state.memory.shortLoading = false;
+    }
+  }
+
+  function renderShortMemoryView() {
+    const box = $('#memory-short-view');
+    if (!box) return;
+    if (state.memory.shortLoading) {
+      box.innerHTML = loadingBlock('加载短期会话…');
+      return;
+    }
+    if (!state.memory.shortData || !state.memory.shortUmo) {
+      box.innerHTML = emptyBlock('输入 UMO 并点击「查询会话」，即可查看滚动摘要与最近对话气泡');
+      return;
+    }
+    const st = state.memory.shortData;
+    const msgs = Array.isArray(st.messages) ? st.messages : [];
+    box.innerHTML = `
+      <div class="mb-12 form-row" style="justify-content:space-between">
+        <span class="small muted">当前会话：<span class="mono">${esc(state.memory.shortUmo)}</span></span>
+        <span class="badge badge-neutral">${msgs.length} 条消息</span>
+      </div>
+      ${st.summary ? `<div class="callout mb-16">${icon('spark')}<div><strong>历史滚动摘要：</strong><br>${esc(st.summary)}</div></div>` : ''}
+      ${msgs.length
+        ? `<div class="chat-timeline">${msgs.map((m) => {
+            const role = m.role === 'assistant' ? 'assistant' : 'user';
+            return `<div class="bubble-row ${role}">
+              <div class="bubble-role">${role === 'user' ? '用户 / 群友' : '大脑'}</div>
+              <div class="bubble ${role}">${esc(m.content || '')}</div>
+            </div>`;
+          }).join('')}</div>`
+        : emptyBlock('该会话暂无未压缩的短期对话消息（若有摘要请见上方，或尚未产生对话）')}
+    `;
+  }
+
+  // ==========================================================================
+  // 6. 读空气 Air Reader
+  // ==========================================================================
+  function renderAirPage() {
+    const container = $('#page-content');
+    container.innerHTML = `<div id="air-content">${loadingBlock('读取读空气模块状态…')}</div>`;
+    if (state.air.loaded && state.air.data) renderAirContent();
+  }
+
+  async function loadAirReader(force = false) {
+    if (state.air.loading) return;
+    if (state.air.loaded && !force) {
+      renderAirContent();
+      return;
+    }
+    state.air.loading = true;
+    try {
+      const data = await apiGet('air_reader');
+      state.air.data = data || { loaded: false, config: {}, groups: [] };
+      state.air.loaded = true;
+      renderAirContent();
+    } catch (err) {
+      const wrap = $('#air-content');
+      if (wrap) wrap.innerHTML = `<div class="card"><div class="callout callout-danger">${icon('alert')}<div>读空气接口加载失败：${esc(errText(err))}</div></div></div>`;
+      throw err;
+    } finally {
+      state.air.loading = false;
+    }
+  }
+
+  function renderAirContent() {
+    const wrap = $('#air-content');
+    if (!wrap) return;
+    const data = state.air.data || { loaded: false, config: {}, groups: [] };
+    const cfg = data.config || {};
+    const allowed = Array.isArray(cfg.allowed_groups) ? cfg.allowed_groups.map(String) : [];
+    const hasStar = allowed.includes('*');
+
+    let banner = '';
+    if (hasStar) {
+      banner = `<div class="callout callout-warn">${icon('alert')}<div><strong>已对所有群开放插话（*），请谨慎使用！</strong> 机器人会在满足节奏条件时主动加入任意群聊对话，建议优先按具体群号白名单开放。</div></div>`;
+    } else if (!allowed.length) {
+      banner = `<div class="callout callout-success">${icon('shield')}<div><strong>当前处于安全旁听模式：</strong>会记录群聊缓冲用于上下文，但绝不会在任何群主动插话。</div></div>`;
+    } else {
+      banner = `<div class="callout">${icon('info')}<div>读空气已对 <strong>${allowed.length}</strong> 个指定群开放插话；未列入的群仅做旁听缓冲，绝不主动发言。</div></div>`;
+    }
+
+    const rawGroups = data.groups || [];
+    const groupList = Array.isArray(rawGroups)
+      ? rawGroups
+      : Object.entries(rawGroups).map(([gid, v]) => ({ group_id: gid, ...(v || {}) }));
+
+    const groupRows = groupList.map((g) => {
+      const gid = g.group_id ?? g.gid ?? g.id ?? '';
+      const buf = g.buffer_count ?? g.buffer_size ?? (Array.isArray(g.records) ? g.records.length : (g.records ?? 0));
+      const pending = g.pending_count ?? g.pending ?? 0;
+      const judging = Boolean(g.in_flight ?? g.judging ?? g.is_judging);
+      const reason = g.last_reason ?? g.reason ?? '尚未触发判定';
+      const lastTs = g.last_reply_at ?? g.last_reply_ts ?? g.last_bot_ts ?? g.last_reply_time ?? 0;
+      const isOpen = hasStar || allowed.includes(String(gid));
+      return `
+        <tr>
+          <td>
+            <div class="mono" style="font-weight:600">${esc(gid)}</div>
+            <span class="badge ${isOpen ? 'badge-success' : 'badge-neutral'}" style="margin-top:3px">${isOpen ? '允许插话' : '仅旁听'}</span>
+          </td>
+          <td>${esc(buf)}</td>
+          <td>${esc(pending)}</td>
+          <td><span class="badge ${judging ? 'badge-warn' : 'badge-neutral'}">${judging ? '判定中' : '空闲'}</span></td>
+          <td style="max-width:340px;white-space:normal">${esc(reason)}</td>
+          <td class="small">${lastTs ? esc(fmtTime(lastTs)) : '从未插话'}</td>
+        </tr>`;
+    }).join('');
+
+    wrap.innerHTML = `
+      ${!data.loaded ? `<div class="card"><div class="callout callout-warn">${icon('alert')}<div>读空气附属模块当前未加载（loaded = false）。请先在「附属模块」页面加载或重载 <span class="mono">air_reader</span>。</div></div></div>` : ''}
+      ${banner}
+
+      <div class="card mt-16">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">${icon('ear')} 开启插话的群（白名单）</h3>
+            <p class="card-desc">即使在此开启，门禁层仍需放行 <span class="mono">air_reader</span> 模块，且全局大脑开启后插话才会真正发出</p>
+          </div>
+          <span class="badge badge-primary">${allowed.length} 项</span>
+        </div>
+        <div class="chip-list mb-12">
+          ${allowed.length
+            ? allowed.map((gid) => `<span class="chip ${gid === '*' ? 'chip-block' : 'chip-allow'} mono">${gid === '*' ? '*（所有群）' : esc(gid)}<button class="chip-remove" data-action="air-remove-group" data-gid="${esc(gid)}" title="移除该群插话权限">${icon('x')}</button></span>`).join('')
+            : '<span class="small muted">白名单为空（仅旁听，不插话）</span>'}
+        </div>
+        <div class="form-row">
+          <input class="input" style="max-width:300px" data-input="air-group-input" placeholder="输入群号（或 * 表示全部群）" value="${esc(state.air.groupInput)}">
+          <button class="btn btn-primary" data-action="air-add-group">${icon('plus')} 添加插话群</button>
+        </div>
+      </div>
+
+      <div class="card mt-16">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">${icon('save')} 插话节奏参数</h3>
+            <p class="card-desc">参数保存后持久化到模块配置文件，并立即作用于当前运行实例</p>
+          </div>
+          <button class="btn btn-primary" data-action="air-save-config">${icon('save')} 保存参数配置</button>
+        </div>
+        <div class="form-grid">
+          ${AIR_PARAMS.map((p) => `
+            <div class="field-group">
+              <label class="field-label" for="air-param-${p.key}">${esc(p.label)}</label>
+              <div style="display:flex;align-items:center;gap:8px">
+                <input class="input" type="number" id="air-param-${p.key}" data-air-param="${p.key}" value="${esc(cfg[p.key] ?? '')}" min="${p.min}" step="${p.step}">
+                <span class="small muted" style="white-space:nowrap">${esc(p.unit)}</span>
+              </div>
+              <div class="field-hint">${esc(p.desc)}</div>
+            </div>`).join('')}
+        </div>
+      </div>
+
+      <div class="card mt-16">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">${icon('overview')} 运行时缓冲与判定状态</h3>
+            <p class="card-desc">展示内存中已有群缓冲的实时统计（随收到群消息而变化）</p>
+          </div>
+          <button class="btn btn-secondary btn-sm" data-action="air-refresh">${icon('refresh')} 刷新运行状态</button>
+        </div>
+        ${groupList.length
+          ? `<div class="table-wrap"><table class="pg-table"><thead><tr><th>群号 / 模式</th><th>缓冲条数</th><th>待判定新消息</th><th>判定状态</th><th>最近判定原因</th><th>最近插话时间</th></tr></thead><tbody>${groupRows}</tbody></table></div>`
+          : emptyBlock('暂无群聊缓冲记录（还没有收到群消息或模块未加载）')}
+      </div>
+    `;
+  }
+
+  async function airSetGroup(gid, enabled, btn) {
+    try {
+      await withBtnLoading(btn, apiPost('air_reader/update', { action: 'set_group', group_id: gid, enabled }));
+      showToast(enabled ? `已允许群 ${gid} 插话` : `已移除群 ${gid} 的插话权限`);
+      state.air.loaded = false;
+      await loadAirReader(true);
+    } catch (err) {
+      showToast(errText(err), 'error');
+    }
+  }
+
+  // ------------------------------ 事件处理：点击 ------------------------------
+  async function onActionClick(e) {
+    const btn = e.target.closest('[data-action]');
+    if (!btn || btn.disabled) return;
+    const action = btn.dataset.action;
+
+    switch (action) {
+      case 'refresh-current':
+        return refreshCurrentPage(btn);
+      case 'refresh-all':
+      case 'enable-direct-mode':
+        return handleGlobalRefresh(btn, action === 'enable-direct-mode');
+      case 'goto-brain':
+        return setTab('brain');
+
+      // Overview
+      case 'apply-ov-preview':
+        return applyOverviewPreview();
+      case 'ov-quick-plugin': {
+        const gid = state.overview.previewGroup.trim();
+        if (!gid) return showToast('请先选择具体群号', 'info');
+        const allowed = btn.dataset.allowed === 'true';
+        const name = btn.dataset.name;
+        try {
+          await withBtnLoading(btn, (async () => {
+            await ensureScopeBucket('group', gid);
+            await postRulesUpdate(
+              { action: 'set_plugin', scope_type: 'group', scope_id: gid, plugin_name: name, allowed },
+              `已在群 ${gid} ${allowed ? '放行' : '禁用'}「${name}」`
+            );
+          })());
+          await loadOverview(true, currentOverviewParams());
+          renderOverviewResults();
+          if ($('#rules-panels')) renderRulesPanels();
+        } catch (err) {
+          showToast(errText(err), 'error');
+        }
+        return;
+      }
+
+      // Rules
+      case 'apply-rules-scope': {
+        const st = state.rules.scopeType;
+        if (st !== 'global') {
+          const val = st === 'group' ? state.rules.scopeGroup.trim() : state.rules.scopeUmo.trim();
+          if (!val) return showToast(st === 'group' ? '请输入群号' : '请输入 UMO', 'info');
+        }
+        renderRulesPanels();
+        showToast(`已切换到作用域：${st === 'global' ? 'global' : `${st}:${state.rules[st === 'group' ? 'scopeGroup' : 'scopeUmo'].trim()}`}`, 'info');
+        return;
+      }
+      case 'set-scope-mode': {
+        const { type, id } = currentRuleScope();
+        if (type !== 'global' && !id) return showToast('请先填写群号或 UMO', 'info');
+        const newMode = btn.dataset.mode;
+        try {
+          await withBtnLoading(btn, postRulesUpdate(
+            { action: 'set_mode', scope_type: type, scope_id: type === 'global' ? null : id, mode: newMode },
+            `已切换为${newMode === 'whitelist' ? '白名单' : '黑名单'}模式`
+          ));
+          renderRulesPanels();
+        } catch (err) {
+          showToast(errText(err), 'error');
+        }
+        return;
+      }
+      case 'reset-scope': {
+        const { type, id } = currentRuleScope();
+        if (type !== 'global' && !id) return;
+        const ok = await confirmDialog({
+          title: '重置此作用域规则',
+          message: `确定要重置作用域「${type === 'global' ? 'global（全局规则将恢复默认黑名单空列表）' : `${type}:${id}（删除独立名单，回退全局规则）`}」吗？\n\n此操作立即生效并写入持久化存储。`,
+          confirmText: '确认重置',
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await postRulesUpdate({ action: 'reset_scope', scope_type: type, scope_id: type === 'global' ? null : id }, '已重置该作用域规则');
+          renderRulesPanels();
+          updateSidebarStatus();
+        } catch (err) {
+          showToast(errText(err), 'error');
+        }
+        return;
+      }
+      case 'matrix-filter':
+        state.rules.matrixFilter = btn.dataset.filter || 'all';
+        refreshMatrixOnly();
+        $$('.filter-tab', btn.parentElement).forEach((b) => b.classList.toggle('active', b === btn));
+        return;
+      case 'matrix-set':
+        return handleMatrixSet(btn, btn.dataset.name, btn.dataset.allowed === 'true');
+
+      // 群管理员
+      case 'add-gadmin': {
+        const uid = state.rules.gadminInput.trim();
+        const { id } = currentRuleScope();
+        if (!id || !uid) return showToast('请输入用户 ID', 'info');
+        try {
+          await withBtnLoading(btn, postRulesUpdate({ action: 'gadmin', group_id: id, user_id: uid, enabled: true }, `已添加群管理员 ${uid}`));
+          state.rules.gadminInput = '';
+          renderRulesPanels();
+        } catch (err) {
+          showToast(errText(err), 'error');
+        }
+        return;
+      }
+      case 'remove-gadmin': {
+        const { id } = currentRuleScope();
+        try {
+          await postRulesUpdate({ action: 'gadmin', group_id: id, user_id: btn.dataset.uid, enabled: false }, '已移除群管理员');
+          renderRulesPanels();
+        } catch (err) {
+          showToast(errText(err), 'error');
+        }
+        return;
+      }
+
+      // 用户黑名单
+      case 'add-user-black': {
+        const gid = btn.dataset.gid || '';
+        const inputSel = gid ? 'gBlack-input' : 'uBlack-input';
+        const uid = (state.rules[gid ? 'gBlackInput' : 'uBlackInput'] || '').trim();
+        if (!uid) return showToast('请输入用户 ID', 'info');
+        try {
+          await withBtnLoading(btn, postRulesUpdate(
+            { action: 'user_blacklist', user_id: uid, group_id: gid || null, blacklisted: true },
+            `已将 ${uid} 加入${gid ? '本群' : '全局'}黑名单`
+          ));
+          state.rules[gid ? 'gBlackInput' : 'uBlackInput'] = '';
+          renderRulesPanels();
+        } catch (err) {
+          showToast(errText(err), 'error');
+        }
+        return;
+      }
+      case 'remove-user-black': {
+        const gid = btn.dataset.gid || '';
+        try {
+          await postRulesUpdate(
+            { action: 'user_blacklist', user_id: btn.dataset.uid, group_id: gid || null, blacklisted: false },
+            `已将 ${btn.dataset.uid} 移出黑名单`
+          );
+          renderRulesPanels();
+        } catch (err) {
+          showToast(errText(err), 'error');
+        }
+        return;
+      }
+
+      // Modules
+      case 'modules-action':
+        return handleModuleAction(btn.dataset.moduleAction, btn.dataset.module || '', btn);
+      case 'modules-unload': {
+        const name = btn.dataset.module;
+        const ok = await confirmDialog({
+          title: '卸载附属模块',
+          message: `确定要卸载附属模块「${name}」吗？\n卸载后其指令与监听器立即停止分发，可通过「全部重载并扫描新模块」恢复。`,
+          confirmText: '确认卸载',
+          danger: true,
+        });
+        if (!ok) return;
+        return handleModuleAction('unload', name, btn);
+      }
+
+      // Brain
+      case 'restore-brain-scope': {
+        const scope = btn.dataset.scope || '';
+        const idx = scope.indexOf(':');
+        const st = idx > 0 ? scope.slice(0, idx) : 'group';
+        const sid = idx > 0 ? scope.slice(idx + 1) : scope;
+        try {
+          await postRulesUpdate({ action: 'brain_scope', scope_type: st, scope_id: sid, enabled: true }, `已恢复 ${scope} 的大脑回复`);
+          renderBrainStaticSections();
+        } catch (err) {
+          showToast(errText(err), 'error');
+        }
+        return;
+      }
+      case 'restore-all-brain': {
+        const ok = await confirmDialog({
+          title: '恢复全部被单独关闭的会话',
+          message: '确定要清空「单独关闭大脑」列表吗？所有被单独关闭的群与 UMO 在全局大脑开启时都将恢复回复。',
+          confirmText: '全部恢复',
+        });
+        if (!ok) return;
+        try {
+          await postRulesUpdate({ action: 'brain_scope', scope_type: 'global', scope_id: null, enabled: true }, '已恢复全部单独关闭的大脑');
+          renderBrainStaticSections();
+        } catch (err) {
+          showToast(errText(err), 'error');
+        }
+        return;
+      }
+      case 'disable-brain-group': {
+        const gid = state.brain.disableGroupInput.trim();
+        if (!gid) return showToast('请输入要单独关闭大脑的群号', 'info');
+        try {
+          await withBtnLoading(btn, postRulesUpdate({ action: 'brain_scope', scope_type: 'group', scope_id: gid, enabled: false }, `已单独关闭群 ${gid} 的大脑`));
+          state.brain.disableGroupInput = '';
+          renderBrainStaticSections();
+        } catch (err) {
+          showToast(errText(err), 'error');
+        }
+        return;
+      }
+      case 'persona-save': {
+        const ta = $('#persona-editor');
+        const content = ta ? ta.value : '';
+        try {
+          await withBtnLoading(btn, apiPost('persona', { content }));
+          showToast('人设文件已保存，下轮对话自动生效');
+          await loadPersona();
+        } catch (err) {
+          showToast(errText(err), 'error');
+        }
+        return;
+      }
+      case 'persona-reload': {
+        try {
+          await withBtnLoading(btn, loadPersona());
+          showToast('已重新加载人设文件，未保存的修改已放弃', 'info');
+        } catch (err) {
+          showToast(errText(err), 'error');
+        }
+        return;
+      }
+
+      // Memory
+      case 'memory-subtab': {
+        state.memory.subTab = btn.dataset.sub || 'long';
+        renderMemoryPage();
+        try {
+          if (state.memory.subTab === 'long') await loadLongMemory();
+          else if (state.memory.shortUmo) await loadShortMemory(state.memory.shortUmo);
+        } catch (err) {
+          showToast(errText(err), 'error');
+        }
+        return;
+      }
+      case 'memory-refresh':
+        if (state.memory.subTab === 'long') return loadLongMemory();
+        return loadShortMemory(state.memory.shortInput || state.memory.shortUmo);
+      case 'mem-add-submit': {
+        const text = (state.memory.addText || '').trim();
+        if (!text) return showToast('请输入记忆内容', 'info');
+        const rawScope = state.memory.addScope !== undefined ? state.memory.addScope : (state.memory.scopeFilter || 'global');
+        const scopeKey = String(rawScope).trim() || 'global';
+        const importance = Number(state.memory.addImportance || 3);
+        try {
+          await withBtnLoading(btn, apiPost('memory/update', { action: 'add', text, scope_key: scopeKey, importance }));
+          showToast('已添加长期记忆');
+          state.memory.addText = '';
+          renderMemoryPage();
+          await loadLongMemory();
+        } catch (err) {
+          showToast(errText(err), 'error');
+        }
+        return;
+      }
+      case 'mem-delete': {
+        const id = btn.dataset.id;
+        const ok = await confirmDialog({
+          title: '删除这条长期记忆',
+          message: '确定要从长期记忆库与向量索引中删除这条记忆吗？删除后不可恢复。',
+          confirmText: '确认删除',
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await apiPost('memory/update', { action: 'delete', id });
+          showToast('记忆已删除');
+          await loadLongMemory();
+        } catch (err) {
+          showToast(errText(err), 'error');
+        }
+        return;
+      }
+      case 'mem-load-short':
+        return loadShortMemory(state.memory.shortInput);
+      case 'mem-clear-short': {
+        const umo = (state.memory.shortInput || state.memory.shortUmo).trim();
+        if (!umo) return;
+        const ok = await confirmDialog({
+          title: '清空该会话短期记忆',
+          message: `确定要清空会话「${umo}」的短期上下文与滚动摘要吗？长期记忆不受影响。\n此操作不可撤销。`,
+          confirmText: '确认清空',
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await withBtnLoading(btn, apiPost('memory/update', { action: 'clear_short', umo }));
+          showToast('已清空该会话短期记忆');
+          await loadShortMemory(umo);
+        } catch (err) {
+          showToast(errText(err), 'error');
+        }
+        return;
+      }
+      case 'mem-reflect': {
+        const umo = (state.memory.shortInput || state.memory.shortUmo).trim();
+        if (!umo) return;
+        try {
+          const res = await withBtnLoading(btn, apiPost('memory/update', { action: 'reflect', umo }));
+          const added = Number(res?.added ?? 0);
+          showToast(`反思完成，新增 ${added} 条长期记忆`);
+          if (state.memory.subTab === 'short' && state.memory.shortUmo === umo) await loadShortMemory(umo);
+        } catch (err) {
+          showToast(errText(err), 'error');
+        }
+        return;
+      }
+
+      // Air Reader
+      case 'air-refresh':
+        return loadAirReader(true);
+      case 'air-add-group': {
+        const gid = state.air.groupInput.trim();
+        if (!gid) return showToast('请输入群号或 *', 'info');
+        if (gid === '*') {
+          const ok = await confirmDialog({
+            title: '对所有群开放插话？',
+            message: '「*」代表所有群都允许读空气主动插话！\n\n这可能会打扰到不希望被打扰的群聊，并显著增加模型调用开销。确定继续吗？',
+            confirmText: '我了解风险，开放全部群',
+            danger: true,
+          });
+          if (!ok) return;
+        }
+        state.air.groupInput = '';
+        return airSetGroup(gid, true, btn);
+      }
+      case 'air-remove-group':
+        return airSetGroup(btn.dataset.gid, false, btn);
+      case 'air-save-config': {
+        const cfg = {};
+        AIR_PARAMS.forEach((p) => {
+          const input = $(`[data-air-param="${p.key}"]`);
+          const num = Number(input?.value);
+          cfg[p.key] = Number.isFinite(num) ? num : Number(state.air.data?.config?.[p.key]);
+        });
+        const payload = { ...(state.air.data?.config || {}), ...cfg };
+        try {
+          await withBtnLoading(btn, apiPost('air_reader/update', { action: 'save_config', config: payload }));
+          showToast('读空气参数已保存并生效');
+          await loadAirReader(true);
+        } catch (err) {
+          showToast(errText(err), 'error');
+        }
+        return;
+      }
+      default:
+        break;
+    }
+  }
+
+  async function handleGlobalRefresh(btn, forceDirect = false) {
+    if (forceDirect) {
+      state.bridge = null;
+      state.mode = 'direct';
+      hideOrUpdateBridgeBannerForDirect();
+    }
+    try {
+      await withBtnLoading(btn, (async () => {
+        await Promise.all([loadOverview(true), loadRules(true)]);
+        state.air.loaded = false;
+        state.brain.personaLoaded = false;
+        state.memory.scopesLoaded = false;
+      })());
+      showToast('全局状态已刷新');
+    } catch (err) {
+      showToast(errText(err), 'error');
+    }
+    renderCurrentPage();
+  }
+
+  function hideOrUpdateBridgeBannerForDirect() {
+    const banner = $('#bridge-banner');
+    banner.hidden = false;
+    banner.innerHTML = `<span>当前使用<strong>直接 API 模式</strong>（携带本地登录 Token 请求 /api/v1/plugins/extensions/paper_gate/...）。</span>`;
+  }
+
+  // ------------------------------ 事件处理：输入与变更 ------------------------------
+  function onInputEvent(e) {
+    const el = e.target;
+    const key = el.dataset?.input;
+    if (!key) return;
+    const val = el.value;
+    switch (key) {
+      case 'ov-preview-group':
+        state.overview.previewGroup = val;
+        return;
+      case 'ov-preview-umo':
+        state.overview.previewUmo = val;
+        return;
+      case 'ov-tp-query':
+        state.overview.tpQuery = val;
+        renderOverviewTpTable();
+        return;
+      case 'rules-scope-group':
+        state.rules.scopeGroup = val;
+        renderRulesPanels();
+        return;
+      case 'rules-scope-umo':
+        state.rules.scopeUmo = val;
+        renderRulesPanels();
+        return;
+      case 'matrix-query':
+        state.rules.matrixQuery = val;
+        refreshMatrixOnly();
+        return;
+      case 'gadmin-input':
+        state.rules.gadminInput = val;
+        return;
+      case 'gBlack-input':
+        state.rules.gBlackInput = val;
+        return;
+      case 'uBlack-input':
+        state.rules.uBlackInput = val;
+        return;
+      case 'brain-disable-group':
+        state.brain.disableGroupInput = val;
+        return;
+      case 'mem-add-text':
+        state.memory.addText = val;
+        return;
+      case 'mem-add-scope':
+        state.memory.addScope = val;
+        return;
+      case 'mem-short-umo':
+        state.memory.shortInput = val;
+        return;
+      case 'air-group-input':
+        state.air.groupInput = val;
+        return;
+      default:
+        break;
+    }
+  }
+
+  function onChangeEvent(e) {
+    const el = e.target;
+    const inputKey = el.dataset?.input;
+    if (inputKey === 'ov-preview-type') {
+      state.overview.previewType = el.value;
+      $('#ov-preview-group-wrap').hidden = el.value !== 'group';
+      $('#ov-preview-umo-wrap').hidden = el.value !== 'umo';
+      if (el.value === 'global') applyOverviewPreview();
+      return;
+    }
+    if (inputKey === 'rules-scope-type') {
+      state.rules.scopeType = el.value;
+      $('#rules-scope-group-wrap').hidden = el.value !== 'group';
+      $('#rules-scope-umo-wrap').hidden = el.value !== 'umo';
+      renderRulesPanels();
+      return;
+    }
+
+    const changeKey = el.dataset?.change;
+    if (!changeKey) return;
+
+    if (changeKey === 'toggle-scope-brain') {
+      const enabled = el.checked;
+      const { type, id } = currentRuleScope();
+      const prev = !enabled;
+      apiPost('rules/update', { action: 'brain_scope', scope_type: type, scope_id: id, enabled })
+        .then(async () => {
+          await loadRules(true);
+          showToast(enabled ? '已在此作用域开启大脑' : '已在此作用域单独关闭大脑');
+          renderRulesPanels();
+        })
+        .catch((err) => {
+          el.checked = prev;
+          showToast(errText(err), 'error');
+        });
+      return;
+    }
+
+    if (changeKey === 'toggle-global-brain') {
+      const enabled = el.checked;
+      const prev = !enabled;
+      const applyGlobalBrain = async () => {
+        await postRulesUpdate({ action: 'set_global_brain', enabled }, enabled ? '全局大脑已开启' : '全局大脑已关闭');
+        await loadOverview(true);
+        renderBrainStaticSections();
+        updateSidebarStatus();
+      };
+      if (!enabled) {
+        confirmDialog({
+          title: '关闭全局 AI 大脑',
+          message: '确定要关闭全局大脑吗？关闭后所有群与会话的自研大脑均不会回复消息。',
+          confirmText: '确认关闭大脑',
+          danger: true,
+        }).then((ok) => {
+          if (!ok) {
+            el.checked = true;
+            return;
+          }
+          applyGlobalBrain().catch((err) => {
+            el.checked = prev;
+            showToast(errText(err), 'error');
+          });
+        });
+        return;
+      }
+      el.disabled = true;
+      applyGlobalBrain().catch((err) => {
+        el.checked = prev;
+        showToast(errText(err), 'error');
+      }).finally(() => {
+        el.disabled = false;
+      });
+      return;
+    }
+
+    if (changeKey === 'toggle-gate-flag') {
+      const key = el.dataset.flag;
+      const val = el.checked;
+      const prev = !val;
+      el.disabled = true;
+      apiPost('gate/config', { flags: { [key]: val } })
+        .then(async () => {
+          if (state.overview.data?.config) state.overview.data.config[key] = val;
+          showToast(`已${val ? '开启' : '关闭'}开关 ${key}`);
+          updateSidebarStatus();
+        })
+        .catch((err) => {
+          el.checked = prev;
+          showToast(`开关切换失败已回滚：${errText(err)}`, 'error');
+        })
+        .finally(() => {
+          el.disabled = false;
+        });
+      return;
+    }
+
+    if (changeKey === 'memory-scope-filter') {
+      state.memory.scopeFilter = el.value;
+      state.memory.addScope = el.value || 'global';
+      loadLongMemory();
+      return;
+    }
+    if (changeKey === 'mem-add-importance') {
+      state.memory.addImportance = Number(el.value);
+      return;
+    }
+  }
+
+  function onGlobalSearchInput(e) {
+    const val = e.target.value;
+    state.globalSearch = val;
+    if (state.tab === 'overview') {
+      state.overview.tpQuery = val;
+      renderOverviewTpTable();
+    } else if (state.tab === 'rules') {
+      state.rules.matrixQuery = val;
+      refreshMatrixOnly();
+    }
+  }
+
+  function onGlobalSearchEnter(e) {
+    if (e.key !== 'Enter') return;
+    const q = e.target.value.trim();
+    const pageName = PAGE_META[state.tab].title;
+    showToast(q ? `已在「${pageName}」应用搜索筛选：${q}` : '已清除搜索筛选', 'info');
+  }
+
+  // ------------------------------ 启动 ------------------------------
+  function bindEvents() {
+    document.addEventListener('click', (e) => {
+      const nav = e.target.closest('.nav-item[data-tab]');
+      if (nav) {
+        setTab(nav.dataset.tab);
+        return;
+      }
+      onActionClick(e);
+    });
+    document.addEventListener('input', onInputEvent);
+    document.addEventListener('change', onChangeEvent);
+    $('#global-search-input').addEventListener('input', onGlobalSearchInput);
+    $('#global-search-input').addEventListener('keydown', onGlobalSearchEnter);
+    $('#collapse-btn').addEventListener('click', () => {
+      state.collapsed = !state.collapsed;
+      $('#app').classList.toggle('collapsed', state.collapsed);
+    });
+  }
+
+  function start() {
+    bindEvents();
+    const hash = location.hash.replace('#', '').trim();
+    if (PAGE_META[hash]) setTab(hash, true);
+
+    whenBridgeReady((mode, bridge) => {
+      if (mode === 'bridge' && bridge) {
+        $('#bridge-banner').hidden = true;
+        updateSidebarStatus();
+        renderCurrentPage();
+        ensureTabData(state.tab);
+        if (bridge.onContext && typeof bridge.onContext === 'function') {
+          bridge.onContext(() => updateSidebarStatus());
+        }
+      } else {
+        showBridgeBanner(
+          '<span>未检测到 AstrBot Bridge（桥接超时 5 秒）。若你在 iframe 内打开，可能是桥接加载延迟；若为独立窗口打开，可使用直接 API 模式。</span>' +
+          '<button class="btn btn-sm btn-primary" data-action="enable-direct-mode">启用直接 API 模式</button>'
+        );
+        renderCurrentPage();
+      }
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', start, { once: true });
+  } else {
+    start();
+  }
+})();

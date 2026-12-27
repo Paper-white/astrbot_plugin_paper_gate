@@ -32,6 +32,7 @@
 - `brain/`：自研大脑包（`service.py` 受控请求与回合管理、`memory.py` 记忆库、`tools.py` 工具桥）。
 - `brain_api.py`：供外部自研 Star 插件获取大脑服务的公开入口 `get_brain_service()`。
 - `web_api.py`：REST Web API 处理类 `GateWebAPI`。
+- `views/dashboard/`：WebUI 可视化面板（AstrBot 4.30 `views` 规范：`index.html` + `style.css` + `app.js`）。
 - `modules/`：附属模块目录（`echo_demo.py` 示例、`air_reader.py` 读空气）。
 - `tests/`：自动化测试套件。
 
@@ -194,18 +195,38 @@ if brain is not None:
 
 返回 `None` 表示 Paper Gate 未加载或未初始化完成，做好 None 判断即可，不会抛异常。
 
-## 七、REST Web API
+## 七、WebUI 可视化面板与 REST Web API
+
+### 可视化面板（`views/dashboard/`）
+
+插件已在 `metadata.yaml` 声明 AstrBot 4.30 `views` 独立视图。安装或重载插件后，AstrBot WebUI 左侧边栏「扩展页面 / 插件视图」下会出现 **「门禁与大脑面板」**（路由 `/plugin-view/paper_gate/dashboard`），无需重启 AstrBot 本体即可通过单插件热重载启用。
+
+面板通过框架注入的 Bridge SDK（`window.AstrBotPluginView` 的 `apiGet` / `apiPost`）调用下表接口，自动携带登录鉴权并适配 AstrBot 深/浅色主题，包含 6 个标签页：
+
+1. **总览**：大脑/门禁/模块/记忆核心指标卡，按全局、群号或 UMO 预览生效规则与第三方插件放行情况。
+2. **门禁与群规则**：按全局/群/UMO 切换黑白名单、单独开关大脑、任免群管理员（L0.5）、重置规则、插件与附属模块放行矩阵（明确区分「本群设置 / 继承全局」与「放行 / 禁用」）、全局与分群用户黑名单。
+3. **附属模块**：查看已加载与加载失败模块，执行重载、卸载或扫描加载新模块。
+4. **大脑与人设**：全局大脑开关、按群关闭大脑名单管理、门禁 5 个全局开关，以及在线编辑 `persona/persona.md`（保存自动备份为 `persona.md.bak`、下轮对话自动生效）。
+5. **记忆库**：查看统计与长期/短期记忆，按 scope 筛选、手动添加/删除长期记忆、查看指定 UMO 的短期对话时间线并支持清空或触发反思。
+6. **读空气**：管理允许插话的群白名单（含 `allowed_groups` 为空的安全旁听提示与 `*` 全局开放警告）、调节防抖/冷却/配额参数、查看各群缓冲与最近判定状态。
+
+### REST Web API
 
 所有接口已在 `PaperGate.__init__` 中通过 `context.register_web_api` 真实注册，前缀 `/paper_gate/...`，由 AstrBot Dashboard 统一完成登录鉴权（新接口路径 `/api/v1/plugins/extensions/paper_gate/...`，旧 `/api/plug/...` 兼容）。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/paper_gate/overview` | 概览（支持 query `group_id` / `umo` 预览生效规则；返回门禁配置、大脑开关、记忆统计、模块与第三方插件清单） |
+| GET | `/paper_gate/overview` | 概览（支持 query `group_id` / `umo` 预览生效规则；返回门禁配置、大脑开关与 provider_id、记忆统计、模块与第三方插件清单） |
 | GET | `/paper_gate/rules` | 获取完整门禁规则 JSON |
-| POST | `/paper_gate/rules/update` | 更新规则，body `{"action": "set_mode"\|"set_plugin"\|"reset_scope"\|"user_blacklist", ...}` |
+| POST | `/paper_gate/rules/update` | 更新规则，body `{"action": "set_mode"\|"set_plugin"\|"reset_scope"\|"user_blacklist"\|"brain_scope"\|"gadmin"\|"set_global_brain", ...}` |
 | POST | `/paper_gate/modules/control` | 模块控制，body `{"action": "load"\|"unload"\|"reload"\|"load_all", "module": "名称"}` |
 | GET | `/paper_gate/memory` | 查询长期记忆列表（query `scope`/`limit`）与指定 `umo` 的短期历史 |
 | POST | `/paper_gate/memory/update` | 记忆操作，body `{"action": "add"\|"delete"\|"clear_short"\|"reflect", ...}` |
+| GET | `/paper_gate/memory/scopes` | 获取长期记忆去重 scope 列表与短期历史 UMO 列表 |
+| POST | `/paper_gate/gate/config` | 更新门禁 5 个全局开关，body `{"flags": {"admin_bypass": true, ...}}` |
+| GET / POST | `/paper_gate/persona` | 读取或保存人设文件（POST body `{"content": "..."}`，自动备份 `.bak` 并防路径穿越） |
+| GET | `/paper_gate/air_reader` | 获取读空气配置与当前运行群缓冲状态 |
+| POST | `/paper_gate/air_reader/update` | 读空气控制，`action` 为 `set_group`（`group_id` + `enabled`）或 `save_config`（`config`） |
 
 **响应信封：**
 - 成功（HTTP 200）：`{"status": "ok", "data": ..., "message": "..."}`

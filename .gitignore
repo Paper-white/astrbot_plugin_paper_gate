@@ -27,3 +27,6 @@ pytest-cache-files*
 
 # Secrets / API keys
 secrets/
+
+# Runtime persona backup created by the dashboard editor
+persona/persona.md.bak

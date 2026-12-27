@@ -7,15 +7,46 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import traceback
+from pathlib import Path
 from typing import Any
 
 from astrbot.api.web import error_response, json_response, request
+from astrbot.core.star.star_tools import StarTools
 
 from .gate_engine import PLUGIN_NAME
 
 logger = logging.getLogger("paper_gate.web_api")
+
+_GATE_FLAG_KEYS = (
+    "admin_bypass",
+    "protect_builtin_commands",
+    "block_llm_when_blocked",
+    "enable_third_party_guard",
+    "module_error_reply",
+)
+
+_AIR_READER_DEFAULTS: dict[str, Any] = {
+    "allowed_groups": [],
+    "quiet_seconds": 6.0,
+    "max_batch_size": 12,
+    "min_reply_interval": 60.0,
+    "max_replies_per_hour": 15,
+    "bot_cooldown_after_reply": 15.0,
+    "max_records": 60,
+}
+_AIR_READER_FLOAT_KEYS = (
+    "quiet_seconds",
+    "min_reply_interval",
+    "bot_cooldown_after_reply",
+)
+_AIR_READER_INT_KEYS = (
+    "max_batch_size",
+    "max_replies_per_hour",
+    "max_records",
+)
 
 
 class GateWebAPI:
@@ -98,6 +129,10 @@ class GateWebAPI:
                     "brain": {
                         "enable": bool(brain_cfg.get("enable", False)),
                         "system_prompt": brain_cfg.get("system_prompt", ""),
+                        "provider_id": brain_cfg.get("chat_provider_id", ""),
+                        "persona_file": brain_cfg.get(
+                            "persona_file", "persona/persona.md"
+                        ),
                     },
                     "memory": {
                         "enable_memory": bool(memory_cfg.get("enable_memory", True)),
@@ -116,6 +151,10 @@ class GateWebAPI:
                     "modules": loader.list_modules_info(),
                     "failed_modules": dict(loader.failed_modules),
                     "third_party_plugins": third_party,
+                    "brain_disabled_scopes": list(
+                        self.gate.engine.to_dict().get("brain_disabled_scopes", [])
+                    ),
+                    "global_rule": self.gate.engine.to_dict()["global_rule"],
                 }
             )
         except Exception as exc:
@@ -134,6 +173,18 @@ class GateWebAPI:
         action = body.get("action")
         engine = self.gate.engine
         try:
+            if action == "set_global_brain":
+                if not self._is_bool(body.get("enabled")):
+                    return self._bad("enabled 必须为布尔值 true 或 false")
+                brain_cfg = self.gate.config.get("brain")
+                if not isinstance(brain_cfg, dict):
+                    brain_cfg = {}
+                    self.gate.config["brain"] = brain_cfg
+                brain_cfg["enable"] = body["enabled"]
+                save_fn = getattr(self.gate.config, "save_config", None)
+                if callable(save_fn):
+                    save_fn()
+                return self._ok(engine.to_dict(), "已更新")
             async with self.gate._rule_lock:
                 if action == "set_mode":
                     mode = body.get("mode")
@@ -182,6 +233,21 @@ class GateWebAPI:
                     engine.set_user_blacklisted(
                         uid, body.get("group_id"), body["blacklisted"]
                     )
+                elif action == "gadmin":
+                    gid = body.get("group_id")
+                    uid = body.get("user_id")
+                    if (
+                        gid is None
+                        or isinstance(gid, bool)
+                        or not isinstance(gid, (str, int))
+                        or not str(gid).strip()
+                    ):
+                        return self._bad("group_id 不能为空")
+                    if uid is None or not str(uid).strip():
+                        return self._bad("user_id 不能为空")
+                    if not self._is_bool(body.get("enabled")):
+                        return self._bad("enabled 必须为布尔值 true 或 false")
+                    engine.set_group_admin(str(gid).strip(), uid, body["enabled"])
                 else:
                     return self._bad(f"不支持的 action: {action!r}")
 
@@ -307,6 +373,302 @@ class GateWebAPI:
         except Exception as exc:
             logger.error("update_memory 失败: %s\n%s", exc, traceback.format_exc())
             return self._bad(f"操作失败: {exc}", status_code=500)
+
+    async def list_memory_scopes(self) -> Any:
+        """列出长期记忆去重范围与所有短期会话 UMO。"""
+        try:
+            memory = self.gate.brain.memory
+            items = memory.list_memories(limit=100000)
+            scopes = ["global"]
+            seen = {"global"}
+            for item in items:
+                sk = str(item.get("scope_key") or "").strip()
+                if sk and sk not in seen:
+                    seen.add(sk)
+                    scopes.append(sk)
+            short = getattr(memory, "_short", None)
+            umos = sorted(str(k) for k in short) if isinstance(short, dict) else []
+            return self._ok({"scopes": scopes, "umos": umos})
+        except Exception as exc:
+            logger.error("list_memory_scopes 失败: %s\n%s", exc, traceback.format_exc())
+            return self._bad("内部错误", status_code=500)
+
+    # ------------------------------------------------------------------
+    # 面板扩展：门禁开关、人设文件与读空气模块
+    # ------------------------------------------------------------------
+    async def update_gate_config(self) -> Any:
+        """更新门禁五个全局布尔开关并持久化。"""
+        body = await self._json_body()
+        if body is None:
+            return self._bad("请求体必须是合法的 JSON 对象")
+        flags = body.get("flags", {})
+        if not isinstance(flags, dict):
+            return self._bad("flags 必须为 JSON 对象")
+        for key, val in flags.items():
+            if key in _GATE_FLAG_KEYS and not self._is_bool(val):
+                return self._bad(f"{key} 必须为布尔值 true 或 false")
+        try:
+            for key, val in flags.items():
+                if key in _GATE_FLAG_KEYS:
+                    self.gate.config[key] = val
+            save_fn = getattr(self.gate.config, "save_config", None)
+            if callable(save_fn):
+                save_fn()
+            current = {
+                key: bool(self.gate.config.get(key, True)) for key in _GATE_FLAG_KEYS
+            }
+            return self._ok({"config": current}, "门禁开关已保存")
+        except Exception as exc:
+            logger.error("update_gate_config 失败: %s\n%s", exc, traceback.format_exc())
+            return self._bad("内部错误", status_code=500)
+
+    def _resolve_persona_file(self) -> tuple[Path, str]:
+        """解析人设文件绝对路径与相对路径，拒绝超出插件根目录的路径。
+
+        Returns:
+            (解析后绝对路径, 相对插件根正斜杠路径)。
+
+        Raises:
+            ValueError: 路径穿越或超出插件目录。
+        """
+        brain_obj = getattr(self.gate, "brain", None)
+        resolve_root = getattr(brain_obj, "_resolve_plugin_root", None)
+        root = (
+            Path(resolve_root()).resolve()
+            if callable(resolve_root)
+            else Path(__file__).resolve().parent.resolve()
+        )
+        brain_cfg = self.gate.config.get("brain", {})
+        if not isinstance(brain_cfg, dict):
+            brain_cfg = {}
+        rel_raw = str(brain_cfg.get("persona_file", "persona/persona.md") or "").strip()
+        rel = rel_raw or "persona/persona.md"
+        candidate_arg = Path(rel)
+        candidate = (
+            candidate_arg.resolve()
+            if candidate_arg.is_absolute()
+            else (root / candidate_arg).resolve()
+        )
+        try:
+            rel_posix = candidate.relative_to(root).as_posix()
+        except ValueError as exc:
+            raise ValueError("人设文件路径不能超出插件目录") from exc
+        return candidate, rel_posix
+
+    def _read_persona_data(self) -> dict[str, Any]:
+        candidate, rel_posix = self._resolve_persona_file()
+        exists = candidate.is_file()
+        content = candidate.read_text(encoding="utf-8-sig") if exists else ""
+        return {
+            "path": rel_posix,
+            "content": content,
+            "exists": exists,
+            "using_file": exists and bool(content.strip()),
+        }
+
+    async def get_persona(self) -> Any:
+        """读取当前人设文件内容与生效状态。"""
+        try:
+            return self._ok(self._read_persona_data())
+        except ValueError as exc:
+            return self._bad(str(exc), status_code=400)
+        except Exception as exc:
+            logger.error("get_persona 失败: %s\n%s", exc, traceback.format_exc())
+            return self._bad("内部错误", status_code=500)
+
+    async def update_persona(self) -> Any:
+        """备份并保存人设文件（UTF-8），立即使 BrainService 文件缓存失效。"""
+        body = await self._json_body()
+        if body is None:
+            return self._bad("请求体必须是合法的 JSON 对象")
+        content = body.get("content")
+        if not isinstance(content, str):
+            return self._bad("content 必须为字符串")
+        if len(content) > 200_000:
+            return self._bad("人设文件内容不能超过 200000 字符")
+        try:
+            candidate, _ = self._resolve_persona_file()
+        except ValueError as exc:
+            return self._bad(str(exc), status_code=400)
+        try:
+            candidate.parent.mkdir(parents=True, exist_ok=True)
+            if candidate.is_file():
+                backup = candidate.parent / "persona.md.bak"
+                backup.write_text(
+                    candidate.read_text(encoding="utf-8-sig"), encoding="utf-8"
+                )
+            candidate.write_text(content, encoding="utf-8")
+            brain_obj = getattr(self.gate, "brain", None)
+            if brain_obj is not None and hasattr(brain_obj, "_persona_file_cache"):
+                brain_obj._persona_file_cache = None
+            return self._ok(
+                self._read_persona_data(), "人设文件已保存，下轮对话自动生效"
+            )
+        except Exception as exc:
+            logger.error("update_persona 失败: %s\n%s", exc, traceback.format_exc())
+            return self._bad("内部错误", status_code=500)
+
+    def _air_reader_config_path(self) -> Path:
+        loader = getattr(self.gate, "loader", None)
+        data_base = getattr(loader, "data_base_dir", None)
+        base = (
+            Path(data_base)
+            if data_base is not None
+            else StarTools.get_data_dir("paper_gate") / "modules"
+        )
+        return base / "air_reader" / "module_config.json"
+
+    def _air_reader_runtime(self) -> Any:
+        loader = getattr(self.gate, "loader", None)
+        entry = self._air_reader_module_entry(loader)
+        mod_obj = getattr(entry, "module_obj", None) if entry is not None else None
+        get_rt = getattr(mod_obj, "get_runtime", None)
+        if callable(get_rt):
+            return get_rt()
+        return None
+
+    @staticmethod
+    def _air_reader_module_entry(loader: Any) -> Any:
+        for attr in ("_modules", "modules"):
+            mods = getattr(loader, attr, None)
+            if isinstance(mods, dict) and "air_reader" in mods:
+                return mods["air_reader"]
+        return None
+
+    def _read_air_reader_config(self) -> dict[str, Any]:
+        cfg: dict[str, Any] = {
+            key: list(val) if isinstance(val, list) else val
+            for key, val in _AIR_READER_DEFAULTS.items()
+        }
+        path = self._air_reader_config_path()
+        if path.is_file():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8-sig"))
+            except (OSError, json.JSONDecodeError) as exc:
+                logger.warning("读取读空气配置失败 (%s): %s", path, exc)
+                raw = {}
+            if isinstance(raw, dict):
+                for key in cfg:
+                    if key in raw:
+                        cfg[key] = raw[key]
+        ag = cfg.get("allowed_groups")
+        cfg["allowed_groups"] = (
+            [str(g) for g in ag if str(g).strip()] if isinstance(ag, list) else []
+        )
+        for key in _AIR_READER_FLOAT_KEYS:
+            try:
+                cfg[key] = float(cfg[key])
+            except (TypeError, ValueError):
+                cfg[key] = float(_AIR_READER_DEFAULTS[key])
+        for key in _AIR_READER_INT_KEYS:
+            try:
+                cfg[key] = int(cfg[key])
+            except (TypeError, ValueError):
+                cfg[key] = int(_AIR_READER_DEFAULTS[key])
+        return cfg
+
+    def _save_air_reader_config(self, cfg: dict[str, Any]) -> None:
+        path = self._air_reader_config_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _air_reader_payload(self) -> dict[str, Any]:
+        loader = self.gate.loader
+        entry = self._air_reader_module_entry(loader)
+        loaded = entry is not None
+        if not loaded:
+            list_info = getattr(loader, "list_modules_info", None)
+            if callable(list_info):
+                loaded = any(info.get("name") == "air_reader" for info in list_info())
+        cfg = self._read_air_reader_config()
+        rt = self._air_reader_runtime()
+        groups: list[dict[str, Any]] = []
+        if rt is not None:
+            gdict = getattr(rt, "groups", None)
+            if isinstance(gdict, dict):
+                for gid in sorted(gdict, key=str):
+                    st = gdict[gid]
+                    records = getattr(st, "records", None)
+                    groups.append(
+                        {
+                            "group_id": str(gid),
+                            "pending_count": int(getattr(st, "pending_count", 0) or 0),
+                            "buffer_size": len(records) if records is not None else 0,
+                            "last_reason": str(getattr(st, "last_reason", "") or ""),
+                            "in_flight": bool(getattr(st, "in_flight", False)),
+                            "last_bot_ts": float(
+                                getattr(st, "last_bot_ts", 0.0) or 0.0
+                            ),
+                        }
+                    )
+        return {"loaded": loaded, "config": cfg, "groups": groups}
+
+    async def get_air_reader(self) -> Any:
+        """获取读空气配置、加载状态与各群运行缓冲。"""
+        try:
+            return self._ok(self._air_reader_payload())
+        except Exception as exc:
+            logger.error("get_air_reader 失败: %s\n%s", exc, traceback.format_exc())
+            return self._bad("内部错误", status_code=500)
+
+    async def update_air_reader(self) -> Any:
+        """更新读空气群白名单或参数配置（保存文件并同步运行时实例）。"""
+        body = await self._json_body()
+        if body is None:
+            return self._bad("请求体必须是合法的 JSON 对象")
+        action = body.get("action")
+        try:
+            cfg = self._read_air_reader_config()
+            if action == "set_group":
+                gid = body.get("group_id")
+                if not isinstance(gid, str) or not gid.strip():
+                    return self._bad("group_id 必须为非空字符串")
+                if not self._is_bool(body.get("enabled")):
+                    return self._bad("enabled 必须为布尔值 true 或 false")
+                gid_str = gid.strip()
+                allowed = list(cfg["allowed_groups"])
+                if body["enabled"] and gid_str not in allowed:
+                    allowed.append(gid_str)
+                elif not body["enabled"] and gid_str in allowed:
+                    allowed = [g for g in allowed if g != gid_str]
+                cfg["allowed_groups"] = allowed
+                self._save_air_reader_config(cfg)
+            elif action == "save_config":
+                patch = body.get("config")
+                if not isinstance(patch, dict):
+                    return self._bad("config 必须为 JSON 对象")
+                for key, val in patch.items():
+                    if key == "allowed_groups":
+                        if not isinstance(val, list) or not all(
+                            isinstance(g, str) for g in val
+                        ):
+                            return self._bad("allowed_groups 必须为字符串数组")
+                    elif key in _AIR_READER_FLOAT_KEYS:
+                        if (
+                            isinstance(val, bool)
+                            or not isinstance(val, (int, float))
+                            or val < 0
+                        ):
+                            return self._bad(f"{key} 必须为 >= 0 的数字")
+                    elif key in _AIR_READER_INT_KEYS:
+                        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+                            return self._bad(f"{key} 必须为 >= 1 的整数")
+                for key in _AIR_READER_DEFAULTS:
+                    if key in patch:
+                        cfg[key] = patch[key]
+                for key in _AIR_READER_FLOAT_KEYS:
+                    cfg[key] = float(cfg[key])
+                self._save_air_reader_config(cfg)
+            else:
+                return self._bad(f"不支持的读空气 action: {action!r}")
+
+            rt = self._air_reader_runtime()
+            if rt is not None:
+                rt.config = dict(cfg)
+            return self._ok(self._air_reader_payload(), "读空气配置已更新")
+        except Exception as exc:
+            logger.error("update_air_reader 失败: %s\n%s", exc, traceback.format_exc())
+            return self._bad("内部错误", status_code=500)
 
 
 class _SimEvent:

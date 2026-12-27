@@ -124,6 +124,42 @@ class PaperGate(Star):
             ["POST"],
             "添加/删除记忆、清空短期记忆或触发反思",
         )
+        self.context.register_web_api(
+            "/paper_gate/gate/config",
+            self.web_api.update_gate_config,
+            ["POST"],
+            "更新门禁五个全局开关",
+        )
+        self.context.register_web_api(
+            "/paper_gate/persona",
+            self.web_api.get_persona,
+            ["GET"],
+            "读取人设文件内容",
+        )
+        self.context.register_web_api(
+            "/paper_gate/persona",
+            self.web_api.update_persona,
+            ["POST"],
+            "保存人设文件内容（自动备份）",
+        )
+        self.context.register_web_api(
+            "/paper_gate/memory/scopes",
+            self.web_api.list_memory_scopes,
+            ["GET"],
+            "列出长期记忆范围与短期会话 UMO",
+        )
+        self.context.register_web_api(
+            "/paper_gate/air_reader",
+            self.web_api.get_air_reader,
+            ["GET"],
+            "获取读空气配置与运行状态",
+        )
+        self.context.register_web_api(
+            "/paper_gate/air_reader/update",
+            self.web_api.update_air_reader,
+            ["POST"],
+            "更新读空气群开关与参数配置",
+        )
 
     def _guard_flags(self) -> dict[str, Any]:
         """提供给 guards 层的动态开关读取回调。"""
