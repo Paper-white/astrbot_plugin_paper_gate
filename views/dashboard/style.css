@@ -603,6 +603,47 @@ table.pg-table { width: 100%; border-collapse: collapse; font-size: 12.5px; min-
 .memory-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .memory-tags { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 
+/* ---------- 记忆整理与读空气群状态 ---------- */
+.organize-report-card .spinner,
+.air-state-table .spinner-xs {
+  width: 12px;
+  height: 12px;
+  display: inline-block;
+  vertical-align: middle;
+}
+.organize-bar .switch-desc .mono { word-break: break-all; }
+
+.badge-purple {
+  background: rgba(147, 96, 214, 0.14);
+  color: #8b52d6;
+  border-color: rgba(147, 96, 214, 0.32);
+}
+[data-theme="dark"] .badge-purple {
+  background: rgba(178, 130, 240, 0.16);
+  color: #c199ff;
+  border-color: rgba(178, 130, 240, 0.32);
+}
+
+.air-policy-note { font-size: 12px; }
+.air-state-table td { vertical-align: middle; }
+.air-row-busy { opacity: 0.78; }
+.air-allowlist-details { padding: 14px 18px; }
+.air-allowlist-summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--pg-text-2);
+  list-style: none;
+}
+.air-allowlist-summary::-webkit-details-marker { display: none; }
+.air-allowlist-summary::before { content: '▸'; color: var(--pg-primary); }
+.air-allowlist-details[open] .air-allowlist-summary::before { content: '▾'; }
+
 .chat-timeline {
   display: flex;
   flex-direction: column;

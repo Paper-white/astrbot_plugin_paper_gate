@@ -8,8 +8,11 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import json
 import time
 from collections import deque
+from pathlib import Path
 from typing import Any
 
 from ..sdk import CONTINUE, ModuleContext, command, on_message
@@ -74,8 +77,13 @@ class AirReaderRuntime:
         self.config: dict[str, Any] = dict(DEFAULT_CONFIG)
         self._closed = False
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._ctx: ModuleContext | None = None
+        self.data_dir: Path | None = None
 
     def load_config_from_ctx(self, ctx: ModuleContext) -> None:
+        self._ctx = ctx
+        raw_dir = getattr(ctx, "data_dir", None)
+        self.data_dir = Path(raw_dir) if raw_dir else None
         stored = ctx.load_config()
         cfg = dict(DEFAULT_CONFIG)
         cfg.update(stored)
@@ -99,9 +107,130 @@ class AirReaderRuntime:
             self.groups[gid] = _GroupState(int(self.config.get("max_records", 60)))
         return self.groups[gid]
 
-    def is_group_allowed(self, group_id: str) -> bool:
+    def _default_umo(self, group_id: str) -> str:
+        platform = str(self.config.get("_platform") or "aiocqhttp")
+        return f"{platform}:GroupMessage:{group_id}"
+
+    def _sim_event(self, group_id: str, umo: str = "") -> _GroupCtxEvent:
+        real_umo = str(umo or "").strip()
+        if not real_umo and group_id in self.groups:
+            real_umo = self.groups[group_id].last_umo
+        if not real_umo:
+            real_umo = self._default_umo(group_id)
+        return _GroupCtxEvent(group_id, real_umo)
+
+    def _module_allowed(self, group_id: str, umo: str = "") -> bool:
+        sim_ev = self._sim_event(group_id, umo)
+        return bool(
+            self.master.engine.is_plugin_allowed(
+                sim_ev,
+                "air_reader",
+                admin_bypass=False,
+                protect_builtin_commands=True,
+            )
+        )
+
+    def is_group_allowed(self, group_id: str, umo: str = "") -> bool:
+        """综合判定该群是否允许读空气插话（门禁模块开关为硬前提）。"""
+        gid = str(group_id or "").strip()
+        if not gid or not self._module_allowed(gid, umo):
+            return False
+        state = self.master.engine.to_dict()
+        sim_ev = self._sim_event(gid, umo)
+        group_rules = state.get("group_rules") or {}
+        umo_rules = state.get("umo_rules") or {}
+        if gid in group_rules or sim_ev.unified_msg_origin in umo_rules:
+            # 已在面板按群/UMO 建桶：直接以门禁的 air_reader 模块开关为准，无需重复配白名单
+            return True
         allowed = self.config.get("allowed_groups", [])
-        return "*" in allowed or str(group_id) in allowed
+        return "*" in allowed or gid in allowed
+
+    def set_group_air_enabled(self, group_id: str, enabled: bool) -> None:
+        """把群号加入或移出 allowed_groups 并持久化到 module_config.json。"""
+        gid = str(group_id or "").strip()
+        if not gid:
+            return
+        raw_allowed = self.config.get("allowed_groups", [])
+        allowed = (
+            list(raw_allowed) if isinstance(raw_allowed, list) else [str(raw_allowed)]
+        )
+        if enabled:
+            if gid not in allowed:
+                allowed.append(gid)
+        else:
+            allowed = [g for g in allowed if str(g) != gid]
+        self.config["allowed_groups"] = allowed
+        self._persist_config()
+
+    def _persist_config(self) -> None:
+        if self._ctx is not None and hasattr(self._ctx, "save_config"):
+            self._ctx.save_config(self.config)
+            return
+        if self.data_dir is not None:
+            path = Path(self.data_dir) / "module_config.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps(self.config, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+
+    def _muted_remaining(self, umo: str) -> float:
+        is_muted = getattr(self.master, "_is_muted", None)
+        if not umo or not callable(is_muted) or not is_muted(umo):
+            return 0.0
+        mute_map = getattr(self.master, "_mute_until", None)
+        deadline = mute_map.get(umo) if isinstance(mute_map, dict) else None
+        if isinstance(deadline, (int, float)):
+            return max(0.1, round(max(0.0, deadline - time.monotonic()), 1))
+        return 600.0
+
+    def get_group_dashboard_info(self, group_id: str) -> dict:
+        """返回指定群读空气状态面板字典（纯 JSON 可序列化，不污染内存状态）。"""
+        gid = str(group_id or "").strip()
+        st = self.groups.get(gid)
+        now = time.time()
+        max_per_hour = int(self.config.get("max_replies_per_hour", 15))
+        min_interval = float(self.config.get("min_reply_interval", 60.0))
+        bot_cooldown = float(self.config.get("bot_cooldown_after_reply", 15.0))
+        last_bot_ts = float(st.last_bot_ts) if st is not None else 0.0
+
+        if st is not None:
+            while st.reply_ts_window and now - st.reply_ts_window[0] > 3600:
+                st.reply_ts_window.popleft()
+            replies_this_hour = len(st.reply_ts_window)
+            oldest_ts = st.reply_ts_window[0] if st.reply_ts_window else 0.0
+        else:
+            replies_this_hour = 0
+            oldest_ts = 0.0
+
+        cooldown = 0.0
+        if last_bot_ts > 0:
+            since_bot = now - last_bot_ts
+            cooldown = max(0.0, min_interval - since_bot, bot_cooldown - since_bot)
+        if replies_this_hour >= max_per_hour and oldest_ts > 0:
+            cooldown = max(cooldown, 3600.0 - (now - oldest_ts))
+
+        umo = st.last_umo if st is not None and st.last_umo else self._default_umo(gid)
+        muted_remaining = self._muted_remaining(umo)
+        cooldown = max(0.0, round(max(cooldown, muted_remaining), 1))
+        allowed = self.config.get("allowed_groups", [])
+        return {
+            "group_id": gid,
+            "air_enabled": bool(self.is_group_allowed(gid, st.last_umo if st else "")),
+            "module_allowed": bool(
+                self._module_allowed(gid, st.last_umo if st else "")
+            ),
+            "in_allowed_groups": bool("*" in allowed or gid in allowed),
+            "cooldown_remaining": cooldown,
+            "replies_this_hour": int(replies_this_hour),
+            "max_replies_per_hour": max_per_hour,
+            "pending_count": int(st.pending_count) if st is not None else 0,
+            "buffer_size": len(st.records) if st is not None else 0,
+            "last_reason": st.last_reason if st is not None else "尚未产生消息记录",
+            "in_flight": bool(st.in_flight) if st is not None else False,
+            "last_bot_ts": last_bot_ts,
+            "muted_remaining": muted_remaining,
+        }
 
     def record_message(self, event: Any, text: str) -> None:
         """记录一条群消息到缓冲并尝试唤醒防抖判定任务（不阻塞消息管道）。"""
@@ -118,6 +247,9 @@ class AirReaderRuntime:
         st.records.append(f"[{ts}] {nickname}({uid}): {clean_text}")
         st.pending_count += 1
         st.last_umo = str(event.unified_msg_origin or st.last_umo)
+
+        if not self.is_group_allowed(gid, st.last_umo):
+            return
         # 若当前仍在 Bot 刚发言静默观察期内，同样继续攒着不主动触发
         now_ts = time.time()
         if st.last_bot_ts > 0 and (now_ts - st.last_bot_ts) < float(
@@ -125,8 +257,6 @@ class AirReaderRuntime:
         ):
             return
 
-        if not self.is_group_allowed(gid):
-            return
         if st.timer_task is not None and not st.timer_task.done():
             # 已经有挂起的防抖计时器：若攒满批量则立即唤醒，否则靠静默到期检查
             return
@@ -144,7 +274,7 @@ class AirReaderRuntime:
         quiet = float(self.config["quiet_seconds"])
         max_batch = int(self.config["max_batch_size"])
         try:
-            while not self._closed and self.is_group_allowed(group_id):
+            while not self._closed and self.is_group_allowed(group_id, st.last_umo):
                 seen_pending = st.pending_count
                 try:
                     await asyncio.sleep(quiet)
@@ -156,10 +286,12 @@ class AirReaderRuntime:
                 break
             if (
                 not self._closed
-                and self.is_group_allowed(group_id)
+                and self.is_group_allowed(group_id, st.last_umo)
                 and st.pending_count > 0
             ):
                 await self.judge_and_maybe_reply(group_id)
+            elif not self.is_group_allowed(group_id, st.last_umo):
+                st.pending_count = 0
         except asyncio.CancelledError:
             pass
         except Exception as exc:
@@ -201,6 +333,16 @@ class AirReaderRuntime:
             True 表示已投递插话请求；False 表示放弃本次插话。
         """
         st = self.group_state(group_id)
+        umo = st.last_umo or self._default_umo(group_id)
+        if not self.is_group_allowed(group_id, st.last_umo):
+            st.last_reason = "本群读空气未在门禁或插话白名单中放行，跳过判定"
+            st.pending_count = 0
+            return False
+        is_muted = getattr(self.master, "_is_muted", None)
+        if callable(is_muted) and is_muted(umo):
+            st.last_reason = "处于「咕咕闭嘴」禁言期，跳过判定"
+            st.pending_count = 0
+            return False
         if st.judge_lock.locked():
             st.last_reason = "上一轮插话判定/生成尚未完成，跳过并发重入"
             return False
@@ -416,6 +558,57 @@ def get_runtime() -> AirReaderRuntime | None:
     return _RUNTIME
 
 
+def is_group_air_enabled_for_master(master: Any, group_id: str) -> bool:
+    """供 Web API 查询综合门禁后该群读空气是否开启。"""
+    if _RUNTIME is not None:
+        return _RUNTIME.is_group_allowed(str(group_id))
+    rt = AirReaderRuntime(master, getattr(master, "logger", None))
+    try:
+        from astrbot.core.star.star_tools import StarTools
+
+        cfg_path = (
+            Path(StarTools.get_data_dir("paper_gate"))
+            / "modules"
+            / "air_reader"
+            / "module_config.json"
+        )
+        if cfg_path.exists():
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("allowed_groups"), list):
+                rt.config["allowed_groups"] = [str(g) for g in data["allowed_groups"]]
+    except Exception:
+        pass
+    return rt.is_group_allowed(str(group_id))
+
+
+def _set_group_module_gate(master: Any, group_id: str, enabled: bool) -> None:
+    engine = master.engine
+    state = engine.to_dict() if hasattr(engine, "to_dict") else {}
+    bucket = (state.get("group_rules") or {}).get(group_id)
+    if (
+        enabled
+        and isinstance(bucket, dict)
+        and bucket.get("mode") == "blacklist"
+        and hasattr(engine, "set_plugin_allowed")
+    ):
+        # 已有黑名单桶只把 air_reader 从黑名单移除，避免误把整群迁成白名单禁掉其他插件
+        engine.set_plugin_allowed("group", group_id, "air_reader", True)
+    elif hasattr(engine, "set_scope_item_allowed"):
+        engine.set_scope_item_allowed(
+            "group", group_id, "air_reader", enabled, candidates=[]
+        )
+    elif hasattr(engine, "set_plugin_allowed"):
+        engine.set_plugin_allowed("group", group_id, "air_reader", enabled)
+
+
+async def _save_gate_rules(master: Any) -> None:
+    save_rules = getattr(master, "save_rules", None)
+    if callable(save_rules):
+        result = save_rules()
+        if inspect.isawaitable(result):
+            await result
+
+
 @on_message(priority=-20)
 async def on_group_message(ctx: ModuleContext, event: Any) -> str:
     """旁听群消息：纯记录不拦截消息传播。"""
@@ -446,11 +639,13 @@ async def cmd_air_on(ctx: ModuleContext, event: Any, args: list[str]) -> str:
     gid = str(event.get_group_id() or "").strip()
     if event.is_private_chat() or not gid:
         return "请在群聊中执行 /air_on，或提供群号（暂未指定则只在群里生效）"
-    allowed = rt.config["allowed_groups"]
-    if "*" not in allowed and gid not in allowed:
-        allowed.append(gid)
-    rt.save_config_via_ctx(ctx)
-    return f"✅ 已在本群({gid})开启读空气。安全提示：请确保自研大脑已在 /gate brain on 开启。"
+    rt.set_group_air_enabled(gid, True)
+    _set_group_module_gate(rt.master, gid, True)
+    await _save_gate_rules(rt.master)
+    return (
+        f"✅ 已在本群({gid})同时开启读空气模块门禁与插话白名单。"
+        "安全提示：请确保自研大脑已在 /gate brain on 开启。"
+    )
 
 
 @command("air_off", desc="关闭当前群的读空气插话（管理员）", admin_only=True)
@@ -459,13 +654,16 @@ async def cmd_air_off(ctx: ModuleContext, event: Any, args: list[str]) -> str:
     if rt is None:
         return "读空气模块未初始化"
     gid = str(event.get_group_id() or "").strip()
+    if event.is_private_chat() or not gid:
+        return "请在群聊中执行 /air_off"
+    rt.set_group_air_enabled(gid, False)
     allowed = rt.config["allowed_groups"]
-    if gid in allowed:
-        allowed.remove(gid)
     if "*" in allowed and args and args[0] == "global":
         allowed.remove("*")
     rt.save_config_via_ctx(ctx)
-    return f"✅ 已在本群({gid})关闭读空气。"
+    _set_group_module_gate(rt.master, gid, False)
+    await _save_gate_rules(rt.master)
+    return f"✅ 已在本群({gid})同时关闭读空气模块门禁与插话白名单。"
 
 
 @command("air_status", desc="查看当前群读空气状态与最近判定")
@@ -474,14 +672,24 @@ async def cmd_air_status(ctx: ModuleContext, event: Any, args: list[str]) -> str
     if rt is None:
         return "读空气模块未初始化"
     gid = str(event.get_group_id() or "").strip() or "当前非群聊"
-    st = rt.group_state(gid) if gid != "当前非群聊" else None
     status_txt = "开启插话" if rt.is_group_allowed(gid) else "仅旁听记录（未开启插话）"
     lines = [
         f"读空气模块版本：{META['version']}",
         f"本群状态：{status_txt}（群号 {gid}）",
         f"全局插话白名单配置：{rt.config['allowed_groups'] or '（空）'}",
     ]
-    if st is not None:
-        lines.append(f"缓冲消息数：{len(st.records)}，待判定新消息：{st.pending_count}")
-        lines.append(f"最近判定原因：{st.last_reason}")
+    if gid != "当前非群聊":
+        info = rt.get_group_dashboard_info(gid)
+        lines.extend(
+            [
+                f"门禁模块开关放行：{'是' if info['module_allowed'] else '否'}，"
+                f"在 allowed_groups：{'是' if info['in_allowed_groups'] else '否'}，"
+                f"综合插话开关：{'开' if info['air_enabled'] else '关'}",
+                f"本小时已插话：{info['replies_this_hour']}/{info['max_replies_per_hour']}，"
+                f"冷却剩余：{info['cooldown_remaining']:.1f}s，"
+                f"禁言剩余：{info['muted_remaining']:.1f}s",
+                f"缓冲消息数：{info['buffer_size']}，待判定新消息：{info['pending_count']}",
+                f"最近判定原因：{info['last_reason']}",
+            ]
+        )
     return "\n".join(lines)

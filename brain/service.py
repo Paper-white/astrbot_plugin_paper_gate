@@ -20,7 +20,7 @@ from typing import Any
 from astrbot.core.agent.message import TextPart
 from astrbot.core.provider.entities import LLMResponse, ProviderRequest
 
-from .memory import MemoryStore
+from .memory import ChatFunc, MemoryStore
 from .tools import ToolBridge
 
 _BRAIN_TURN_EXTRA_KEY = "_paper_gate_brain_turn"
@@ -604,6 +604,59 @@ class BrainService:
                     existing_texts.add(text)
                     added += 1
         return added
+
+    async def organize_memory(
+        self,
+        *,
+        scope_key: str | None = None,
+        similarity_threshold: float = 0.86,
+        dry_run: bool = False,
+        use_llm: bool = True,
+    ) -> dict[str, Any]:
+        """整理长期记忆（本地去重 + 可选 LLM 语义合并/冲突消解）。
+
+        解析不到对话模型或 ``use_llm=False`` 时传 ``chat_func=None``，仅执行本地去重。
+
+        Args:
+            scope_key: 只整理指定 scope 的记忆（None 为全部 scope）。
+            similarity_threshold: 本地向量相似度阈值。
+            dry_run: 是否仅预览不实际写入。
+            use_llm: 是否尝试启用第二阶段 LLM 合并。
+
+        Returns:
+            记忆整理报告 dict。
+        """
+        chat_func: ChatFunc | None = None
+        if use_llm:
+            prov = await self.resolve_chat_provider()
+            if prov is not None:
+
+                async def _chat(prompt: str, system_prompt: str) -> str:
+                    resp = await prov.text_chat(
+                        prompt=prompt,
+                        contexts=[],
+                        system_prompt=system_prompt,
+                        func_tool=None,
+                    )
+                    return str(getattr(resp, "completion_text", "") or "")
+
+                chat_func = _chat
+
+        report = await self.memory.organize(
+            scope_key=scope_key,
+            similarity_threshold=similarity_threshold,
+            chat_func=chat_func,
+            dry_run=dry_run,
+        )
+        if not use_llm:
+            report["llm_skipped_reason"] = (
+                "已手动关闭模型深度合并（仅执行本地相似去重）"
+            )
+        elif chat_func is None:
+            report["llm_skipped_reason"] = (
+                "未找到可用的对话模型 Provider，已降级为本地去重"
+            )
+        return report
 
     async def close(self) -> None:
         """关闭大脑服务：取消未完成的后台任务并清理临时回合状态。"""

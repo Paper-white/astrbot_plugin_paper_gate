@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import traceback
@@ -54,6 +55,7 @@ class GateWebAPI:
 
     def __init__(self, gate: Any) -> None:
         self.gate = gate
+        self._organize_lock = asyncio.Lock()
 
     # ------------------------------------------------------------------
     # 工具辅助
@@ -523,6 +525,46 @@ class GateWebAPI:
                 sim = _SimEvent("", umo)
                 added = await self.gate.brain.reflect_session(sim, umo=umo)
                 return self._ok({"added": added}, f"反思完成，新增 {added} 条长期记忆")
+            elif action == "organize":
+                scope_key = body.get("scope_key")
+                if scope_key is not None and not isinstance(scope_key, str):
+                    return self._bad("scope_key 必须为字符串或 null")
+                threshold = body.get("similarity_threshold", 0.86)
+                if isinstance(threshold, bool) or not isinstance(
+                    threshold, (int, float)
+                ):
+                    return self._bad("similarity_threshold 必须为 0.5~1.0 的数字")
+                threshold_f = float(threshold)
+                if not (0.5 <= threshold_f <= 1.0):
+                    return self._bad("similarity_threshold 必须在 0.5~1.0 之间")
+                dry_run = body.get("dry_run", False)
+                if not self._is_bool(dry_run):
+                    return self._bad("dry_run 必须为布尔值 true 或 false")
+                use_llm = body.get("use_llm", True)
+                if not self._is_bool(use_llm):
+                    return self._bad("use_llm 必须为布尔值 true 或 false")
+                clean_scope = (
+                    scope_key.strip() if scope_key and scope_key.strip() else None
+                )
+                async with self._organize_lock:
+                    brain = getattr(self.gate, "brain", None)
+                    organize_svc = getattr(brain, "organize_memory", None)
+                    if callable(organize_svc):
+                        report = await organize_svc(
+                            scope_key=clean_scope,
+                            similarity_threshold=threshold_f,
+                            dry_run=dry_run,
+                            use_llm=use_llm,
+                        )
+                    else:
+                        chat_func = None
+                        report = await memory.organize(
+                            scope_key=clean_scope,
+                            similarity_threshold=threshold_f,
+                            chat_func=chat_func,
+                            dry_run=dry_run,
+                        )
+                return self._ok(report, "预览整理结果" if dry_run else "记忆整理完成")
             else:
                 return self._bad(f"不支持的 memory action: {action!r}")
         except ValueError as exc:
@@ -740,25 +782,122 @@ class GateWebAPI:
         cfg = self._read_air_reader_config()
         rt = self._air_reader_runtime()
         groups: list[dict[str, Any]] = []
-        if rt is not None:
-            gdict = getattr(rt, "groups", None)
-            if isinstance(gdict, dict):
-                for gid in sorted(gdict, key=str):
-                    st = gdict[gid]
-                    records = getattr(st, "records", None)
-                    groups.append(
-                        {
-                            "group_id": str(gid),
-                            "pending_count": int(getattr(st, "pending_count", 0) or 0),
-                            "buffer_size": len(records) if records is not None else 0,
-                            "last_reason": str(getattr(st, "last_reason", "") or ""),
-                            "in_flight": bool(getattr(st, "in_flight", False)),
-                            "last_bot_ts": float(
-                                getattr(st, "last_bot_ts", 0.0) or 0.0
-                            ),
-                        }
-                    )
-        return {"loaded": loaded, "config": cfg, "groups": groups}
+        known_gids: set[str] = {
+            str(g) for g in cfg["allowed_groups"] if str(g) and str(g) != "*"
+        }
+        gdict = getattr(rt, "groups", None) if rt is not None else None
+        if isinstance(gdict, dict):
+            for gid in sorted(gdict, key=str):
+                st = gdict[gid]
+                records = getattr(st, "records", None)
+                known_gids.add(str(gid))
+                groups.append(
+                    {
+                        "group_id": str(gid),
+                        "pending_count": int(getattr(st, "pending_count", 0) or 0),
+                        "buffer_size": len(records) if records is not None else 0,
+                        "last_reason": str(getattr(st, "last_reason", "") or ""),
+                        "in_flight": bool(getattr(st, "in_flight", False)),
+                        "last_bot_ts": float(getattr(st, "last_bot_ts", 0.0) or 0.0),
+                    }
+                )
+        engine = getattr(self.gate, "engine", None)
+        if engine is not None and hasattr(engine, "to_dict"):
+            try:
+                edoc = engine.to_dict()
+                for key in ("group_rules", "known_groups"):
+                    sub = edoc.get(key)
+                    if isinstance(sub, dict):
+                        known_gids.update(str(k) for k in sub.keys() if str(k).strip())
+            except Exception:
+                pass
+
+        allowed_list = cfg["allowed_groups"]
+        max_per_hour = int(cfg.get("max_replies_per_hour", 15))
+        get_info = getattr(rt, "get_group_dashboard_info", None)
+        group_states: list[dict[str, Any]] = []
+        for gid in sorted(known_gids):
+            info = None
+            if callable(get_info):
+                try:
+                    raw_info = get_info(gid)
+                    if isinstance(raw_info, dict):
+                        info = dict(raw_info)
+                        info["group_id"] = str(info.get("group_id") or gid)
+                except Exception as exc:
+                    logger.debug("读取群读空气仪表盘状态失败 (%s): %s", gid, exc)
+                    info = None
+            if info is None:
+                st = gdict.get(gid) if isinstance(gdict, dict) else None
+                records = getattr(st, "records", None) if st is not None else None
+                module_allowed = True
+                if engine is not None and hasattr(engine, "is_plugin_allowed"):
+                    try:
+                        module_allowed = bool(
+                            engine.is_plugin_allowed(
+                                _SimEvent(gid, f"aiocqhttp:GroupMessage:{gid}"),
+                                "air_reader",
+                                admin_bypass=False,
+                            )
+                        )
+                    except Exception:
+                        module_allowed = True
+                in_allowed = "*" in allowed_list or gid in allowed_list
+                info = {
+                    "group_id": gid,
+                    "air_enabled": bool(module_allowed and in_allowed),
+                    "module_allowed": bool(module_allowed),
+                    "in_allowed_groups": in_allowed,
+                    "cooldown_remaining": 0.0,
+                    "replies_this_hour": 0,
+                    "max_replies_per_hour": max_per_hour,
+                    "pending_count": int(getattr(st, "pending_count", 0) or 0)
+                    if st is not None
+                    else 0,
+                    "buffer_size": len(records) if records is not None else 0,
+                    "last_reason": str(getattr(st, "last_reason", "") or "")
+                    if st is not None
+                    else "",
+                    "in_flight": bool(getattr(st, "in_flight", False))
+                    if st is not None
+                    else False,
+                    "last_bot_ts": float(getattr(st, "last_bot_ts", 0.0) or 0.0)
+                    if st is not None
+                    else 0.0,
+                }
+            group_states.append(info)
+
+        return {
+            "loaded": loaded,
+            "config": cfg,
+            "groups": groups,
+            "group_states": group_states,
+            "policy_note": (
+                "当群已在门禁中单独建桶配置时，以门禁中该模块的开关为准；"
+                "未建桶群仍受模块 allowed_groups 白名单约束"
+            ),
+        }
+
+    def _scope_item_candidates(self) -> list[str]:
+        """枚举黑名单桶等价迁移为白名单时的候选模块/插件名。"""
+        candidates = ["brain", "air_reader"]
+        try:
+            for m_info in self.gate.loader.list_modules_info():
+                m_name = str(m_info.get("name") or "").strip()
+                if m_name and m_name not in candidates:
+                    candidates.append(m_name)
+        except Exception:
+            pass
+        try:
+            from astrbot.core.star.star import star_registry
+
+            for md in star_registry:
+                tp_name = str(md.name or "").strip().lower()
+                if tp_name and tp_name not in candidates:
+                    candidates.append(tp_name)
+        except Exception:
+            pass
+        return candidates
 
     async def get_air_reader(self) -> Any:
         """获取读空气配置、加载状态与各群运行缓冲。"""
@@ -790,6 +929,79 @@ class GateWebAPI:
                     allowed = [g for g in allowed if g != gid_str]
                 cfg["allowed_groups"] = allowed
                 self._save_air_reader_config(cfg)
+            elif action == "toggle_group":
+                gid = body.get("group_id")
+                if not isinstance(gid, str) or not gid.strip():
+                    return self._bad("group_id 必须为非空字符串")
+                if not self._is_bool(body.get("enabled")):
+                    return self._bad("enabled 必须为布尔值 true 或 false")
+                gid_str = gid.strip()
+                enabled_val = bool(body["enabled"])
+                engine = self.gate.engine
+
+                # a) 门禁规则层：切换 group 桶中的 air_reader 名单项并脱离隐式静默
+                set_scope_item = getattr(engine, "set_scope_item_allowed", None)
+                if callable(set_scope_item):
+                    candidates = self._scope_item_candidates()
+                    try:
+                        set_scope_item(
+                            "group",
+                            gid_str,
+                            "air_reader",
+                            enabled_val,
+                            candidates=candidates,
+                        )
+                    except TypeError:
+                        set_scope_item("group", gid_str, "air_reader", enabled_val)
+                else:
+                    set_plugin = getattr(engine, "set_plugin_allowed", None)
+                    if not callable(set_plugin):
+                        return self._bad("门禁引擎不支持设置模块开关")
+                    is_implicit = False
+                    if hasattr(engine, "is_implicit_silent"):
+                        try:
+                            is_implicit = bool(
+                                engine.is_implicit_silent(_SimEvent(gid_str, ""))
+                            )
+                        except Exception:
+                            is_implicit = False
+                    if is_implicit and hasattr(engine, "set_mode"):
+                        engine.set_mode("group", gid_str, "whitelist")
+                    set_plugin("group", gid_str, "air_reader", enabled_val)
+
+                # b) 模块侧白名单同步与落盘一致性
+                allowed = list(cfg["allowed_groups"])
+                if enabled_val and gid_str not in allowed:
+                    allowed.append(gid_str)
+                elif not enabled_val and gid_str in allowed:
+                    allowed = [g for g in allowed if g != gid_str]
+                cfg["allowed_groups"] = allowed
+
+                rt = self._air_reader_runtime()
+                if rt is not None and hasattr(rt, "set_group_air_enabled"):
+                    rt.set_group_air_enabled(gid_str, enabled_val)
+                    rt_cfg = getattr(rt, "config", None)
+                    if isinstance(rt_cfg, dict) and isinstance(
+                        rt_cfg.get("allowed_groups"), list
+                    ):
+                        cfg["allowed_groups"] = [
+                            str(g) for g in rt_cfg["allowed_groups"]
+                        ]
+                    self._save_air_reader_config(cfg)
+                    if isinstance(rt_cfg, dict):
+                        rt.config = dict(cfg)
+                else:
+                    self._save_air_reader_config(cfg)
+                    if rt is not None:
+                        rt.config = dict(cfg)
+
+                # c) 持久化门禁规则
+                save_rules = getattr(self.gate, "save_rules", None)
+                if callable(save_rules):
+                    result = save_rules()
+                    if hasattr(result, "__await__"):
+                        await result
+                return self._ok(self._air_reader_payload(), "读空气开关已更新")
             elif action == "save_config":
                 patch = body.get("config")
                 if not isinstance(patch, dict):

@@ -93,6 +93,9 @@
       shortData: null,
       shortStats: null,
       shortLoading: false,
+      organizeUseLlm: true,
+      organizeBusy: '', // '' | 'preview' | 'apply'
+      organizeReport: null,
     },
     air: {
       data: null,
@@ -100,8 +103,12 @@
       loaded: false,
       groupInput: '',
       savingConfig: false,
+      toggling: {},
     },
   };
+
+  // 读空气群状态 15 秒自动轮询定时器（仅 air 标签页激活且页面可见时工作）
+  let airPollTimer = null;
 
   const inflight = new Map();
   const $ = (sel, root = document) => root.querySelector(sel);
@@ -604,6 +611,7 @@
   function setTab(tab, skipRender = false) {
     if (!PAGE_META[tab]) tab = 'overview';
     state.tab = tab;
+    syncAirPolling();
     try {
       history.replaceState(null, '', `#${tab}`);
     } catch {}
@@ -643,6 +651,13 @@
         else await loadShortMemory(state.memory.shortUmo || state.memory.shortInput);
       } else if (tab === 'air') {
         await loadAirReader(false);
+        if (!state.overview.data) {
+          loadOverview(false)
+            .then(() => {
+              if (state.tab === 'air') renderAirGroupStatesTable();
+            })
+            .catch(() => {});
+        }
       }
     } catch (err) {
       showToast(errText(err), 'error');
@@ -2008,6 +2023,23 @@
               <button class="btn btn-primary btn-sm" data-action="mem-add-submit">${icon('plus')} 添加记忆</button>
             </div>
           </div>
+          <div class="organize-bar" style="background:var(--pg-surface-2);border:1px solid var(--pg-border);border-radius:10px;padding:13px 15px;margin-bottom:16px">
+            <div class="switch-row" style="border:none;padding:0;margin-bottom:10px">
+              <div class="switch-text">
+                <div class="switch-name">使用模型深度合并（语义重复/矛盾消解）</div>
+                <div class="switch-desc">关闭则仅做本地相似度去重，速度更快、不消耗 token${m.scopeFilter ? `；当前仅整理筛选作用域 <span class="mono">${esc(m.scopeFilter)}</span>` : '；未选筛选作用域时将整理全库长期记忆'}</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" data-change="memory-organize-use-llm" ${m.organizeUseLlm !== false ? 'checked' : ''} ${m.organizeBusy ? 'disabled' : ''} aria-label="使用模型深度合并">
+                <span class="switch-slider"></span>
+              </label>
+            </div>
+            <div class="form-row" style="margin-bottom:0">
+              <button class="btn btn-soft btn-sm" data-action="mem-organize-preview" ${m.organizeBusy ? 'disabled' : ''}>${m.organizeBusy === 'preview' ? '<span class="spinner"></span><span>正在生成预览…</span>' : `${icon('search')} 预览整理结果`}</button>
+              <button class="btn btn-secondary btn-sm" data-action="mem-organize-direct" ${m.organizeBusy ? 'disabled' : ''}>${m.organizeBusy === 'apply' ? '<span class="spinner"></span><span>正在整理…</span>' : `${icon('spark')} 直接整理`}</button>
+            </div>
+          </div>
+          <div id="memory-organize-report">${renderMemoryOrganizeReport()}</div>
           <div id="memory-long-list">${loadingBlock()}</div>
         ` : `
           <div class="form-row mb-16">
@@ -2042,6 +2074,106 @@
       <div class="stat-card"><div class="stat-top"><span>短期会话数</span></div><div class="stat-value">${esc(stats.short_term_sessions ?? '—')}</div></div>
       <div class="stat-card"><div class="stat-top"><span>短期对话轮数</span></div><div class="stat-value">${esc(stats.short_term_turns ?? '—')}</div></div>
     `;
+  }
+
+  function renderMemoryOrganizeReport() {
+    const report = state.memory.organizeReport;
+    if (!report) return '';
+    const beforeCount = Number(report.before_count ?? 0);
+    const afterCount = Number(report.after_count ?? 0);
+    const removedCount = Number(report.removed_count ?? Math.max(0, beforeCount - afterCount));
+    const groups = Array.isArray(report.merged_groups) ? report.merged_groups : [];
+    const isPreview = report.dry_run !== false;
+    const skipped = String(report.llm_skipped_reason || '').trim();
+
+    return `
+      <div class="card organize-report-card" style="border-color:var(--pg-primary-border);margin-bottom:16px">
+        <div class="card-header">
+          <div>
+            <h4 class="card-title" style="font-size:14px">${icon(isPreview ? 'search' : 'check')} ${isPreview ? '记忆整理预览报告（尚未修改数据）' : '记忆整理结果报告（已执行）'}</h4>
+            <p class="card-desc">作用域：${state.memory.scopeFilter ? `<span class="mono">${esc(state.memory.scopeFilter)}</span>` : '全部作用域'} · 当前共 <strong>${esc(beforeCount)}</strong> 条 → ${isPreview ? '预计合并为' : '整理后为'} <strong>${esc(afterCount)}</strong> 条（减少 ${esc(removedCount)} 条）</p>
+          </div>
+          <span class="badge ${report.llm_used ? 'badge-primary' : 'badge-neutral'}">${report.llm_used ? '已使用模型合并' : '本地相似度整理'}</span>
+        </div>
+        ${skipped ? `<div class="callout callout-warn small mb-12">${icon('alert')}<div>模型合并未执行：${esc(skipped)}</div></div>` : ''}
+        ${!isPreview && removedCount === 0 ? `<div class="small muted mb-8">本次整理没有发现需要合并的重复或冲突记忆。</div>` : ''}
+        ${groups.length ? `
+          <div class="organize-groups-list" style="max-height:320px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding-right:4px">
+            ${groups.map((g) => {
+              const dropCount = Array.isArray(g.drop_ids) ? g.drop_ids.length : 0;
+              const mergedTotal = dropCount + 1;
+              return `<div class="memory-item" style="padding:10px 12px">
+                <div class="memory-text" style="font-size:13px">${esc(g.text || '')}</div>
+                <div class="memory-tags">
+                  <span class="badge badge-info mono">${esc(g.scope_key || 'global')}</span>
+                  <span class="badge badge-warn">合并 ${esc(mergedTotal)} 条</span>
+                  ${dropCount ? `<span class="small muted">移除 ${esc(dropCount)} 条重复/冲突项</span>` : ''}
+                </div>
+              </div>`;
+            }).join('')}
+          </div>` : `<div class="small muted">没有需要合并的条目。</div>`}
+        <div class="form-row mt-12" style="margin-bottom:0;justify-content:flex-end">
+          ${isPreview ? `<button class="btn btn-primary btn-sm" data-action="mem-organize-apply" ${state.memory.organizeBusy ? 'disabled' : ''}>${state.memory.organizeBusy === 'apply' ? '<span class="spinner"></span><span>正在执行…</span>' : `${icon('check')} 确认执行此整理`}</button>` : ''}
+          <button class="btn btn-secondary btn-sm" data-action="mem-organize-close" ${state.memory.organizeBusy ? 'disabled' : ''}>关闭预览</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function refreshMemoryOrganizeUI() {
+    const box = $('#memory-organize-report');
+    if (box) box.innerHTML = renderMemoryOrganizeReport();
+    const useLlmInput = $('[data-change="memory-organize-use-llm"]');
+    if (useLlmInput) useLlmInput.disabled = Boolean(state.memory.organizeBusy);
+  }
+
+  async function runMemoryOrganize(dryRun, btn) {
+    const m = state.memory;
+    if (m.organizeBusy) return;
+    m.organizeBusy = dryRun ? 'preview' : 'apply';
+    const buttons = $$('[data-action="mem-organize-preview"], [data-action="mem-organize-direct"]');
+    buttons.forEach((b) => { b.disabled = true; });
+    if (dryRun && btn) {
+      btn.dataset.origHtml = btn.innerHTML;
+      btn.innerHTML = '<span class="spinner"></span><span>正在生成预览…</span>';
+    } else if (!dryRun && btn) {
+      btn.dataset.origHtml = btn.innerHTML;
+      btn.innerHTML = '<span class="spinner"></span><span>正在整理…</span>';
+    }
+    try {
+      const body = {
+        action: 'organize',
+        dry_run: Boolean(dryRun),
+        use_llm: m.organizeUseLlm !== false,
+      };
+      const scopeKey = String(m.scopeFilter || '').trim();
+      if (scopeKey) body.scope_key = scopeKey;
+      const report = await apiPost('memory/update', body);
+      m.organizeReport = report || null;
+      if (!dryRun) {
+        const removed = Number(report?.removed_count ?? 0);
+        showToast(`整理完成，减少 ${removed} 条重复/冲突记忆`);
+        await loadLongMemory();
+      }
+      if (!dryRun && m.subTab === 'long') {
+        m.organizeBusy = '';
+        renderMemoryPage();
+      } else {
+        refreshMemoryOrganizeUI();
+      }
+    } catch (err) {
+      showToast(errText(err), 'error');
+    } finally {
+      m.organizeBusy = '';
+      buttons.forEach((b) => {
+        b.disabled = false;
+        if (b.dataset.origHtml) {
+          b.innerHTML = b.dataset.origHtml;
+          delete b.dataset.origHtml;
+        }
+      });
+      refreshMemoryOrganizeUI();
+    }
   }
 
   async function loadMemoryScopes(force = false) {
@@ -2171,6 +2303,7 @@
     const container = $('#page-content');
     container.innerHTML = `<div id="air-content">${loadingBlock('读取读空气模块状态…')}</div>`;
     if (state.air.loaded && state.air.data) renderAirContent();
+    syncAirPolling();
   }
 
   async function loadAirReader(force = false) {
@@ -2184,14 +2317,146 @@
       const data = await apiGet('air_reader');
       state.air.data = data || { loaded: false, config: {}, groups: [] };
       state.air.loaded = true;
-      renderAirContent();
+      // 若当前焦点在输入框内（如正在填群号或节奏参数），仅局部刷新避免打断输入或跳变
+      const activeEl = document.activeElement;
+      const isTypingInput = Boolean(
+        activeEl &&
+        $('#air-content')?.contains(activeEl) &&
+        (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT')
+      );
+      if (isTypingInput) {
+        const bannerBox = $('#air-banner-box');
+        if (bannerBox) bannerBox.innerHTML = renderAirBanners();
+        renderAirGroupStatesTable();
+      } else {
+        renderAirContent();
+      }
     } catch (err) {
       const wrap = $('#air-content');
-      if (wrap) wrap.innerHTML = `<div class="card"><div class="callout callout-danger">${icon('alert')}<div>读空气接口加载失败：${esc(errText(err))}</div></div></div>`;
+      if (wrap && !state.air.loaded) wrap.innerHTML = `<div class="card"><div class="callout callout-danger">${icon('alert')}<div>读空气接口加载失败：${esc(errText(err))}</div></div></div>`;
       throw err;
     } finally {
       state.air.loading = false;
     }
+  }
+
+  // 同步读空气 15s 自动轮询：只在当前 tab 为 air 且页面可见时计时
+  function syncAirPolling() {
+    const shouldPoll = state.tab === 'air' && (typeof document.hidden === 'boolean' ? !document.hidden : true);
+    if (shouldPoll && !airPollTimer) {
+      airPollTimer = setInterval(() => {
+        if (state.tab !== 'air' || document.hidden || state.air.loading) return;
+        const activeEl = document.activeElement;
+        if (activeEl && $('#air-content')?.contains(activeEl) && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')) return;
+        loadAirReader(true).catch(() => {});
+      }, 15000);
+    } else if (!shouldPoll && airPollTimer) {
+      clearInterval(airPollTimer);
+      airPollTimer = null;
+    }
+  }
+
+  function formatRemainShort(seconds) {
+    const sec = Math.max(0, Math.ceil(Number(seconds || 0)));
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return m > 0 ? `${m}m ${s}s` : `${s}s`;
+  }
+
+  function renderAirBanners() {
+    const data = state.air.data || { loaded: false, config: {}, groups: [] };
+    const cfg = data.config || {};
+    const allowed = Array.isArray(cfg.allowed_groups) ? cfg.allowed_groups.map(String) : [];
+    const hasStar = allowed.includes('*');
+    const groupStates = Array.isArray(data.group_states) ? data.group_states : [];
+    const anyGroupAirEnabled = groupStates.some((g) => Boolean(g.air_enabled));
+    const policyNote = String(data.policy_note || '').trim();
+
+    let banner = '';
+    if (hasStar) {
+      banner = `<div class="callout callout-warn">${icon('alert')}<div><strong>已对所有群开放插话（*），请谨慎使用！</strong> 机器人会在满足节奏条件时主动加入任意群聊对话，建议优先按具体群号白名单开放。</div></div>`;
+    } else if (!allowed.length && !anyGroupAirEnabled) {
+      banner = `<div class="callout callout-success">${icon('shield')}<div><strong>当前没有任何群开启插话（只记录群聊缓冲）。</strong> 未开启的群仅保留群聊上下文旁听，绝不会主动发言。</div></div>`;
+    } else if (!allowed.length && anyGroupAirEnabled) {
+      const enabledCount = groupStates.filter((g) => g.air_enabled).length;
+      banner = `<div class="callout">${icon('info')}<div>模块附加白名单（allowed_groups）为空，但已通过门禁桶/群开关为 <strong>${esc(enabledCount)}</strong> 个群开启插话；未开启的群仅做旁听缓冲。</div></div>`;
+    } else {
+      banner = `<div class="callout">${icon('info')}<div>模块附加白名单已对 <strong>${allowed.length}</strong> 个指定群开放插话（各群实际开关另以门禁桶设置为准）；未开启插话的群仅做旁听缓冲。</div></div>`;
+    }
+
+    return `
+      ${!data.loaded ? `<div class="card"><div class="callout callout-warn">${icon('alert')}<div>读空气附属模块当前未加载（loaded = false）。请先在「附属模块」页面加载或重载 <span class="mono">air_reader</span>。</div></div></div>` : ''}
+      ${policyNote ? `<div class="callout small air-policy-note">${icon('info')}<div>${esc(policyNote)}</div></div>` : ''}
+      <div class="mt-8">${banner}</div>
+    `;
+  }
+
+  function renderAirGroupStatesTable() {
+    const box = $('#air-group-states-box');
+    if (!box) return;
+    const data = state.air.data || {};
+    const groupStates = Array.isArray(data.group_states) ? data.group_states : [];
+    const toggling = state.air.toggling || {};
+
+    if (!groupStates.length) {
+      box.innerHTML = emptyBlock('暂无已知群聊（可先在上方输入群号开启，或等待收到群消息后自动出现）');
+      return;
+    }
+
+    const rows = groupStates.map((g) => {
+      const gid = String(g.group_id ?? '');
+      const airEnabled = Boolean(g.air_enabled);
+      const moduleAllowed = Boolean(g.module_allowed);
+      const busy = Boolean(toggling[gid]);
+      const replies = Number(g.replies_this_hour ?? 0);
+      const maxReplies = Number(g.max_replies_per_hour ?? 0);
+      const mutedRem = Number(g.muted_remaining || 0);
+      const cooldownRem = Number(g.cooldown_remaining || 0);
+      const bufferSize = Number(g.buffer_size ?? 0);
+      const pendingCount = Number(g.pending_count ?? 0);
+      const inFlight = Boolean(g.in_flight);
+      const reason = String(g.last_reason || '').trim() || '尚未触发判定';
+      const name = groupNameOf(gid);
+
+      let statusHtml = '';
+      if (mutedRem > 0) {
+        statusHtml = `<span class="badge badge-purple">捂嘴禁言中 · 剩余 ${esc(formatRemainShort(mutedRem))}</span>`;
+      } else if (cooldownRem > 0) {
+        statusHtml = `<span class="badge badge-warn">冷却中 · 剩余 ${esc(Math.ceil(cooldownRem))}s</span>`;
+      } else {
+        statusHtml = `<span class="small" style="color:var(--pg-success);font-weight:600"><i class="dot ok"></i>可插话</span>`;
+      }
+
+      return `
+        <tr${busy ? ' class="air-row-busy"' : ''}>
+          <td>
+            <div class="mono" style="font-weight:600">${esc(gid)}</div>
+            ${name ? `<div class="small muted" style="margin-top:2px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(name)}">${esc(name)}</div>` : ''}
+          </td>
+          <td>
+            <div style="display:flex;align-items:center;gap:8px">
+              <label class="switch">
+                <input type="checkbox" data-change="toggle-air-group" data-gid="${esc(gid)}" ${airEnabled ? 'checked' : ''} ${busy ? 'disabled' : ''} aria-label="开启群 ${esc(gid)} 插话">
+                <span class="switch-slider"></span>
+              </label>
+              ${busy ? '<span class="spinner spinner-xs"></span>' : ''}
+            </div>
+          </td>
+          <td><span class="badge ${moduleAllowed ? 'badge-success' : 'badge-warn'}">${moduleAllowed ? '模块已放行' : '模块被门禁拦截'}</span></td>
+          <td class="mono">${esc(replies)} / ${esc(maxReplies)}</td>
+          <td>${statusHtml}</td>
+          <td>
+            <div class="mono">${esc(bufferSize)} / <span title="待判定新消息">${esc(pendingCount)}</span></div>
+            <div class="small muted" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:3px" title="${esc(reason)}">
+              ${inFlight ? '<span class="badge badge-primary" style="margin-right:4px"><span class="spinner spinner-xs"></span>判定中</span>' : ''}${esc(reason)}
+            </div>
+          </td>
+        </tr>`;
+    }).join('');
+
+    box.innerHTML = `<div class="table-wrap"><table class="pg-table air-state-table"><thead><tr>
+      <th>群号</th><th>插话开关</th><th>门禁模块状态</th><th>本小时插话</th><th>冷却 / 禁言状态</th><th>缓冲 / 待判定 · 最近判定原因</th>
+    </tr></thead><tbody>${rows}</tbody></table></div>`;
   }
 
   function renderAirContent() {
@@ -2200,17 +2465,6 @@
     const data = state.air.data || { loaded: false, config: {}, groups: [] };
     const cfg = data.config || {};
     const allowed = Array.isArray(cfg.allowed_groups) ? cfg.allowed_groups.map(String) : [];
-    const hasStar = allowed.includes('*');
-
-    let banner = '';
-    if (hasStar) {
-      banner = `<div class="callout callout-warn">${icon('alert')}<div><strong>已对所有群开放插话（*），请谨慎使用！</strong> 机器人会在满足节奏条件时主动加入任意群聊对话，建议优先按具体群号白名单开放。</div></div>`;
-    } else if (!allowed.length) {
-      banner = `<div class="callout callout-success">${icon('shield')}<div><strong>当前处于安全旁听模式：</strong>会记录群聊缓冲用于上下文，但绝不会在任何群主动插话。</div></div>`;
-    } else {
-      banner = `<div class="callout">${icon('info')}<div>读空气已对 <strong>${allowed.length}</strong> 个指定群开放插话；未列入的群仅做旁听缓冲，绝不主动发言。</div></div>`;
-    }
-
     const rawGroups = data.groups || [];
     const groupList = Array.isArray(rawGroups)
       ? rawGroups
@@ -2223,7 +2477,9 @@
       const judging = Boolean(g.in_flight ?? g.judging ?? g.is_judging);
       const reason = g.last_reason ?? g.reason ?? '尚未触发判定';
       const lastTs = g.last_reply_at ?? g.last_reply_ts ?? g.last_bot_ts ?? g.last_reply_time ?? 0;
-      const isOpen = hasStar || allowed.includes(String(gid));
+      const statesArr = Array.isArray(data.group_states) ? data.group_states : [];
+      const stItem = statesArr.find((s) => String(s.group_id) === String(gid));
+      const isOpen = stItem ? Boolean(stItem.air_enabled) : (allowed.includes('*') || allowed.includes(String(gid)));
       return `
         <tr>
           <td>
@@ -2239,27 +2495,40 @@
     }).join('');
 
     wrap.innerHTML = `
-      ${!data.loaded ? `<div class="card"><div class="callout callout-warn">${icon('alert')}<div>读空气附属模块当前未加载（loaded = false）。请先在「附属模块」页面加载或重载 <span class="mono">air_reader</span>。</div></div></div>` : ''}
-      ${banner}
+      <div id="air-banner-box">${renderAirBanners()}</div>
 
       <div class="card mt-16">
         <div class="card-header">
           <div>
-            <h3 class="card-title">${icon('ear')} 开启插话的群（白名单）</h3>
-            <p class="card-desc">即使在此开启，门禁层仍需放行 <span class="mono">air_reader</span> 模块，且全局大脑开启后插话才会真正发出</p>
+            <h3 class="card-title">${icon('ear')} 各群读空气开关与实时状态</h3>
+            <p class="card-desc">统一联动门禁 <span class="mono">air_reader</span> 模块开关与附加白名单；若门禁模块被拦截（或全局大脑未开启），插话不会真正发出</p>
           </div>
-          <span class="badge badge-primary">${allowed.length} 项</span>
+          <div class="card-actions" style="align-items:center">
+            <span class="small muted">每 15 秒自动刷新读空气状态</span>
+            <button class="btn btn-secondary btn-sm" data-action="air-refresh">${icon('refresh')} 刷新状态</button>
+          </div>
         </div>
-        <div class="chip-list mb-12">
-          ${allowed.length
-            ? allowed.map((gid) => `<span class="chip ${gid === '*' ? 'chip-block' : 'chip-allow'} mono">${gid === '*' ? '*（所有群）' : esc(gid)}<button class="chip-remove" data-action="air-remove-group" data-gid="${esc(gid)}" title="移除该群插话权限">${icon('x')}</button></span>`).join('')
-            : '<span class="small muted">白名单为空（仅旁听，不插话）</span>'}
-        </div>
-        <div class="form-row">
+        <div class="form-row mb-12">
           <input class="input" style="max-width:300px" data-input="air-group-input" placeholder="输入群号（或 * 表示全部群）" value="${esc(state.air.groupInput)}">
-          <button class="btn btn-primary" data-action="air-add-group">${icon('plus')} 添加插话群</button>
+          <button class="btn btn-primary" data-action="air-add-group">${icon('plus')} 开启插话</button>
         </div>
+        <div id="air-group-states-box"></div>
       </div>
+
+      <details class="card mt-16 air-allowlist-details">
+        <summary class="air-allowlist-summary">
+          <span>手动维护附加白名单（仅未建桶群生效）· 当前 ${allowed.length} 项</span>
+          <span class="small muted">展开查看与编辑</span>
+        </summary>
+        <div class="mt-12">
+          <p class="card-desc mb-12">附加白名单（allowed_groups）主要约束未在门禁单独建桶的群；对已建桶群优先受上方「门禁模块状态」与各群开关控制。点击群号右侧 × 可从附加白名单移除（不会关闭已建桶群的门禁开关，建桶群请用上方开关）。</p>
+          <div class="chip-list mb-12">
+            ${allowed.length
+              ? allowed.map((gid) => `<span class="chip ${gid === '*' ? 'chip-block' : 'chip-allow'} mono">${gid === '*' ? '*（所有群）' : esc(gid)}<button class="chip-remove" data-action="air-remove-group" data-gid="${esc(gid)}" title="从附加白名单移除该群">${icon('x')}</button></span>`).join('')
+              : '<span class="small muted">附加白名单为空</span>'}
+          </div>
+        </div>
+      </details>
 
       <div class="card mt-16">
         <div class="card-header">
@@ -2295,16 +2564,39 @@
           : emptyBlock('暂无群聊缓冲记录（还没有收到群消息或模块未加载）')}
       </div>
     `;
+    renderAirGroupStatesTable();
   }
 
-  async function airSetGroup(gid, enabled, btn) {
+  async function airSetGroup(gid, enabled, btn, mode = 'toggle') {
+    const key = String(gid || '').trim();
+    if (!key) return;
+    state.air.toggling[key] = true;
+    renderAirGroupStatesTable();
+    const action = mode === 'set' ? 'set_group' : 'toggle_group';
     try {
-      await withBtnLoading(btn, apiPost('air_reader/update', { action: 'set_group', group_id: gid, enabled }));
-      showToast(enabled ? `已允许群 ${gid} 插话` : `已移除群 ${gid} 的插话权限`);
-      state.air.loaded = false;
-      await loadAirReader(true);
+      const req = apiPost('air_reader/update', { action, group_id: key, enabled: Boolean(enabled) });
+      const data = btn ? await withBtnLoading(btn, req) : await req;
+      if (data && typeof data === 'object' && (Array.isArray(data.group_states) || data.config)) {
+        state.air.data = data;
+        state.air.loaded = true;
+        const bannerBox = $('#air-banner-box');
+        if (bannerBox) bannerBox.innerHTML = renderAirBanners();
+        renderAirGroupStatesTable();
+      } else {
+        await loadAirReader(true);
+      }
+      showToast(enabled ? `已开启群 ${key} 读空气插话` : `已关闭群 ${key} 读空气插话`);
     } catch (err) {
       showToast(errText(err), 'error');
+      try {
+        state.air.loaded = false;
+        await loadAirReader(true);
+      } catch (reloadErr) {
+        showToast(errText(reloadErr), 'error');
+      }
+    } finally {
+      delete state.air.toggling[key];
+      renderAirGroupStatesTable();
     }
   }
 
@@ -2656,6 +2948,27 @@
         }
         return;
       }
+      case 'mem-organize-preview':
+        return runMemoryOrganize(true, btn);
+      case 'mem-organize-apply':
+        return runMemoryOrganize(false, btn);
+      case 'mem-organize-close':
+        state.memory.organizeReport = null;
+        refreshMemoryOrganizeUI();
+        return;
+      case 'mem-organize-direct': {
+        const scopeLabel = state.memory.scopeFilter
+          ? `当前筛选作用域「${state.memory.scopeFilter}」内的`
+          : '全库范围内的';
+        const ok = await confirmDialog({
+          title: '直接执行记忆整理？',
+          message: `将合并${scopeLabel}重复或冲突的长期记忆条目，此操作不可撤销。建议先点「预览整理结果」查看将合并哪些条目。确定继续吗？`,
+          confirmText: '确定执行整理',
+          danger: false,
+        });
+        if (!ok) return;
+        return runMemoryOrganize(false, btn);
+      }
 
       // Air Reader
       case 'air-refresh':
@@ -2671,12 +2984,14 @@
             danger: true,
           });
           if (!ok) return;
+          state.air.groupInput = '';
+          return airSetGroup(gid, true, btn, 'set');
         }
         state.air.groupInput = '';
-        return airSetGroup(gid, true, btn);
+        return airSetGroup(gid, true, btn, 'toggle');
       }
       case 'air-remove-group':
-        return airSetGroup(btn.dataset.gid, false, btn);
+        return airSetGroup(btn.dataset.gid, false, btn, 'toggle');
       case 'air-save-config': {
         const cfg = {};
         AIR_PARAMS.forEach((p) => {
@@ -2924,11 +3239,27 @@
     if (changeKey === 'memory-scope-filter') {
       state.memory.scopeFilter = el.value;
       state.memory.addScope = el.value || 'global';
+      state.memory.organizeReport = null;
+      refreshMemoryOrganizeUI();
       loadLongMemory();
       return;
     }
     if (changeKey === 'mem-add-importance') {
       state.memory.addImportance = Number(el.value);
+      return;
+    }
+    if (changeKey === 'memory-organize-use-llm') {
+      state.memory.organizeUseLlm = Boolean(el.checked);
+      return;
+    }
+    if (changeKey === 'toggle-air-group') {
+      const gid = el.dataset.gid || '';
+      const enabled = Boolean(el.checked);
+      if (!gid || state.air.toggling[gid]) {
+        el.checked = !enabled;
+        return;
+      }
+      airSetGroup(gid, enabled, null, 'toggle');
       return;
     }
   }
@@ -2964,6 +3295,7 @@
     });
     document.addEventListener('input', onInputEvent);
     document.addEventListener('change', onChangeEvent);
+    document.addEventListener('visibilitychange', syncAirPolling);
     $('#global-search-input').addEventListener('input', onGlobalSearchInput);
     $('#global-search-input').addEventListener('keydown', onGlobalSearchEnter);
     $('#collapse-btn').addEventListener('click', () => {

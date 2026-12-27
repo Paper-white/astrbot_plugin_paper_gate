@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
 import logging
 import time
@@ -643,6 +644,372 @@ class MemoryStore:
         )
         items.sort(key=lambda m: m.get("created_at", 0), reverse=True)
         return [dict(m) for m in items[max(0, offset) : max(0, offset) + limit]]
+
+    @staticmethod
+    def _normalize_for_compare(text: str) -> str:
+        return "".join(ch for ch in str(text or "").lower() if not ch.isspace())
+
+    @classmethod
+    def _texts_near_duplicate(cls, a: str, b: str, threshold: float) -> bool:
+        """无可用向量时的词面近似重复判定（归一化相等 / 编辑比 / 字符 Jaccard）。"""
+        na = cls._normalize_for_compare(a)
+        nb = cls._normalize_for_compare(b)
+        if na == nb:
+            return True
+        if not na or not nb:
+            return False
+        ratio = difflib.SequenceMatcher(None, na, nb).ratio()
+        if ratio >= max(0.75, threshold):
+            return True
+        sa, sb = set(na), set(nb)
+        jaccard = len(sa & sb) / max(1, len(sa | sb))
+        return jaccard >= 0.75 and ratio >= 0.6
+
+    @staticmethod
+    def _parse_llm_merge_json(raw: str) -> list[dict[str, Any]] | None:
+        """解析 LLM 返回的合并 JSON 对象（兼容 ```json 包裹与前后杂文本）。"""
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        start = text.find("{")
+        end = text.rfind("}")
+        if start < 0 or end <= start:
+            return None
+        try:
+            data = json.loads(text[start : end + 1])
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        merge_list = data.get("merge")
+        if not isinstance(merge_list, list):
+            return None
+        return [x for x in merge_list if isinstance(x, dict)]
+
+    async def organize(
+        self,
+        *,
+        scope_key: str | None = None,
+        similarity_threshold: float = 0.86,
+        chat_func: ChatFunc | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """长期记忆去重与冲突合并（第一阶段本地相似聚类 + 可选第二阶段 LLM 消解）。
+
+        只在同一 ``scope_key`` 内部合并，绝不跨 scope 合并。``dry_run=True`` 时不修改
+        内存数据、不重建索引也不落盘。正式执行时先在副本上算完全部合并结果，再一次性
+        替换 ``self._long``、重建向量索引并落盘；若落盘/索引阶段抛错则回滚内存状态。
+
+        Args:
+            scope_key: 限定整理的长期记忆范围（None 或空串表示全部 scope）。
+            similarity_threshold: 向量余弦相似度阈值（0~1，默认 0.86）。
+            chat_func: 可选异步对话函数 ``(prompt, system_prompt) -> str``。
+            dry_run: 是否仅返回预览报告而不实际修改。
+
+        Returns:
+            JSON 可序列化的整理报告 dict。
+
+        Raises:
+            ValueError: similarity_threshold 非数字或不在 (0, 1] 内。
+        """
+        if (
+            isinstance(similarity_threshold, bool)
+            or not isinstance(similarity_threshold, (int, float))
+            or not (0.0 < float(similarity_threshold) <= 1.0)
+        ):
+            raise ValueError("similarity_threshold 必须为 (0, 1] 范围内的数字")
+        threshold = float(similarity_threshold)
+        target_scope = (
+            str(scope_key).strip() if scope_key and str(scope_key).strip() else None
+        )
+
+        async with self._lock:
+            before_count = len(self._long)
+            scope_items: dict[str, list[dict[str, Any]]] = {}
+            for m in self._long:
+                sk = str(m.get("scope_key") or "global")
+                if target_scope is not None and sk != target_scope:
+                    continue
+                scope_items.setdefault(sk, []).append(dict(m))
+
+            # 每个 scope 维护：剩余工作项 + 报告合并组索引（keep_id -> 合并组 dict）
+            work_items: dict[str, list[dict[str, Any]]] = {}
+            groups: list[dict[str, Any]] = []
+            group_by_keep: dict[str, dict[str, Any]] = {}
+
+            # ---------------- 第一阶段：本地高相似/近似重复去重 ----------------
+            for sk in sorted(scope_items):
+                items = scope_items[sk]
+                if len(items) < 2:
+                    work_items[sk] = items
+                    continue
+                texts = [str(m.get("text") or "") for m in items]
+                arr = await self._embed(texts)
+                n = len(items)
+                parent = list(range(n))
+
+                def _find(x: int) -> int:
+                    while parent[x] != x:
+                        parent[x] = parent[parent[x]]
+                        x = parent[x]
+                    return x
+
+                use_vec = arr is not None and arr.shape[0] == n
+                for i in range(n):
+                    for j in range(i + 1, n):
+                        if use_vec:
+                            vi, vj = arr[i], arr[j]
+                            denom = float(np.linalg.norm(vi) * np.linalg.norm(vj))
+                            sim = float(np.dot(vi, vj)) / denom if denom > 0 else 0.0
+                            similar = sim >= threshold
+                        else:
+                            similar = self._texts_near_duplicate(
+                                texts[i], texts[j], threshold
+                            )
+                        if similar:
+                            ri, rj = _find(i), _find(j)
+                            if ri != rj:
+                                parent[ri] = rj
+
+                clusters: dict[int, list[int]] = {}
+                for idx in range(n):
+                    clusters.setdefault(_find(idx), []).append(idx)
+
+                clustered_ids: set[str] = set()
+                for indices in clusters.values():
+                    if len(indices) < 2:
+                        continue
+                    members = [items[i] for i in indices]
+                    keep_item = max(
+                        members,
+                        key=lambda m: (
+                            int(m.get("importance", 1) or 1),
+                            float(m.get("created_at", 0) or 0),
+                        ),
+                    )
+                    rep_item = max(
+                        members,
+                        key=lambda m: (
+                            len(str(m.get("text") or "")),
+                            float(m.get("created_at", 0) or 0),
+                        ),
+                    )
+                    keep_id = str(keep_item["id"])
+                    drop_ids = [
+                        str(m["id"]) for m in members if str(m["id"]) != keep_id
+                    ]
+                    rep_text = str(rep_item.get("text") or keep_item.get("text") or "")
+                    new_imp = min(
+                        5,
+                        max(int(m.get("importance", 1) or 1) for m in members),
+                    )
+                    keep_item["text"] = rep_text
+                    keep_item["importance"] = new_imp
+                    g = {
+                        "keep_id": keep_id,
+                        "drop_ids": drop_ids,
+                        "text": rep_text,
+                        "scope_key": sk,
+                    }
+                    groups.append(g)
+                    group_by_keep[keep_id] = g
+                    clustered_ids.add(keep_id)
+                    clustered_ids.update(drop_ids)
+
+                # 保留未被并入他簇的原项 + 各簇的 keep_item
+                keep_ids = set(group_by_keep) & {str(m["id"]) for m in items}
+                kept_cluster_members = {
+                    kid for kid in keep_ids if group_by_keep[kid]["scope_key"] == sk
+                }
+                work_items[sk] = [
+                    m
+                    for m in items
+                    if str(m["id"]) in kept_cluster_members
+                    or str(m["id"]) not in clustered_ids
+                ]
+
+            # ---------------- 第二阶段：LLM 语义去重与冲突合并 ----------------
+            llm_used = False
+            llm_skipped_reason: str | None = None
+            if chat_func is None:
+                llm_skipped_reason = "未配置可用的对话模型 Provider"
+            else:
+                multi_scopes = [
+                    (sk, items) for sk, items in work_items.items() if len(items) > 1
+                ]
+                if not multi_scopes:
+                    llm_skipped_reason = "候选记忆不足两条，无需 LLM 合并"
+                else:
+                    system_prompt = (
+                        "你是长期记忆整理助手。请在同一批记忆中找出语义重复、冗余或互相矛盾的条目，"
+                        "把可合并的多条整合为一条最准确完整的事实（内容冲突时以更新、更明确的表述为准）。"
+                        "只输出严格 JSON 对象，格式为："
+                        '{"merge": [{"keep_id": "保留的记忆id", "drop_ids": ["被合并删除的id"], '
+                        '"merged_text": "整合后的一句话"}]}。'
+                        '没有需要合并的条目时返回 {"merge": []}。不要输出任何解释。'
+                    )
+                    ok_batches = 0
+                    fail_notes: list[str] = []
+                    for sk, items in multi_scopes:
+                        claimed_ids: set[str] = set()
+                        for start in range(0, len(items), 30):
+                            batch = items[start : start + 30]
+                            valid_ids = {str(m["id"]) for m in batch}
+                            lines = [
+                                f"[{idx + 1}] (id={m['id']}, 重要度={m.get('importance', 1)}) "
+                                f"{m.get('text', '')}"
+                                for idx, m in enumerate(batch)
+                            ]
+                            prompt = (
+                                f"以下是范围 {sk} 的一批长期记忆，请输出合并 JSON：\n"
+                                + "\n".join(lines)
+                            )
+                            try:
+                                raw = await asyncio.wait_for(
+                                    chat_func(prompt, system_prompt), timeout=60
+                                )
+                            except TimeoutError:
+                                fail_notes.append("LLM 调用超时(60s)")
+                                continue
+                            except Exception as exc:
+                                fail_notes.append(f"LLM 调用异常: {exc}")
+                                continue
+                            parsed = self._parse_llm_merge_json(raw)
+                            if parsed is None:
+                                fail_notes.append("LLM 返回 JSON 解析失败或格式非法")
+                                continue
+                            ok_batches += 1
+                            for entry in parsed:
+                                keep_id = str(entry.get("keep_id") or "").strip()
+                                raw_drops = entry.get("drop_ids")
+                                merged_text = str(
+                                    entry.get("merged_text") or ""
+                                ).strip()
+                                if (
+                                    not keep_id
+                                    or keep_id not in valid_ids
+                                    or keep_id in claimed_ids
+                                    or not isinstance(raw_drops, list)
+                                    or not merged_text
+                                ):
+                                    continue
+                                drops: list[str] = []
+                                for d in raw_drops:
+                                    ds = str(d or "").strip()
+                                    if (
+                                        ds
+                                        and ds in valid_ids
+                                        and ds != keep_id
+                                        and ds not in claimed_ids
+                                        and ds not in drops
+                                    ):
+                                        drops.append(ds)
+                                if not drops:
+                                    continue
+
+                                by_id = {
+                                    str(m["id"]): m for m in work_items.get(sk, [])
+                                }
+                                if keep_id not in by_id:
+                                    continue
+                                real_drops = [d for d in drops if d in by_id]
+                                if not real_drops:
+                                    continue
+
+                                g = group_by_keep.get(keep_id)
+                                if g is None or g["scope_key"] != sk:
+                                    g = {
+                                        "keep_id": keep_id,
+                                        "drop_ids": [],
+                                        "text": merged_text,
+                                        "scope_key": sk,
+                                    }
+                                    groups.append(g)
+                                    group_by_keep[keep_id] = g
+                                for d in real_drops:
+                                    # 若被删项本身是第一阶段保留项，把它此前的 drop_ids 一并归入新保留项
+                                    old_g = group_by_keep.pop(d, None)
+                                    if old_g is not None and old_g is not g:
+                                        for sub_d in old_g["drop_ids"]:
+                                            if sub_d not in g["drop_ids"]:
+                                                g["drop_ids"].append(sub_d)
+                                        if old_g in groups:
+                                            groups.remove(old_g)
+                                    if d not in g["drop_ids"]:
+                                        g["drop_ids"].append(d)
+                                g["text"] = merged_text
+                                by_id[keep_id]["text"] = merged_text
+                                claimed_ids.add(keep_id)
+                                claimed_ids.update(real_drops)
+                                drop_set = set(real_drops)
+                                work_items[sk] = [
+                                    m
+                                    for m in work_items[sk]
+                                    if str(m["id"]) not in drop_set
+                                ]
+                    if ok_batches > 0:
+                        llm_used = True
+                        llm_skipped_reason = None
+                    elif fail_notes:
+                        llm_skipped_reason = fail_notes[0]
+
+            all_drop_ids: set[str] = set()
+            changed_by_id: dict[str, dict[str, Any]] = {}
+            for sk, items in work_items.items():
+                for m in items:
+                    changed_by_id[str(m["id"])] = m
+            for g in groups:
+                all_drop_ids.update(g["drop_ids"])
+
+            # 按原顺序过滤/替换（未被整理的 scope 与未涉及项保持原对象不动）
+            updated_map: dict[str, dict[str, Any]] = {}
+            orig_by_id = {str(m["id"]): m for m in self._long}
+            for mid, wm in changed_by_id.items():
+                orig = orig_by_id.get(mid)
+                if orig is not None and (
+                    wm.get("text") != orig.get("text")
+                    or wm.get("importance") != orig.get("importance")
+                ):
+                    merged_item = dict(orig)
+                    merged_item["text"] = wm["text"]
+                    merged_item["importance"] = wm["importance"]
+                    updated_map[mid] = merged_item
+
+            after_count = before_count - len(all_drop_ids)
+            report = {
+                "dry_run": bool(dry_run),
+                "before_count": before_count,
+                "after_count": after_count,
+                "removed_count": len(all_drop_ids),
+                "merged_groups": groups,
+                "llm_used": llm_used,
+                "llm_skipped_reason": llm_skipped_reason,
+            }
+            if dry_run or not all_drop_ids and not updated_map:
+                return report
+
+            old_long = self._long
+            old_index = self._index
+            old_row_to_id = dict(self._row_to_id)
+            old_next_row_id = self._next_row_id
+            try:
+                new_long: list[dict[str, Any]] = []
+                for m in old_long:
+                    mid = str(m["id"])
+                    if mid in all_drop_ids:
+                        continue
+                    new_long.append(updated_map.get(mid, m))
+                self._long = new_long
+                await self._rebuild_vectors_if_possible()
+                self._save_long_sync()
+            except Exception:
+                self._long = old_long
+                self._index = old_index
+                self._row_to_id = old_row_to_id
+                self._next_row_id = old_next_row_id
+                self.logger.exception("长期记忆整理落盘失败，已回滚内存状态")
+                raise
+            return report
 
     def stats(self) -> dict[str, int]:
         """返回记忆库统计信息。"""
