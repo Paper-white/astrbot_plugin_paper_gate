@@ -23,6 +23,7 @@ DEFAULT_RULES_DOC: dict[str, Any] = {
     "user_blacklist_global": [],
     "user_blacklist_group": {},
     "protected_plugins": [BUILTIN_COMMANDS_NAME],
+    "kb_bindings": {"global": [], "groups": {}},
 }
 
 _KNOWN_GROUPS_LIMIT = 200
@@ -68,6 +69,19 @@ def _normalize_id(value: Any, field_name: str = "ID") -> str:
     if not text:
         raise ValueError(f"{field_name}不能为空")
     return text
+
+
+def _normalize_kb_names(raw: Any) -> list[str]:
+    """规范化知识库名称列表（仅保留非空字符串，去重保序）。"""
+    if not isinstance(raw, list):
+        return []
+    result: list[str] = []
+    for item in raw:
+        if isinstance(item, str):
+            name = item.strip()
+            if name and name not in result:
+                result.append(name)
+    return result
 
 
 def resolve_handler_target(handler: Any) -> str | None:
@@ -254,6 +268,18 @@ class GateEngine:
                     "plugins": bool(caps.get("plugins", False)),
                 }
 
+        kb_bindings = {"global": [], "groups": {}}
+        raw_kb = rules_doc.get("kb_bindings")
+        if isinstance(raw_kb, dict):
+            kb_bindings["global"] = _normalize_kb_names(raw_kb.get("global"))
+            raw_groups = raw_kb.get("groups")
+            if isinstance(raw_groups, dict):
+                for gid, names in raw_groups.items():
+                    s_gid = str(gid or "").strip()
+                    if s_gid and isinstance(names, list):
+                        # 空列表保留：表示该群显式禁用知识库，不继承全局
+                        kb_bindings["groups"][s_gid] = _normalize_kb_names(names)
+
         new_state = {
             "version": 1,
             "global_rule": _normalize_scope_rule(rules_doc.get("global_rule")),
@@ -268,8 +294,61 @@ class GateEngine:
             "private_default_brain": private_default_brain,
             "known_groups": known_groups,
             "group_capabilities": group_capabilities,
+            "kb_bindings": kb_bindings,
         }
         self._state = new_state
+
+    def get_bound_kb_names(self, group_id: str | None, umo: str = "") -> list[str]:
+        """获取指定群生效的知识库名称列表。
+
+        群在 ``kb_bindings.groups`` 中有自定义记录（含空列表）时用该群配置，
+        否则回退全局 ``kb_bindings.global``；私聊或未知群直接用全局配置。
+
+        Args:
+            group_id: 群号字符串（私聊/未知传空或 None）。
+            umo: 预留的会话唯一标识参数（当前不参与知识库作用域判定）。
+
+        Returns:
+            知识库名称列表的深拷贝。
+        """
+        _ = umo
+        kb_cfg = self._state.get("kb_bindings") or {}
+        global_names = kb_cfg.get("global", [])
+        groups = kb_cfg.get("groups", {})
+        gid = str(group_id or "").strip()
+        if gid and isinstance(groups, dict) and gid in groups:
+            return copy.deepcopy(groups[gid])
+        return copy.deepcopy(global_names)
+
+    def set_kb_binding(
+        self, scope_type: str, scope_id: Any, kb_names: list[str] | None
+    ) -> None:
+        """设置全局或指定群的知识库绑定。
+
+        Args:
+            scope_type: ``"global"`` 或 ``"group"``。
+            scope_id: 群号（global 时忽略）。
+            kb_names: 知识库名称列表（None 在 global 时视为清空，在 group 时恢复继承全局）。
+
+        Raises:
+            ValueError: scope_type 非法、群号为空或 kb_names 非 None/list。
+        """
+        if scope_type not in ("global", "group"):
+            raise ValueError(f"不支持的知识库作用域类型: {scope_type!r}")
+        if kb_names is not None and not isinstance(kb_names, list):
+            raise ValueError("kb_names 必须为字符串列表或 None")
+        kb_cfg = self._state.setdefault("kb_bindings", {"global": [], "groups": {}})
+        kb_cfg.setdefault("global", [])
+        kb_cfg.setdefault("groups", {})
+        cleaned = _normalize_kb_names(kb_names)
+        if scope_type == "global":
+            kb_cfg["global"] = cleaned
+            return
+        gid = _normalize_id(scope_id, "群号")
+        if kb_names is None:
+            kb_cfg["groups"].pop(gid, None)
+        else:
+            kb_cfg["groups"][gid] = cleaned
 
     @staticmethod
     def _prune_known_groups(
@@ -939,6 +1018,9 @@ class GateEngine:
             assert sid is not None
             self._state["group_rules"].pop(sid, None)
             self._state.get("group_capabilities", {}).pop(sid, None)
+            kb_cfg = self._state.get("kb_bindings")
+            if isinstance(kb_cfg, dict) and isinstance(kb_cfg.get("groups"), dict):
+                kb_cfg["groups"].pop(sid, None)
             if clear_group_users:
                 self._state["user_blacklist_group"].pop(sid, None)
         else:

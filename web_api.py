@@ -1039,6 +1039,165 @@ class GateWebAPI:
             logger.error("update_air_reader 失败: %s\n%s", exc, traceback.format_exc())
             return self._bad("内部错误", status_code=500)
 
+    # ------------------------------------------------------------------
+    # 知识库绑定与检索配置接口
+    # ------------------------------------------------------------------
+    def _kb_config_view(self) -> dict[str, Any]:
+        cfg = self.gate.config
+        brain_cfg = (
+            cfg.get("brain", {}) if isinstance(cfg, dict) or hasattr(cfg, "get") else {}
+        )
+        if not isinstance(brain_cfg, dict):
+            brain_cfg = {}
+        mode = brain_cfg.get("kb_mode", "agentic")
+        if mode not in ("agentic", "auto_inject"):
+            mode = "agentic"
+        try:
+            top_k = max(1, min(10, int(brain_cfg.get("kb_top_k", 5))))
+        except (TypeError, ValueError):
+            top_k = 5
+        return {
+            "kb_enabled": bool(brain_cfg.get("kb_enabled", True)),
+            "kb_mode": mode,
+            "kb_top_k": top_k,
+        }
+
+    async def _kb_payload(self) -> dict[str, Any]:
+        kbs: list[dict[str, Any]] = []
+        ctx = getattr(self.gate, "context", None)
+        kb_mgr = getattr(ctx, "kb_manager", None) if ctx is not None else None
+        list_kbs = getattr(kb_mgr, "list_kbs", None) if kb_mgr is not None else None
+        if callable(list_kbs):
+            try:
+                raw_list = await list_kbs()
+            except Exception as exc:
+                logger.warning("获取 AstrBot 知识库列表失败: %s", exc)
+                raw_list = []
+            if isinstance(raw_list, list):
+                for item in raw_list:
+                    try:
+                        doc_count = int(getattr(item, "doc_count", 0) or 0)
+                    except (TypeError, ValueError):
+                        doc_count = 0
+                    try:
+                        chunk_count = int(getattr(item, "chunk_count", 0) or 0)
+                    except (TypeError, ValueError):
+                        chunk_count = 0
+                    kbs.append(
+                        {
+                            "kb_id": str(getattr(item, "kb_id", "") or ""),
+                            "name": str(getattr(item, "kb_name", "") or ""),
+                            "description": str(getattr(item, "description", "") or ""),
+                            "doc_count": doc_count,
+                            "chunk_count": chunk_count,
+                        }
+                    )
+
+        doc = self.gate.engine.to_dict()
+        bindings = doc.get("kb_bindings")
+        if not isinstance(bindings, dict):
+            bindings = {"global": [], "groups": {}}
+        return {
+            "kbs": kbs,
+            "bindings": bindings,
+            "config": self._kb_config_view(),
+        }
+
+    async def get_kb_info(self) -> Any:
+        """获取知识库列表与全局/按群绑定配置。"""
+        try:
+            return self._ok(await self._kb_payload())
+        except Exception as exc:
+            logger.error("get_kb_info 失败: %s\n%s", exc, traceback.format_exc())
+            return self._bad("内部错误", status_code=500)
+
+    async def update_kb(self) -> Any:
+        """更新知识库绑定（set_bindings）与检索模式配置（set_config）。"""
+        body = await self._json_body()
+        if body is None:
+            return self._bad("请求体必须是合法的 JSON 对象")
+        action = body.get("action")
+        engine = self.gate.engine
+        try:
+            if action == "set_bindings":
+                scope_type = body.get("scope_type")
+                if scope_type not in ("global", "group"):
+                    return self._bad("scope_type 必须为 global 或 group")
+                if "inherit" in body and not self._is_bool(body["inherit"]):
+                    return self._bad("inherit 必须为布尔值 true 或 false")
+                inherit = body.get("inherit", False)
+                if inherit and scope_type != "group":
+                    return self._bad("只有 group 作用域支持恢复继承全局（inherit）")
+
+                gid: str | None = None
+                if scope_type == "group":
+                    raw_gid = body.get("group_id")
+                    if raw_gid is None:
+                        raw_gid = body.get("scope_id")
+                    if (
+                        raw_gid is None
+                        or isinstance(raw_gid, bool)
+                        or not isinstance(raw_gid, (str, int))
+                        or not str(raw_gid).strip()
+                    ):
+                        return self._bad("group_id 必须为非空字符串或数字")
+                    gid = str(raw_gid).strip()
+
+                if inherit:
+                    kb_names = None
+                else:
+                    kb_names = body.get("kb_names")
+                    if (
+                        "kb_names" not in body
+                        or not isinstance(kb_names, list)
+                        or not all(isinstance(x, str) and x.strip() for x in kb_names)
+                    ):
+                        return self._bad(
+                            "kb_names 必须为字符串数组（元素不能为空字符串）"
+                        )
+
+                async with self.gate._rule_lock:
+                    engine.set_kb_binding(scope_type, gid, kb_names)
+                    await self.gate.save_rules()
+                return self._ok(await self._kb_payload(), "知识库绑定已更新")
+
+            if action == "set_config":
+                keys = ("kb_enabled", "kb_mode", "kb_top_k")
+                if not any(k in body for k in keys):
+                    return self._bad("至少提供一个知识库配置字段")
+                if "kb_enabled" in body and not self._is_bool(body["kb_enabled"]):
+                    return self._bad("kb_enabled 必须为布尔值 true 或 false")
+                if "kb_mode" in body and body["kb_mode"] not in (
+                    "agentic",
+                    "auto_inject",
+                ):
+                    return self._bad("kb_mode 必须为 agentic 或 auto_inject")
+                if "kb_top_k" in body and (
+                    isinstance(body["kb_top_k"], bool)
+                    or not isinstance(body["kb_top_k"], int)
+                    or not 1 <= body["kb_top_k"] <= 10
+                ):
+                    return self._bad("kb_top_k 必须为 1~10 的整数")
+
+                brain_cfg = self.gate.config.get("brain")
+                if not isinstance(brain_cfg, dict):
+                    brain_cfg = {}
+                    self.gate.config["brain"] = brain_cfg
+                for key in keys:
+                    if key in body:
+                        brain_cfg[key] = body[key]
+                save_fn = getattr(self.gate.config, "save_config", None)
+                if callable(save_fn):
+                    save_fn()
+                return self._ok(await self._kb_payload(), "知识库配置已保存")
+
+            return self._bad(f"不支持的知识库 action: {action!r}")
+        except ValueError as exc:
+            return self._bad(str(exc), status_code=400)
+        except Exception as exc:
+            logger.error("update_kb 失败: %s\n%s", exc, traceback.format_exc())
+            return self._bad("内部错误", status_code=500)
+
 
 class _SimEvent:
     """Web API 模拟作用域的轻量事件替身。"""

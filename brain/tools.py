@@ -115,7 +115,66 @@ class ToolBridge:
             memory_store = getattr(memory, "memory", None)
             if memory_store is not None:
                 tool_set.merge(self._build_memory_tools(event, memory_store))
+
+        raw_cfg = getattr(self.master, "config", None)
+        kb_brain_cfg = (
+            raw_cfg.get("brain", {})
+            if isinstance(raw_cfg, dict) or hasattr(raw_cfg, "get")
+            else {}
+        )
+        if not isinstance(kb_brain_cfg, dict):
+            kb_brain_cfg = {}
+        if kb_brain_cfg.get("kb_enabled", True) and (
+            kb_brain_cfg.get("kb_mode", "agentic") == "agentic"
+        ):
+            group_id = (
+                "" if event.is_private_chat() else str(event.get_group_id() or "")
+            )
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
+            kb_names = self._engine().get_bound_kb_names(group_id, umo)
+            if kb_names:
+                kb_tool = self._build_kb_tool(event, kb_names)
+                if not tool_set.get_tool(kb_tool.name):
+                    tool_set.add_tool(kb_tool)
         return tool_set
+
+    def _build_kb_tool(self, event: Any, kb_names: list[str]) -> _BoundMemoryTool:
+        """构建绑定当前 event 与知识库列表的 paper_gate_kb_search 工具。"""
+        captured_kb_names = list(kb_names)
+        kb_label = "、".join(captured_kb_names)
+
+        async def _search_kb(query: str = "") -> str:
+            brain = getattr(self.master, "brain", None)
+            if brain is None or not hasattr(brain, "search_knowledge_base"):
+                return "知识库检索暂不可用"
+            try:
+                text = await brain.search_knowledge_base(
+                    event, query=query, kb_names=captured_kb_names
+                )
+            except Exception as exc:
+                self.logger.warning("知识库工具检索失败: %s", exc)
+                return "知识库检索出现错误，请稍后再试"
+            return text if text else "知识库中未找到相关内容"
+
+        return _BoundMemoryTool(
+            name="paper_gate_kb_search",
+            description=(
+                f"查询知识库（当前可用库：{kb_label}）获取事实资料与背景知识，"
+                "遇到不确定的专业问题或文档内容时调用"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "简短的关键词或问题",
+                    }
+                },
+                "required": ["query"],
+            },
+            callback=_search_kb,
+            timeout=25.0,
+        )
 
     def _wrap_allowed_commands(
         self, event: Any, existing: ToolSet

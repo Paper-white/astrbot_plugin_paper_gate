@@ -168,6 +168,18 @@ class PaperGate(Star):
             ["POST"],
             "更新读空气群开关与参数配置",
         )
+        self.context.register_web_api(
+            "/paper_gate/kb",
+            self.web_api.get_kb_info,
+            ["GET"],
+            "获取知识库列表与全局/按群绑定配置",
+        )
+        self.context.register_web_api(
+            "/paper_gate/kb/update",
+            self.web_api.update_kb,
+            ["POST"],
+            "更新知识库绑定与检索模式配置",
+        )
 
     def _guard_flags(self) -> dict[str, Any]:
         """提供给 guards 层的动态开关读取回调。"""

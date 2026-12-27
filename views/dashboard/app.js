@@ -14,6 +14,7 @@
     modules: { title: '附属模块', subtitle: '管理 Paper Gate 内置模块的加载、热重载与卸载' },
     brain: { title: '大脑与人设', subtitle: '全局大脑开关、门禁全局策略与在线人设文件编辑' },
     memory: { title: '记忆库', subtitle: '查看与维护长期记忆，回顾会话短期上下文与触发反思' },
+    kb: { title: '知识库', subtitle: '知识库绑定与检索策略' },
     air: { title: '读空气', subtitle: '管理群聊氛围旁听、插话白名单与节奏参数' },
   };
 
@@ -104,6 +105,21 @@
       groupInput: '',
       savingConfig: false,
       toggling: {},
+    },
+    kb: {
+      data: null,
+      loading: false,
+      loaded: false,
+      error: null,
+      groupInput: '',
+      groupLoadedGid: '',
+      groupSelected: [],
+      globalSelected: [],
+      globalDirty: false,
+      savingConfig: false,
+      savingGlobal: false,
+      groupSaving: false,
+      knownExpanded: false,
     },
   };
 
@@ -485,6 +501,9 @@
     if (rulesDl) rulesDl.innerHTML = buildGroupDatalistOptions();
     const ovDl = $('#ov-group-datalist');
     if (ovDl) ovDl.innerHTML = buildGroupDatalistOptions();
+    const kbDl = $('#kb-group-datalist');
+    if (kbDl) kbDl.innerHTML = buildGroupDatalistOptions();
+    if (state.tab === 'kb' && state.kb.loaded) renderKbGroupKnownChips();
     const hint = $('#rules-scope-group-name');
     if (hint) hint.innerHTML = renderScopeGroupHintHTML(state.rules.scopeGroup);
     const ovHint = $('#ov-preview-group-name');
@@ -649,6 +668,9 @@
         if (!state.memory.scopesLoaded) await loadMemoryScopes();
         if (state.memory.subTab === 'long') await loadLongMemory();
         else await loadShortMemory(state.memory.shortUmo || state.memory.shortInput);
+      } else if (tab === 'kb') {
+        await Promise.all([loadKnowledgeBase(false), loadOverview(false)]);
+        renderKbContent();
       } else if (tab === 'air') {
         await loadAirReader(false);
         if (!state.overview.data) {
@@ -693,6 +715,9 @@
           await loadMemoryScopes(true);
           if (state.memory.subTab === 'long') await loadLongMemory();
           else await loadShortMemory(state.memory.shortUmo || state.memory.shortInput);
+        } else if (state.tab === 'kb') {
+          await Promise.all([loadKnowledgeBase(true), loadOverview(true)]);
+          renderKbContent();
         } else if (state.tab === 'air') {
           await loadAirReader(true);
         }
@@ -725,6 +750,7 @@
     if (state.tab === 'modules') return renderModulesPage();
     if (state.tab === 'brain') return renderBrainPage();
     if (state.tab === 'memory') return renderMemoryPage();
+    if (state.tab === 'kb') return renderKnowledgeBasePage();
     if (state.tab === 'air') return renderAirPage();
   }
 
@@ -2600,6 +2626,482 @@
     }
   }
 
+  // ==========================================================================
+  // 6.5 知识库 Knowledge Base（桥接 AstrBot 原生知识库）
+  // ==========================================================================
+  function kbModel() {
+    const raw = state.kb.data || {};
+    const bindings = raw.bindings || {};
+    const cfg = raw.config || {};
+    const groups = {};
+    if (bindings.groups && typeof bindings.groups === 'object' && !Array.isArray(bindings.groups)) {
+      for (const [gid, list] of Object.entries(bindings.groups)) {
+        groups[String(gid)] = Array.isArray(list) ? list.map(String) : [];
+      }
+    }
+    return {
+      kbs: Array.isArray(raw.kbs) ? raw.kbs : [],
+      global: Array.isArray(bindings.global) ? bindings.global.map(String) : [],
+      groups,
+      config: {
+        kb_enabled: cfg.kb_enabled !== false,
+        kb_mode: cfg.kb_mode === 'auto_inject' ? 'auto_inject' : 'agentic',
+        kb_top_k: Math.min(10, Math.max(1, Number(cfg.kb_top_k) || 5)),
+      },
+    };
+  }
+
+  function kbSameNames(a, b) {
+    const sa = new Set((a || []).map(String));
+    const sb = new Set((b || []).map(String));
+    if (sa.size !== sb.size) return false;
+    for (const x of sa) if (!sb.has(x)) return false;
+    return true;
+  }
+
+  function kbGroupStatus(gid) {
+    const key = String(gid || '').trim();
+    const model = kbModel();
+    const hasOverride = Boolean(key) && Object.prototype.hasOwnProperty.call(model.groups, key);
+    const explicitList = hasOverride ? model.groups[key] : [];
+    return {
+      gid: key,
+      hasOverride,
+      explicitList,
+      effectiveList: hasOverride ? explicitList : model.global,
+      mode: !hasOverride ? 'inherit' : explicitList.length ? 'custom' : 'off',
+    };
+  }
+
+  function syncKbGroupSelection(gid) {
+    const st = kbGroupStatus(gid);
+    state.kb.groupLoadedGid = st.gid;
+    state.kb.groupSelected = [...st.effectiveList];
+    state.kb.groupDirty = false;
+    return st;
+  }
+
+  function applyKbData(data, { resetGroup = true } = {}) {
+    state.kb.data = data && typeof data === 'object' ? data : {};
+    state.kb.error = null;
+    state.kb.loaded = true;
+    const model = kbModel();
+    state.kb.globalSelected = [...model.global];
+    state.kb.globalDirty = false;
+    if (resetGroup || state.kb.groupLoadedGid !== state.kb.groupInput.trim()) {
+      syncKbGroupSelection(state.kb.groupInput.trim());
+    } else if (!state.kb.groupDirty && !state.kb.groupSelected.length && model.global.length) {
+      const st = kbGroupStatus(state.kb.groupLoadedGid);
+      if (st.mode === 'inherit') state.kb.groupSelected = [...st.effectiveList];
+    }
+  }
+
+  async function loadKnowledgeBase(force = false) {
+    if (!force && state.kb.loaded) {
+      renderKbContent();
+      return state.kb.data;
+    }
+    if (inflight.has('kb')) return inflight.get('kb');
+    state.kb.loading = true;
+    renderKbContent();
+    const p = apiGet('kb')
+      .then((data) => {
+        applyKbData(data);
+        renderKbContent();
+        return state.kb.data;
+      })
+      .catch((err) => {
+        state.kb.error = errText(err);
+        renderKbContent();
+        throw err;
+      })
+      .finally(() => {
+        state.kb.loading = false;
+        inflight.delete('kb');
+      });
+    inflight.set('kb', p);
+    return p;
+  }
+
+  function renderKnowledgeBasePage() {
+    const container = $('#page-content');
+    container.innerHTML = `<div id="kb-content" style="display:flex;flex-direction:column;gap:18px">${loadingBlock('正在加载知识库绑定配置…')}</div>`;
+    if (state.kb.loaded) renderKbContent();
+    else if (state.kb.error) renderKbContent();
+  }
+
+  function renderKbKbListHTML(scope, checkedNames) {
+    const model = kbModel();
+    if (!model.kbs.length) {
+      return emptyBlock('暂无可绑定的知识库。请先在 AstrBot 原生「知识库」页面创建并上传文档。');
+    }
+    const changeKey = scope === 'global' ? 'kb-toggle-global' : 'kb-toggle-group';
+    return `<div class="kb-list-grid"${scope === 'global' ? ' id="kb-global-list"' : ' id="kb-group-list"'}>${model.kbs.map((kb) => {
+      const name = String(kb.name ?? '');
+      const checked = checkedNames.includes(name);
+      const desc = String(kb.description || '').trim();
+      const docs = Number(kb.doc_count) || 0;
+      const chunks = Number(kb.chunk_count) || 0;
+      return `
+        <label class="kb-check-item${checked ? ' checked' : ''}">
+          <input type="checkbox" data-change="${changeKey}" data-name="${esc(name)}" ${checked ? 'checked' : ''}>
+          <div style="flex:1;min-width:0">
+            <div class="kb-check-name">${esc(name || '（未命名知识库）')}</div>
+            ${desc ? `<div class="kb-check-desc" title="${esc(desc)}">${esc(desc)}</div>` : ''}
+            <div class="kb-check-stats">${esc(docs)} 篇文档 · ${esc(chunks)} 个片段</div>
+          </div>
+        </label>`;
+    }).join('')}</div>`;
+  }
+
+  function renderKbGroupKnownChips() {
+    const known = knownGroupsSorted().map((g) => g.gid);
+    const set = new Set(known);
+    Object.keys(state.overview.data?.group_names || {}).forEach((g) => { if (g && !set.has(String(g))) { set.add(String(g)); known.push(String(g)); } });
+    Object.keys(kbModel().groups).forEach((g) => { if (g && !set.has(String(g))) { set.add(String(g)); known.push(String(g)); } });
+    const all = known;
+    const current = state.kb.groupInput.trim();
+    const shown = state.kb.knownExpanded ? all.slice(0, 48) : all.slice(0, 12);
+    const groups = kbModel().groups;
+    return `
+      <div class="known-groups-box">
+        <div class="known-groups-head">
+          <span class="field-label" style="margin:0">${icon('users')} 已知活跃群（点击快速填入并查看绑定）</span>
+          <div class="form-row" style="gap:8px">
+            <span class="small muted">${all.length ? `共 ${all.length} 个候选群` : '收到群消息后会自动记录活跃群，也可直接输入群号'}</span>
+            ${all.length > 12 ? `<button type="button" class="btn btn-sm btn-ghost" data-action="kb-toggle-known">${state.kb.knownExpanded ? '收起' : `展开更多（+${all.length - 12}）`}</button>` : ''}
+          </div>
+        </div>
+        ${all.length
+          ? `<div class="chip-list mt-8">${shown.map((gid) => {
+              const name = groupNameOf(gid);
+              const custom = Object.prototype.hasOwnProperty.call(groups, gid);
+              return `<button type="button" class="known-group-chip ${gid === current ? 'active' : ''}" data-action="kb-pick-group" data-gid="${esc(gid)}" title="${esc(groupLabel(gid))}${custom ? '（已配置群级专属绑定）' : '（继承全局）'}">
+                ${name ? `<span class="kg-name">${esc(name)}</span> <span class="kg-gid mono">${esc(gid)}</span>` : `<span class="kg-gid mono">${esc(gid)}</span>`}
+                ${custom ? `<i class="dot ${groups[gid].length ? 'ok' : 'warn'}" title="已配置群级绑定"></i>` : ''}
+              </button>`;
+            }).join('')}</div>`
+          : ''}
+      </div>`;
+  }
+
+  function renderKbGroupEditorHTML() {
+    const st = kbGroupStatus(state.kb.groupInput);
+    if (!st.gid) {
+      return `<div class="callout mt-16">${icon('info')}<div>输入群号或点击上方「已知活跃群」标签后，这里会立即显示该群当前的知识库绑定继承状态与可勾选的专属知识库列表。</div></div>`;
+    }
+
+    let badgeHtml = '';
+    if (st.mode === 'inherit') {
+      const effText = st.effectiveList.length ? st.effectiveList.join('、') : '无（全局暂未绑定知识库）';
+      badgeHtml = `<span class="badge badge-info kb-badge-wrap">继承全局绑定（当前生效：${esc(effText)}）</span>`;
+    } else if (st.mode === 'custom') {
+      badgeHtml = `<span class="badge badge-success">本群专属绑定</span><span class="small muted">当前生效：${esc(st.explicitList.join('、'))}</span>`;
+    } else {
+      badgeHtml = `<span class="badge badge-warn">本群已显式关闭知识库（不继承全局）</span>`;
+    }
+
+    const busy = state.kb.groupSaving;
+    return `
+      <div class="form-row mb-12" style="gap:8px">
+        <span class="small muted">目标群：<strong class="mono">${esc(st.gid)}</strong></span>
+        ${badgeHtml}
+      </div>
+      ${renderKbKbListHTML('group', state.kb.groupSelected)}
+      <div class="field-hint mt-8">
+        ${st.mode === 'inherit'
+          ? '提示：该群当前继承全局默认。若修改上方勾选后点击「保存本群绑定」，将生成覆盖全局的本群专属配置，此后全局变更不再影响本群。'
+          : st.mode === 'off'
+            ? '该群当前被设置为「不绑定任何知识库」。如需恢复默认，可点击「恢复继承全局」；如需指定库，请勾选后保存。'
+            : '该群使用专属绑定列表；全局默认绑定调整不会影响本群，除非点击「恢复继承全局」。'}
+      </div>
+      <div class="form-row mt-12" style="gap:10px;justify-content:space-between">
+        <div class="form-row" style="gap:10px">
+          <button class="btn btn-primary" data-action="kb-save-group" ${busy ? 'disabled' : ''}>${icon('save')} 保存本群绑定</button>
+          <button class="btn btn-secondary" data-action="kb-disable-group" ${busy || st.mode === 'off' ? 'disabled' : ''} title="将该群绑定设为空列表，既不绑定库也不继承全局">${icon('x')} 为该群关闭知识库</button>
+        </div>
+        <button class="btn btn-ghost" data-action="kb-reset-group" ${busy || !st.hasOverride ? 'disabled' : ''} title="${st.hasOverride ? '删除本群专属覆盖，重新跟随全局默认绑定' : '当前已是继承全局状态'}">${icon('refresh')} 恢复继承全局</button>
+      </div>`;
+  }
+
+  function renderKbGroupBindingsTableHTML() {
+    const groups = kbModel().groups;
+    const entries = Object.entries(groups);
+    if (!entries.length) {
+      return emptyBlock('暂无群级专属绑定，所有群均继承全局设置');
+    }
+    const busy = state.kb.groupSaving;
+    const rows = entries.map(([gid, names]) => {
+      const name = groupNameOf(gid);
+      const modeHtml = names.length
+        ? `<div class="chip-list">${names.map((n) => `<span class="chip">${esc(n)}</span>`).join('')}</div>`
+        : `<span class="badge badge-warn">不绑定知识库（已关闭继承）</span>`;
+      return `<tr>
+        <td>
+          ${name ? `<div style="font-weight:600">${esc(name)}</div><div class="mono small muted">${esc(gid)}</div>` : `<div class="mono" style="font-weight:600">${esc(gid)}</div>`}
+        </td>
+        <td>${modeHtml}</td>
+        <td>
+          <div class="row-actions">
+            <button class="btn btn-sm btn-soft" data-action="kb-edit-group-row" data-gid="${esc(gid)}" ${busy ? 'disabled' : ''}>编辑</button>
+            <button class="btn btn-sm btn-ghost" data-action="kb-reset-group-row" data-gid="${esc(gid)}" ${busy ? 'disabled' : ''}>恢复继承全局</button>
+          </div>
+        </td>
+      </tr>`;
+    }).join('');
+    return `<div class="table-wrap"><table class="pg-table"><thead><tr><th style="width:230px">群名（群号）</th><th>绑定模式 / 知识库</th><th style="width:200px">操作</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  }
+
+  function renderKbContent() {
+    const wrap = $('#kb-content');
+    if (!wrap || state.tab !== 'kb') return;
+    if (!state.kb.loaded && !state.kb.data) {
+      if (state.kb.error) {
+        wrap.innerHTML = `<div class="card"><div class="callout callout-danger">${icon('alert')}<div>知识库配置加载失败：${esc(state.kb.error)}</div></div><div class="form-row mt-12"><button class="btn btn-primary" data-action="kb-refresh">${icon('refresh')} 重新加载</button></div></div>`;
+      } else {
+        wrap.innerHTML = loadingBlock('正在加载知识库绑定配置…');
+      }
+      return;
+    }
+
+    const model = kbModel();
+    const cfg = model.config;
+    const topKOptions = Array.from({ length: 10 }, (_, i) => i + 1)
+      .map((n) => `<option value="${n}" ${cfg.kb_top_k === n ? 'selected' : ''}>${n} 个片段</option>`).join('');
+    const savingCfg = state.kb.savingConfig;
+
+    wrap.innerHTML = `
+      <div class="policy-banner policy-banner-compact">
+        <div class="policy-banner-icon" style="background:var(--pg-primary-soft);color:var(--pg-primary);border-color:var(--pg-primary-border)">${icon('book')}</div>
+        <div class="policy-banner-main">
+          <div class="policy-banner-title-row">
+            <span class="policy-banner-title">桥接 AstrBot 原生知识库</span>
+            <span class="badge ${cfg.kb_enabled ? 'badge-success' : 'badge-neutral'}">${cfg.kb_enabled ? '知识库检索已启用' : '知识库检索未启用'}</span>
+          </div>
+          <p class="policy-banner-desc" style="margin-bottom:0">
+            知识库的创建、文档上传（PDF / TXT / MD / 网页等）与切片请先在 <strong>AstrBot 原生「知识库」页面</strong> 完成。在这里把建好的知识库分配给 Paper Gate 大脑使用——支持全局共享或按群定制。
+          </p>
+        </div>
+        <div class="card-actions" style="align-self:center">
+          <button class="btn btn-secondary btn-sm" data-action="kb-refresh">${icon('refresh')} 刷新知识库列表</button>
+        </div>
+      </div>
+
+      ${!model.kbs.length ? `
+        <div class="card kb-empty-guide">
+          <div class="card-header" style="margin-bottom:8px">
+            <h3 class="card-title">${icon('alert')} 暂未检测到 AstrBot 原生知识库</h3>
+          </div>
+          <p class="card-desc" style="font-size:13px;color:var(--pg-text);line-height:1.7">
+            请先到 <strong>AstrBot 左侧菜单 → 知识库</strong> 创建一个知识库并上传文档，创建完成后回到本页点击右上角「刷新」（或上方「刷新知识库列表」按钮）即可绑定。
+          </p>
+        </div>` : ''}
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">${icon('spark')} 检索模式与总开关</h3>
+            <p class="card-desc">控制 Paper Gate 大脑是否以及如何使用已绑定的知识库；切换后立即保存生效</p>
+          </div>
+          ${savingCfg ? `<span class="small muted"><span class="spinner spinner-xs" style="width:13px;height:13px;display:inline-block;vertical-align:-2px;margin-right:4px"></span>正在保存…</span>` : ''}
+        </div>
+        <div class="switch-row" style="padding-top:0">
+          <div class="switch-text">
+            <div class="switch-name">启用知识库检索</div>
+            <div class="switch-desc">总开关。关闭后 Paper Gate 不会检索或注入任何已绑定的知识库（绑定关系仍会保留）。</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-change="kb-toggle-enabled" ${cfg.kb_enabled ? 'checked' : ''} ${savingCfg ? 'disabled' : ''} aria-label="启用知识库检索">
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+        <div class="kb-modes-grid mt-12">
+          <label class="kb-mode-card ${cfg.kb_mode === 'agentic' ? 'on' : ''} ${savingCfg ? 'disabled' : ''}">
+            <input type="radio" name="kb-mode" value="agentic" data-change="kb-set-mode" ${cfg.kb_mode === 'agentic' ? 'checked' : ''} ${savingCfg ? 'disabled' : ''}>
+            <div>
+              <div class="kb-mode-title">模型按需查询（工具模式 · 推荐）</div>
+              <div class="kb-mode-desc">挂载 <span class="mono">paper_gate_kb_search</span> 工具，模型觉得需要查资料时才主动检索。最省 token，日常闲聊不受干扰。</div>
+            </div>
+          </label>
+          <label class="kb-mode-card ${cfg.kb_mode === 'auto_inject' ? 'on' : ''} ${savingCfg ? 'disabled' : ''}">
+            <input type="radio" name="kb-mode" value="auto_inject" data-change="kb-set-mode" ${cfg.kb_mode === 'auto_inject' ? 'checked' : ''} ${savingCfg ? 'disabled' : ''}>
+            <div>
+              <div class="kb-mode-title">每轮自动检索注入</div>
+              <div class="kb-mode-desc">每轮对话自动用提问内容检索绑定的知识库，把相关资料临时注入给模型参考（最多约 2500 字），不占用工具调用轮次。</div>
+            </div>
+          </label>
+        </div>
+        <hr class="divider">
+        <div class="form-row" style="justify-content:space-between;gap:16px">
+          <div>
+            <div class="switch-name">检索片段数量（kb_top_k）</div>
+            <div class="switch-desc">每次检索最多返回的知识片段数（1~10，默认 5）。片段越多上下文越全，但消耗 token 也越多。</div>
+          </div>
+          <select class="select input-inline" data-change="kb-set-topk" ${savingCfg ? 'disabled' : ''} aria-label="检索片段数量">${topKOptions}</select>
+        </div>
+      </div>
+
+      <div class="card" id="kb-global-card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">${icon('db')} 全局默认绑定</h3>
+            <p class="card-desc">私聊以及未单独指定绑定的群，默认使用这里的全局知识库列表；留空则表示默认不绑定任何知识库。</p>
+          </div>
+          <span id="kb-global-dirty-badge" class="badge ${state.kb.globalDirty ? 'badge-warn' : 'badge-neutral'}">${state.kb.globalDirty ? '有未保存更改' : '已与服务器配置同步'}</span>
+        </div>
+        ${renderKbKbListHTML('global', state.kb.globalSelected)}
+        <div id="kb-global-missing-hint"></div>
+        <div class="form-row mt-16" style="justify-content:space-between">
+          <span class="small muted">已勾选 <strong id="kb-global-count">${state.kb.globalSelected.length}</strong> 个知识库 · 修改勾选后需点击保存生效</span>
+          <div class="form-row" style="gap:8px">
+            <button class="btn btn-ghost btn-sm" data-action="kb-prune-global" id="kb-global-prune-btn" style="display:none">清理失效项</button>
+            <button class="btn btn-primary" id="kb-global-save-btn" data-action="kb-save-global" ${!state.kb.globalDirty || state.kb.savingGlobal ? 'disabled' : ''}>${icon('save')} 保存全局绑定</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" id="kb-group-card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">${icon('users')} 按群绑定（覆盖全局默认）</h3>
+            <p class="card-desc">为特定群指定专属知识库、强制不绑定知识库，或恢复跟随全局默认。三种状态互斥，一目了然。</p>
+          </div>
+        </div>
+        <div class="scope-bar" style="align-items:flex-end">
+          <div class="scope-field kb-group-picker" style="max-width:360px">
+            <label class="field-label" for="kb-group-input">目标群号</label>
+            <input class="input" id="kb-group-input" data-input="kb-group-input" list="kb-group-datalist" placeholder="输入群号或从下拉选择（如 123456）" value="${esc(state.kb.groupInput)}">
+            <div class="scope-group-name-hint" id="kb-group-name-hint">${renderScopeGroupHintHTML(state.kb.groupInput)}</div>
+          </div>
+          <div class="field-group" style="flex:0;min-width:0">
+            <button class="btn btn-soft" data-action="kb-load-group">${icon('check')} 加载该群绑定</button>
+          </div>
+        </div>
+        <datalist id="kb-group-datalist">${buildGroupDatalistOptions()}</datalist>
+        <div id="kb-group-known-chips">${renderKbGroupKnownChips()}</div>
+        <div id="kb-group-editor">${renderKbGroupEditorHTML()}</div>
+        <hr class="divider" style="margin:20px 0 16px">
+        <div class="field-label" style="font-size:13px;color:var(--pg-text);margin-bottom:10px">已配置群绑定清单（${Object.keys(model.groups).length}）</div>
+        <div id="kb-group-bindings-table">${renderKbGroupBindingsTableHTML()}</div>
+      </div>
+    `;
+    refreshKbGlobalFooterUI();
+  }
+
+  function refreshKbGlobalFooterUI() {
+    const model = kbModel();
+    state.kb.globalDirty = !kbSameNames(state.kb.globalSelected, model.global);
+    const knownNames = new Set(model.kbs.map((k) => String(k.name ?? '')));
+    const missing = state.kb.globalSelected.filter((n) => !knownNames.has(n));
+    const badge = $('#kb-global-dirty-badge');
+    const btn = $('#kb-global-save-btn');
+    const count = $('#kb-global-count');
+    const pruneBtn = $('#kb-global-prune-btn');
+    const box = $('#kb-global-missing-hint');
+    if (badge) {
+      badge.className = state.kb.globalDirty ? 'badge badge-warn' : 'badge badge-neutral';
+      badge.textContent = state.kb.globalDirty ? '有未保存更改' : '已与服务器配置同步';
+    }
+    if (btn) btn.disabled = !state.kb.globalDirty || state.kb.savingGlobal;
+    if (count) count.textContent = String(state.kb.globalSelected.length);
+    if (pruneBtn) pruneBtn.style.display = missing.length ? '' : 'none';
+    if (box) {
+      box.innerHTML = missing.length
+        ? `<div class="callout callout-warn mt-12">${icon('alert')}<div>全局绑定中包含 ${esc(missing.length)} 个当前列表未找到的知识库：${esc(missing.join('、'))}（保存时会保留；如需移除可点下方「清理失效项」并保存）。</div></div>`
+        : '';
+    }
+  }
+
+  function refreshKbGroupSubviews() {
+    const hint = $('#kb-group-name-hint');
+    if (hint) hint.innerHTML = renderScopeGroupHintHTML(state.kb.groupInput);
+    const editor = $('#kb-group-editor');
+    if (editor) editor.innerHTML = renderKbGroupEditorHTML();
+    const chips = $('#kb-group-known-chips');
+    if (chips) chips.innerHTML = renderKbGroupKnownChips();
+  }
+
+  function selectKbGroup(gid, { notify = false } = {}) {
+    const key = String(gid || '').trim();
+    state.kb.groupInput = key;
+    const input = $('#kb-group-input');
+    if (input && input.value !== key) input.value = key;
+    syncKbGroupSelection(key);
+    refreshKbGroupSubviews();
+    if (notify && key) {
+      const st = kbGroupStatus(key);
+      const label = st.mode === 'inherit' ? '继承全局绑定' : st.mode === 'custom' ? '本群专属绑定' : '已显式关闭知识库';
+      showToast(`已加载群 ${key} 的绑定（当前：${label}）`, 'info');
+    }
+  }
+
+  async function kbApplyServerResult(res, { resetGroup = true } = {}) {
+    if (res && typeof res === 'object' && (res.bindings || res.config || Array.isArray(res.kbs))) {
+      applyKbData(res, { resetGroup });
+    } else {
+      await loadKnowledgeBase(true);
+    }
+    if (state.tab === 'kb') renderKbContent();
+  }
+
+  async function kbUpdateConfig(patch) {
+    if (state.kb.savingConfig) return;
+    const model = kbModel();
+    const prevCfg = { ...model.config };
+    state.kb.data = state.kb.data || {};
+    state.kb.data.config = { ...(state.kb.data.config || {}), ...prevCfg, ...patch };
+    state.kb.savingConfig = true;
+    renderKbContent();
+    try {
+      const res = await apiPost('kb/update', { action: 'set_config', ...patch });
+      if (res && typeof res === 'object' && res.config) {
+        state.kb.data = res;
+        if (state.kb.groupLoadedGid) syncKbGroupSelection(state.kb.groupLoadedGid);
+      } else {
+        await loadKnowledgeBase(true);
+      }
+    } catch (err) {
+      state.kb.data = state.kb.data || {};
+      state.kb.data.config = prevCfg;
+      showToast(`检索配置保存失败，已回滚：${errText(err)}`, 'error');
+    } finally {
+      state.kb.savingConfig = false;
+      renderKbContent();
+    }
+  }
+
+  async function kbSaveGroupBindings(gid, kbNames, btn, inherit = false, customMsg = '') {
+    const key = String(gid || '').trim();
+    if (!key) {
+      showToast('请先输入目标群号', 'info');
+      return;
+    }
+    const body = inherit
+      ? { action: 'set_bindings', scope_type: 'group', group_id: key, inherit: true }
+      : { action: 'set_bindings', scope_type: 'group', group_id: key, kb_names: kbNames };
+    state.kb.groupSaving = true;
+    const req = apiPost('kb/update', body).then(async (res) => {
+      await kbApplyServerResult(res);
+      const st = kbGroupStatus(key);
+      const defaultMsg = inherit
+        ? `群 ${key} 已恢复继承全局知识库`
+        : kbNames.length
+          ? `群 ${key} 专属知识库绑定已更新（${kbNames.length} 个）`
+          : `群 ${key} 已保存为空绑定：本群不绑定知识库，也不继承全局`;
+      showToast(customMsg || defaultMsg, customMsg ? 'success' : inherit || kbNames.length ? 'success' : 'info');
+      return st;
+    });
+    try {
+      if (btn) await withBtnLoading(btn, req);
+      else await req;
+    } catch (err) {
+      showToast(errText(err), 'error');
+    } finally {
+      state.kb.groupSaving = false;
+      if (state.tab === 'kb') renderKbContent();
+    }
+  }
+
   // ------------------------------ 事件处理：点击 ------------------------------
   async function onActionClick(e) {
     const btn = e.target.closest('[data-action]');
@@ -3009,6 +3511,79 @@
         }
         return;
       }
+      // Knowledge Base
+      case 'kb-refresh':
+        return refreshCurrentPage(btn);
+      case 'kb-load-group': {
+        const key = state.kb.groupInput.trim();
+        if (!key) return showToast('请先输入或选择目标群号', 'info');
+        return selectKbGroup(key, { notify: true });
+      }
+      case 'kb-pick-group':
+        return selectKbGroup(btn.dataset.gid || '', { notify: false });
+      case 'kb-toggle-known':
+        state.kb.knownExpanded = !state.kb.knownExpanded;
+        { const chips = $('#kb-group-known-chips'); if (chips) chips.innerHTML = renderKbGroupKnownChips(); }
+        return;
+      case 'kb-save-global': {
+        if (state.kb.savingGlobal) return;
+        state.kb.savingGlobal = true;
+        const kbNames = [...state.kb.globalSelected];
+        try {
+          const req = apiPost('kb/update', { action: 'set_bindings', scope_type: 'global', kb_names: kbNames });
+          const res = await withBtnLoading(btn, req);
+          await kbApplyServerResult(res);
+          showToast('全局知识库绑定已更新');
+        } catch (err) {
+          showToast(errText(err), 'error');
+        } finally {
+          state.kb.savingGlobal = false;
+          refreshKbGlobalFooterUI();
+        }
+        return;
+      }
+      case 'kb-prune-global': {
+        const known = new Set(kbModel().kbs.map((k) => String(k.name ?? '')));
+        state.kb.globalSelected = state.kb.globalSelected.filter((n) => known.has(n));
+        $$('[data-change="kb-toggle-global"]', $('#kb-global-list') || document).forEach((cb) => {
+          const checked = state.kb.globalSelected.includes(cb.dataset.name || '');
+          cb.checked = checked;
+          cb.closest('.kb-check-item')?.classList.toggle('checked', checked);
+        });
+        refreshKbGlobalFooterUI();
+        showToast('已勾选区移除失效项，请点击「保存全局绑定」提交', 'info');
+        return;
+      }
+      case 'kb-save-group': {
+        const key = state.kb.groupInput.trim();
+        if (!key) return showToast('请先输入目标群号', 'info');
+        return kbSaveGroupBindings(key, [...state.kb.groupSelected], btn, false);
+      }
+      case 'kb-disable-group': {
+        const key = state.kb.groupInput.trim();
+        if (!key) return showToast('请先输入目标群号', 'info');
+        const ok = await confirmDialog({
+          title: '为该群关闭知识库',
+          message: `确定让群「${groupLabel(key)}」不绑定任何知识库，也不再继承全局默认吗？\n（如果之后想恢复默认，点击「恢复继承全局」即可。）`,
+          confirmText: '确认关闭',
+          danger: true,
+        });
+        if (!ok) return;
+        return kbSaveGroupBindings(key, [], btn, false, `群 ${key} 已关闭知识库绑定（不继承全局）`);
+      }
+      case 'kb-reset-group':
+        return kbSaveGroupBindings(state.kb.groupInput.trim(), [], btn, true);
+      case 'kb-edit-group-row': {
+        const gid = btn.dataset.gid || '';
+        selectKbGroup(gid, { notify: true });
+        const card = $('#kb-group-card');
+        if (card && typeof card.scrollIntoView === 'function') card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        $('#kb-group-input')?.focus();
+        return;
+      }
+      case 'kb-reset-group-row':
+        return kbSaveGroupBindings(btn.dataset.gid || '', [], btn, true);
+
       default:
         break;
     }
@@ -3024,6 +3599,7 @@
       await withBtnLoading(btn, (async () => {
         await Promise.all([loadOverview(true), loadRules(true)]);
         state.air.loaded = false;
+        state.kb.loaded = false;
         state.brain.personaLoaded = false;
         state.memory.scopesLoaded = false;
       })());
@@ -3096,6 +3672,18 @@
       case 'air-group-input':
         state.air.groupInput = val;
         return;
+      case 'kb-group-input': {
+        const prevGid = state.kb.groupLoadedGid;
+        state.kb.groupInput = val;
+        if (val.trim() !== prevGid) {
+          syncKbGroupSelection(val);
+          const editor = $('#kb-group-editor');
+          if (editor) editor.innerHTML = renderKbGroupEditorHTML();
+        }
+        const hint = $('#kb-group-name-hint');
+        if (hint) hint.innerHTML = renderScopeGroupHintHTML(val);
+        return;
+      }
       default:
         break;
     }
@@ -3260,6 +3848,48 @@
         return;
       }
       airSetGroup(gid, enabled, null, 'toggle');
+      return;
+    }
+    if (changeKey === 'kb-toggle-enabled') {
+      kbUpdateConfig({ kb_enabled: Boolean(el.checked) });
+      return;
+    }
+    if (changeKey === 'kb-set-mode') {
+      const mode = el.value === 'auto_inject' ? 'auto_inject' : 'agentic';
+      kbUpdateConfig({ kb_mode: mode });
+      return;
+    }
+    if (changeKey === 'kb-set-topk') {
+      const num = Math.min(10, Math.max(1, Number(el.value) || 5));
+      kbUpdateConfig({ kb_top_k: num });
+      return;
+    }
+    if (changeKey === 'kb-toggle-global') {
+      const name = el.dataset.name || '';
+      if (!name) return;
+      const set = new Set(state.kb.globalSelected);
+      if (el.checked) set.add(name);
+      else set.delete(name);
+      // 保持与模型列表顺序一致，界面更稳定
+      const order = kbModel().kbs.map((k) => String(k.name ?? ''));
+      state.kb.globalSelected = Array.from(set).sort((a, b) => {
+        const ia = order.indexOf(a);
+        const ib = order.indexOf(b);
+        return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib);
+      });
+      el.closest('.kb-check-item')?.classList.toggle('checked', el.checked);
+      refreshKbGlobalFooterUI();
+      return;
+    }
+    if (changeKey === 'kb-toggle-group') {
+      const name = el.dataset.name || '';
+      if (!name) return;
+      const set = new Set(state.kb.groupSelected);
+      if (el.checked) set.add(name);
+      else set.delete(name);
+      state.kb.groupSelected = Array.from(set);
+      state.kb.groupDirty = true;
+      el.closest('.kb-check-item')?.classList.toggle('checked', el.checked);
       return;
     }
   }

@@ -69,6 +69,29 @@
         "description": "主人 ID 列表（支持纯数字 QQ/TG ID 或带平台前缀如 telegram:123456），命中时大脑会识别对方为「白纸姐姐本人」。留空则读取本地 secrets/owner_ids.json（不入 Git），再否则回退框架管理员。",
         "type": "list",
         "default": []
+      },
+      "kb_enabled": {
+        "description": "知识库检索总开关（桥接 AstrBot 原生知识库，关闭后大脑不使用任何绑定知识库）",
+        "type": "bool",
+        "default": true
+      },
+      "kb_mode": {
+        "description": "知识库检索模式：agentic = 注入工具让模型按需查询（省 token 推荐）；auto_inject = 每轮自动检索并临时注入",
+        "type": "string",
+        "default": "agentic",
+        "options": [
+          "agentic",
+          "auto_inject"
+        ],
+        "labels": [
+          "按需调用工具（agentic，推荐）",
+          "每轮自动检索注入（auto_inject）"
+        ]
+      },
+      "kb_top_k": {
+        "description": "知识库检索最终返回的最大片段数（1~10）",
+        "type": "int",
+        "default": 5
       }
     }
   },

@@ -354,10 +354,42 @@ class BrainService:
         return req
 
     async def on_llm_request(self, event: Any, req: ProviderRequest) -> None:
-        """on_llm_request 钩子逻辑：只对带大脑标记的请求注入长期记忆临时片段。"""
+        """on_llm_request 钩子逻辑：只对带大脑标记的请求注入知识库/长期记忆临时片段。"""
         turn_id = event.get_extra(_BRAIN_TURN_EXTRA_KEY)
         if not turn_id or turn_id not in self._pending_turns:
             return
+
+        # 知识库自动注入独立于长期记忆开关，关闭长期记忆时依然生效
+        if (
+            self._brain_cfg().get("kb_enabled", True)
+            and self._brain_cfg().get("kb_mode", "agentic") == "auto_inject"
+            and req.prompt
+        ):
+            try:
+                kb_text = await asyncio.wait_for(
+                    self.search_knowledge_base(event, query=req.prompt),
+                    timeout=8.0,
+                )
+            except Exception as exc:
+                self.logger.debug("知识库自动检索超时或失败，跳过注入: %s", exc)
+                kb_text = ""
+            if kb_text:
+                if (
+                    not hasattr(req, "extra_user_content_parts")
+                    or req.extra_user_content_parts is None
+                ):
+                    req.extra_user_content_parts = []
+                kb_block = (
+                    "<paper_gate_knowledge_base>"
+                    "以下是知识库检索到的相关资料，供参考"
+                    "（请用自己的口吻自然使用，不必逐字复述）：\n"
+                    f"{kb_text[:2500]}\n"
+                    "</paper_gate_knowledge_base>"
+                )
+                req.extra_user_content_parts.append(
+                    TextPart(text=kb_block).mark_as_temp()
+                )
+
         if not self._memory_cfg().get("enable_long_term", True):
             return
         try:
@@ -379,6 +411,79 @@ class BrainService:
                 req.extra_user_content_parts = []
             # mark_as_temp() 确保该片段不会写入 AstrBot 持久化会话历史，且不破坏前缀缓存
             req.extra_user_content_parts.append(TextPart(text=block).mark_as_temp())
+
+    async def search_knowledge_base(
+        self,
+        event: Any,
+        query: str,
+        kb_names: list[str] | None = None,
+        top_k: int | None = None,
+    ) -> str:
+        """桥接 AstrBot 原生知识库检索接口，返回格式化检索文本（失败返回空串）。
+
+        直接调用 ``context.kb_manager.retrieve(kb_names=...)``，不依赖框架原生会话
+        的 ``kb_names`` 配置，也不使用框架的 KnowledgeBaseQueryTool。
+
+        Args:
+            event: 当前消息事件（用于解析群号与 UMO 的绑定关系）。
+            query: 检索查询词（空白直接返回空串）。
+            kb_names: 指定检索库列表；None 时按当前事件绑定关系自动解析。
+            top_k: 可选的最终返回片段数覆盖（1~10）。
+
+        Returns:
+            检索到的上下文文本，无结果、未绑定、关闭或异常时返回 ``""``。
+        """
+        cfg = self._brain_cfg()
+        if not cfg.get("kb_enabled", True):
+            return ""
+        if not isinstance(query, str) or not query.strip():
+            return ""
+
+        if kb_names is None:
+            group_id = (
+                "" if event.is_private_chat() else str(event.get_group_id() or "")
+            )
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
+            kb_names = self.master.engine.get_bound_kb_names(group_id, umo)
+        if not kb_names:
+            return ""
+
+        ctx = (
+            self.context
+            if self.context is not None
+            else getattr(self.master, "context", None)
+        )
+        kb_mgr = getattr(ctx, "kb_manager", None) if ctx is not None else None
+        if kb_mgr is None or not hasattr(kb_mgr, "retrieve"):
+            return ""
+
+        try:
+            top_k_val = int(top_k if top_k is not None else cfg.get("kb_top_k", 5))
+        except (TypeError, ValueError):
+            top_k_val = 5
+        top_k_val = max(1, min(10, top_k_val))
+
+        try:
+            result = await asyncio.wait_for(
+                kb_mgr.retrieve(
+                    query=query.strip(),
+                    kb_names=list(kb_names),
+                    top_k_fusion=20,
+                    top_m_final=top_k_val,
+                ),
+                timeout=15.0,
+            )
+        except Exception as exc:
+            self.logger.warning("知识库检索失败或超时: %s", exc)
+            return ""
+
+        if isinstance(result, str):
+            return result.strip()
+        if isinstance(result, dict):
+            text = result.get("context_text")
+            if isinstance(text, str):
+                return text.strip()
+        return ""
 
     def on_llm_response(self, event: Any, response: LLMResponse) -> None:
         """on_llm_response 钩子逻辑：跳过工具调用中间轮，记录最终文本到待收尾回合。"""

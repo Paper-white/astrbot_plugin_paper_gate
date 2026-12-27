@@ -144,6 +144,21 @@
 - **自动解析**：默认 `auto_analyze=true`，收到匹配 `filename_pattern`（默认 `CustomSkinLoader.*\.log$`，忽略大小写，兼容 `CustomSkinLoader (1).log`）的群文件上传通知或文件消息段时自动解析；若内容并非 CSL 日志则静默跳过不刷屏。设为 `false` 可关闭自动解析、仅保留手动指令。
 - **配置**：位于 `data/plugin_data/paper_gate/modules/csl_log/module_config.json`（修改后执行 `/gate reload csl_log` 生效）：`filename_pattern`（文件名正则）、`max_size_mb`（最大下载大小 MB，默认 2，超限拒绝下载并建议清理旧日志重生成）、`show_loadlist`（是否展示加载站点列表）、`max_listed_sites`（站点最多展示数，默认 15）、`stale_days`（日志过旧阈值天数，默认 3）、`auto_analyze`（自动监听开关）。
 
+## 知识库绑定（桥接 AstrBot 原生知识库）
+
+Paper Gate 大脑可直接桥接 AstrBot 原生知识库（`context.kb_manager`）进行事实检索，**不依赖、也不修改 AstrBot 原生会话的 `kb_names` 配置**，同时支持全局默认绑定与按群覆盖：
+
+- **绑定规则**（持久化在门禁 KV `gate_rules` 的 `kb_bindings` 字段）：
+  - `global`：全局默认知识库名称列表（字符串数组，私聊与未单独配置的群默认继承它）。
+  - `groups`：按群号覆盖，例如 `{"123456": ["库B"], "789012": []}`。群绑定空列表 `[]` 表示**该群明确禁用知识库、不继承全局**；清除该群自定义记录（`inherit=true`）后恢复继承全局。执行 `reset_scope` 重置群规则也会一并清除该群的知识库覆盖。
+- **配置项**（位于插件配置 `brain` 分组）：
+  - `kb_enabled`（默认 `true`）：知识库检索总开关。
+  - `kb_mode`（默认 `"agentic"`）：
+    - `"agentic"`（推荐）：向当前会话的大脑注入 `paper_gate_kb_search(query)` 工具（仅在生效绑定库列表非空时挂载），让模型按需查询，节省 token；工具超时 25 秒，检索失败或无结果返回友好提示。
+    - `"auto_inject"`：大脑每轮请求（仅限带 `_paper_gate_brain_turn` 标记的大脑回合）自动用 `req.prompt` 检索，将结果包在 `<paper_gate_knowledge_base>` 标签内以 `TextPart.mark_as_temp()` 临时注入（硬顶 2500 字符，不落盘持久化历史，且不受 `enable_long_term` 开关影响）。
+  - `kb_top_k`（默认 `5`，范围 1~10）：知识库检索最终返回的最大片段数。
+- **底层调用**：直接调用 `kb_manager.retrieve(query=..., kb_names=..., top_k_fusion=20, top_m_final=...)`（15 秒超时保护），未使用框架内置 `KnowledgeBaseQueryTool`。
+
 ## 六、附属模块开发指南
 
 在 `modules/` 下新建 `<模块名>.py`（例如 `modules/my_tool.py`），用**相对导入**引入 SDK（不要硬编码插件目录名）：
@@ -246,6 +261,8 @@ if brain is not None:
 | GET / POST | `/paper_gate/persona` | 读取或保存人设文件（POST body `{"content": "..."}`，自动备份 `.bak` 并防路径穿越） |
 | GET | `/paper_gate/air_reader` | 获取读空气配置、群缓冲状态及增强群状态 `group_states` / 策略说明 `policy_note` |
 | POST | `/paper_gate/air_reader/update` | 读空气控制，`action` 为 `set_group`（`group_id` + `enabled`）、`toggle_group`（门禁+白名单联动开关）或 `save_config`（`config`） |
+| GET | `/paper_gate/kb` | 获取知识库列表与全局/按群绑定配置，返回 `{kbs: [{kb_id, name, description, doc_count, chunk_count}], bindings: {global, groups}, config: {kb_enabled, kb_mode, kb_top_k}}` |
+| POST | `/paper_gate/kb/update` | 更新知识库绑定与检索模式配置：`action="set_bindings"`（`scope_type` 为 `global`/`group`，群传 `group_id`，`inherit=true` 恢复继承全局，`inherit=false` 传 `kb_names` 字符串数组）或 `action="set_config"`（可选 `kb_enabled`/`kb_mode`/`kb_top_k`，至少传一个） |
 
 **响应信封：**
 - 成功（HTTP 200）：`{"status": "ok", "data": ..., "message": "..."}`
