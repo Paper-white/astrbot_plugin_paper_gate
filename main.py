@@ -834,9 +834,6 @@ async def gate_brain(
     st = _s(state).lower()
     gid_str = _s(group_id)
     if st not in ("on", "off"):
-        scope_desc, _ = (
-            self._resolve_target_scope(event, group_id) if gid_str else (None, "")
-        )
         here_ok = self.engine.is_brain_enabled_for(event, self.brain.is_enabled())
         disabled = self.engine.to_dict().get("brain_disabled_scopes", [])
         enabled = "开启" if self.brain.is_enabled() else "关闭"
@@ -849,7 +846,6 @@ async def gate_brain(
             "  /gate brain on <群号> —— 重新开启指定群的大脑回复\n"
             "  /gate brain on global —— 清除所有单独关闭名单（恢复跟随全局开关）"
         )
-        _ = scope_desc
         event.stop_event()
         return
 
