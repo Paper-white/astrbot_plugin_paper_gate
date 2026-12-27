@@ -436,6 +436,64 @@ class GateEngine:
             elif allowed and name in plugins:
                 plugins.remove(name)
 
+    def is_whitelist_mode(self, event: Any) -> bool:
+        """返回当前事件生效的作用域是否为白名单模式。"""
+        _, rule = self.get_effective_rule(event)
+        return rule.get("mode") == "whitelist"
+
+    def should_silently_block(
+        self,
+        event: Any,
+        *,
+        block_llm_when_blocked: bool = True,
+        admin_bypass: bool = True,
+        protect_builtin_commands: bool = True,
+    ) -> bool:
+        """判断当前消息是否应被门禁静默拦截（用于阻断默认 LLM 与未授权回复）。
+
+        触发条件（非管理员豁免时）：
+        1) 命中用户黑名单，且调用方允许阻断；
+        2) 当前作用域处于 whitelist 白名单模式，且发送者未被管理员豁免——
+           除了白名单内已被允许处理的指令/插件路径外，其余未被消费的消息一律拦截，
+           防止默认 LLM 或非白名单监听器在专用群里插话。
+
+        Args:
+            event: 消息事件（调用前若已产出结果可据此跳过）。
+            block_llm_when_blocked: 用户黑名单拦截 LLM 的全局开关。
+            admin_bypass: 管理员豁免开关。
+            protect_builtin_commands: 内置指令保护开关。
+
+        Returns:
+            True 表示应直接静默终止事件并阻止默认 LLM。
+        """
+        if admin_bypass and event.is_admin():
+            return False
+        if block_llm_when_blocked and self.is_user_blacklisted(event):
+            return True
+        if self.is_whitelist_mode(event):
+            return True
+        return False
+
+    def is_brain_allowed_by_rule(
+        self,
+        event: Any,
+        *,
+        admin_bypass: bool = True,
+        protect_builtin_commands: bool = True,
+    ) -> bool:
+        """按作用域黑白名单判断大脑闲聊是否被允许（大脑目标名为 brain）。
+
+        注意：这里与 hard-protected 的 paper_gate 不同，brain 在黑名单模式下默认放行，
+        在白名单模式下必须显式 allow brain 或包含 '*' 才放行（除非管理员豁免）。
+        """
+        flags_ok = self.is_plugin_allowed(
+            event,
+            "brain",
+            admin_bypass=admin_bypass,
+            protect_builtin_commands=protect_builtin_commands,
+        )
+        return flags_ok
+
     def is_brain_enabled_for(self, event: Any, global_enabled: bool) -> bool:
         """判断自研大脑是否在当前会话/群启用（独立于插件黑白名单自保护）。
 

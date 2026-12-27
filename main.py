@@ -200,10 +200,12 @@ class PaperGate(Star):
         if self._is_gate_admin_text(text):
             return
 
-        # 2. 用户黑名单且开启阻断默认 LLM 时静默终止
-        if self.config.get(
-            "block_llm_when_blocked", False
-        ) and self.engine.is_user_blacklisted(event):
+        # 2. 用户黑名单且开启阻断默认 LLM 时早期静默终止（白名单模式留给末尾守卫兜底，以放行白名单内第三方插件）
+        if (
+            self.config.get("block_llm_when_blocked", False)
+            and not (event.is_admin() and self.config.get("admin_bypass", True))
+            and self.engine.is_user_blacklisted(event)
+        ):
             event.should_call_llm(True)
             event.stop_event()
             return
@@ -263,8 +265,16 @@ class PaperGate(Star):
             event.stop_event()
             return
 
-        brain_allowed_here = self.engine.is_brain_enabled_for(
-            event, self.brain.is_enabled()
+        admin_bypass = bool(self.config.get("admin_bypass", True))
+        protect_builtin = bool(self.config.get("protect_builtin_commands", True))
+        brain_rule_allowed = self.engine.is_brain_allowed_by_rule(
+            event,
+            admin_bypass=admin_bypass,
+            protect_builtin_commands=protect_builtin,
+        )
+        brain_allowed_here = (
+            self.engine.is_brain_enabled_for(event, self.brain.is_enabled())
+            and brain_rule_allowed
         )
         if is_air_wakeup and not brain_allowed_here:
             # 若该群大脑被单独关闭，清理并跳过本次空气插话
@@ -321,6 +331,41 @@ class PaperGate(Star):
                 if not reply:
                     event.should_call_llm(True)
             event.stop_event()
+            return
+
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=-10000)
+    async def whitelist_last_guard(
+        self, event: AstrMessageEvent
+    ) -> AsyncGenerator[Any, None]:
+        """低优先级兜底守卫（排在所有插件 handler 之后执行）。
+
+        保证白名单内的第三方插件指令已先正常执行；若消息仍处于白名单拦截范围或命中黑名单拦截，
+        则静默阻断 AstrBot 默认 LLM 及后续未放行路径，让专用群保持纯净。
+        """
+        admin_bypass = bool(self.config.get("admin_bypass", True))
+        protect_builtin = bool(self.config.get("protect_builtin_commands", True))
+        if not self.engine.should_silently_block(
+            event,
+            block_llm_when_blocked=bool(
+                self.config.get("block_llm_when_blocked", False)
+            ),
+            admin_bypass=admin_bypass,
+            protect_builtin_commands=protect_builtin,
+        ):
+            return
+
+        # 若白名单内的插件/处理器已经产出了待发送回复但尚未发出，只阻止默认 LLM、让回复正常发出
+        res = event.get_result()
+        if (res is not None and getattr(res, "chain", None)) or getattr(
+            event, "_has_send_oper", False
+        ):
+            event.should_call_llm(True)
+            return
+
+        event.should_call_llm(True)
+        event.stop_event()
+        if False:
+            yield None
 
     @staticmethod
     def _is_gate_admin_text(text: str) -> bool:
@@ -538,13 +583,13 @@ async def gate_help(self: PaperGate, event: AstrMessageEvent):
         "管理员常用命令（目标参数省略时默认当前群；传 global 表示全局；传完整 UMO 或 umo:... 表示精确会话）：\n"
         "  /gate list [群号] —— 查看当前或指定作用域规则\n"
         "  /gate mode <blacklist|whitelist> [群号/global/UMO] —— 设置黑白名单模式\n"
-        "  /gate allow <插件或模块名> [群号] —— 启用插件/附属模块\n"
-        "  /gate deny <插件或模块名> [群号] —— 禁用插件/附属模块（支持 group_context）\n"
+        "  /gate allow <插件/模块/brain> [群号] —— 启用插件/模块/大脑\n"
+        "  /gate deny <插件/模块/brain> [群号] —— 禁用插件/模块/大脑（whitelist 群只放名单内的）\n"
         "  /gate reset [群号/global] —— 重置指定群或全局规则\n"
         "  /gate user <deny|allow> <QQ或用户ID> [群号/global] —— 设置用户黑名单\n"
         "  /gate modules —— 查看附属模块列表与加载失败信息\n"
         "  /gate load|unload|reload [模块名] —— 管理附属模块（reload 不带参数重载全部）\n"
-        "  /gate brain <on|off> —— 开关自研大脑对话接管\n"
+        "  /gate brain <on|off> [群号] —— 开关全局或单群大脑（白名单群需 /gate allow brain 才会回话）\n"
         "  /gate memory <stats|clear_short|reflect> —— 管理记忆库"
     )
     yield event.plain_result(text)
