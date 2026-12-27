@@ -24,6 +24,7 @@ from typing import Any
 from astrbot.core.agent.mcp_client import MCPTool
 from astrbot.core.agent.tool import ToolSet
 from astrbot.core.pipeline.scheduler import PipelineScheduler
+from astrbot.core.pipeline.waking_check.stage import WakingCheckStage
 from astrbot.core.provider.func_tool_manager import FunctionToolManager
 from astrbot.core.star.star_handler import star_handlers_registry
 from astrbot.core.utils.session_waiter import USER_SESSIONS, SessionWaiter
@@ -58,6 +59,7 @@ _GET_HANDLERS_HAD_INSTANCE_ATTR = False
 _ORIG_AGENT_FILTER_TOOLS: Any = None
 _ORIG_GET_FULL_TOOL_SET: Any = None
 _ORIG_SESSION_TRIGGER: Any = None
+_ORIG_WAKING_PROCESS: Any = None
 
 
 def _unwrap_original(fn: Any) -> Any:
@@ -201,6 +203,7 @@ def install_guards(
     global _PATCHED, _ENGINE, _FLAGS_GETTER
     global _ORIG_EXECUTE, _ORIG_GET_HANDLERS, _GET_HANDLERS_HAD_INSTANCE_ATTR
     global _ORIG_AGENT_FILTER_TOOLS, _ORIG_GET_FULL_TOOL_SET, _ORIG_SESSION_TRIGGER
+    global _ORIG_WAKING_PROCESS
 
     _ENGINE = engine
     _FLAGS_GETTER = flags_getter
@@ -333,6 +336,32 @@ def install_guards(
 
     SessionWaiter.trigger = _mark_wrapper(classmethod(_wrapped_trigger), orig_trigger)  # type: ignore[assignment]
 
+    # 6) WakingCheckStage.process：默认全群静默群在管道最前阶段直接终止
+    # 避免 event_message_type(ALL) 令 WakingCheckStage 误判 is_wake=True 后，
+    # 刷屏群消息继续进入 RateLimitStage 触发限流 sleep 并占用调度队列。
+    orig_waking = _unwrap_original(WakingCheckStage.process)
+    _ORIG_WAKING_PROCESS = orig_waking
+
+    async def _wrapped_waking_process(self: Any, event: Any) -> Any:
+        if (
+            _guard_enabled()
+            and _ENGINE is not None
+            and _ENGINE.is_implicit_silent(event)
+        ):
+            raw_text = str(getattr(event, "message_str", "") or "").strip()
+            first_token = (
+                raw_text.split()[0].split("@", 1)[0].lower() if raw_text else ""
+            )
+            if first_token != "gate":
+                event.should_call_llm(True)
+                event.stop_event()
+                return None
+        return await orig_waking(self, event)
+
+    WakingCheckStage.process = _mark_wrapper(  # type: ignore[method-assign]
+        _wrapped_waking_process, orig_waking
+    )
+
     _PATCHED = True
     logger.info("Paper Gate 第三方拦截包装已安装")
 
@@ -363,6 +392,9 @@ def uninstall_guards() -> None:
     if _ORIG_SESSION_TRIGGER is not None:
         # 还原原始 descriptor 对象（__dict__ 中 is 相等）
         setattr(SessionWaiter, "trigger", _ORIG_SESSION_TRIGGER)
+
+    if _ORIG_WAKING_PROCESS is not None:
+        WakingCheckStage.process = _ORIG_WAKING_PROCESS  # type: ignore[method-assign]
 
     _PATCHED = False
     _ENGINE = None
