@@ -272,21 +272,26 @@ class BrainService:
         # 群聊中明确标注当前说话人身份，让模型分清谁在说话、认出白纸姐姐本人
         is_group = not bool(getattr(event, "is_private_chat", lambda: True)())
         is_air_prompt = str(prompt or "").startswith("【群聊读空气")
-        if is_group and raw_prompt and not is_air_prompt and extra_system_prompt == "":
-            sender_name = (
-                str(getattr(event, "get_sender_name", lambda: "")() or "").strip()
-                or "群友"
-            )
+        if raw_prompt and not is_air_prompt and extra_system_prompt == "":
             sender_id = str(getattr(event, "get_sender_id", lambda: "")() or "").strip()
             platform = str(
                 getattr(event, "get_platform_name", lambda: "")() or ""
             ).strip()
-            is_master = (sender_id and sender_id in ("1000000001", "1000000002")) or (
+            is_master = (sender_id in ("1000000001", "1000000002")) or (
                 f"{platform}:{sender_id}"
                 in ("qq:1000000001", "aiocqhttp:1000000001", "telegram:1000000002")
             )
-            role_tag = "白纸姐姐本人" if is_master else f"{sender_name}"
-            user_prompt = f"[当前说话者：{role_tag}，ID {sender_id}] {raw_prompt}"
+            if is_master:
+                user_prompt = f"[当前说话者：白纸姐姐本人，ID {sender_id}] {raw_prompt}"
+            else:
+                fallback_label = "群友" if is_group else "私聊朋友"
+                sender_name = (
+                    str(getattr(event, "get_sender_name", lambda: "")() or "").strip()
+                    or fallback_label
+                )
+                user_prompt = (
+                    f"[当前说话者：{sender_name}，ID {sender_id}] {raw_prompt}"
+                )
         else:
             user_prompt = raw_prompt
         max_chars = int(self._brain_cfg().get("max_context_chars", 8000))
