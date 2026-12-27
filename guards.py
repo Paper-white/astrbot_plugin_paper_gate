@@ -373,7 +373,22 @@ def install_guards(
             first_token = (
                 raw_text.split()[0].split("@", 1)[0].lower() if raw_text else ""
             )
-            if first_token != "gate" and not raw_text.startswith("咕咕闭嘴"):
+            msg_obj = getattr(event, "message_obj", None)
+            raw_msg = getattr(msg_obj, "raw_message", None)
+            has_file = (
+                isinstance(raw_msg, dict)
+                and raw_msg.get("notice_type") == "group_upload"
+            )
+            if not has_file:
+                comps = getattr(msg_obj, "message", None)
+                has_file = isinstance(comps, list) and any(
+                    type(c).__name__ == "File" for c in comps
+                )
+            if (
+                first_token != "gate"
+                and not raw_text.startswith("咕咕闭嘴")
+                and not has_file
+            ):
                 event.should_call_llm(True)
                 event.stop_event()
                 return None

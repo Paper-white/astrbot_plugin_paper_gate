@@ -33,7 +33,7 @@
 - `brain_api.py`：供外部自研 Star 插件获取大脑服务的公开入口 `get_brain_service()`。
 - `web_api.py`：REST Web API 处理类 `GateWebAPI`。
 - `views/dashboard/`：WebUI 可视化面板（AstrBot 4.30 `views` 规范：`index.html` + `style.css` + `app.js`）。
-- `modules/`：附属模块目录（`echo_demo.py` 示例、`air_reader.py` 读空气）。
+- `modules/`：附属模块目录（`echo_demo.py` 示例、`air_reader.py` 读空气、`csl_log.py` CSL 皮肤日志解析）。
 - `tests/`：自动化测试套件。
 
 ## 三、`/gate` 管理指令（管理员指令均需框架管理员身份）
@@ -126,14 +126,23 @@
 ## 五、读空气模块 `air_reader` 使用指南
 
 - 前提：先开启自研大脑（`/gate brain on`）并配置好对话模型。
-- **默认安全行为**：模块加载后只记录群聊缓冲，**不会在群里主动说话**（因为 `allowed_groups` 默认为空）。
-- **开启某个群的读空气**：在目标群以管理员身份发送 `/air_on`（对应别名也可直接用 `/gate allow air_reader` 管理门禁放行，但插话白名单由 `/air_on` 控制）。关闭用 `/air_off`。查看状态用 `/air_status`（任何人可看）。
+- **默认安全行为**：模块加载后只记录群聊缓冲，**不会在群里主动说话**（`allowed_groups` 默认为空，且未建桶默认全群静默群一律不插话）。「咕咕闭嘴」禁言期内也会跳过模型判定、不消耗 token。
+- **开启某个群的读空气**：在目标群以管理员身份发送 `/air_on`（会**同时**开启门禁的 `air_reader` 模块开关并加入插话白名单 `allowed_groups`），关闭用 `/air_off`（同时关闭两者）。如果已经在 WebUI 面板给某群建桶并打开了「读空气」模块开关，无需再把群号加进 `allowed_groups` 即可插话；一旦门禁关闭该群的 `air_reader` 模块，任何配置都不会触发插话或后台判定。查看状态用 `/air_status`（展示门禁开关、白名单、综合插话状态、小时配额与冷却剩余）。
 - 可以在 `data/plugin_data/paper_gate/modules/air_reader/module_config.json` 中调整参数（修改后在 WebUI 或群内用 `/gate reload air_reader` 热重载模块生效）：
   - `quiet_seconds`（默认 6）：群聊静默多少秒后再做判定（避免每条消息都调模型）。
   - `max_batch_size`（默认 12）：最多攒多少条新消息就触发一次判定。
   - `min_reply_interval`（默认 60）：同一群两次 Bot 插话的最小间隔秒数。
   - `max_replies_per_hour`（默认 15）：每群每小时最大插话次数。
   - `allowed_groups`：允许插话的群号列表，也可设为 `["*"]` 对所有群开启（请谨慎）。
+
+### CSL 皮肤日志解析模块 `csl_log`
+
+解析 Minecraft CustomSkinLoader 日志，输出 CSL/游戏版本、生成时间、主玩家与皮肤/披风来源、加载站点列表，以及 1.7.10 纤细模型强制默认、皮肤与披风来源不一致、CLFCSL 兼容层版本搭配、日志过旧等提示。
+
+- **门禁放行**：需先在目标作用域放行 `csl_log` 模块（如 WebUI 面板打开该模块开关，或 `/gate allow csl_log [群号]`）。隐式静默群中的日志文件/群文件上传消息会被放行进入总路由，未放行 `csl_log` 时仍由兜底守卫静默拦截。
+- **手动指令**：`/csl` 或别名 `/皮肤日志`（无需管理员权限）。可直接在带日志文件的消息中使用，或「回复」一条带日志文件的消息后发送 `/csl`；没有检测到文件时会提示发送方式。手动指令不限制文件名匹配规则。
+- **自动解析**：默认 `auto_analyze=true`，收到匹配 `filename_pattern`（默认 `CustomSkinLoader.*\.log$`，忽略大小写，兼容 `CustomSkinLoader (1).log`）的群文件上传通知或文件消息段时自动解析；若内容并非 CSL 日志则静默跳过不刷屏。设为 `false` 可关闭自动解析、仅保留手动指令。
+- **配置**：位于 `data/plugin_data/paper_gate/modules/csl_log/module_config.json`（修改后执行 `/gate reload csl_log` 生效）：`filename_pattern`（文件名正则）、`max_size_mb`（最大下载大小 MB，默认 2，超限拒绝下载并建议清理旧日志重生成）、`show_loadlist`（是否展示加载站点列表）、`max_listed_sites`（站点最多展示数，默认 15）、`stale_days`（日志过旧阈值天数，默认 3）、`auto_analyze`（自动监听开关）。
 
 ## 六、附属模块开发指南
 
@@ -231,12 +240,12 @@ if brain is not None:
 | POST | `/paper_gate/rules/update` | 更新规则，body `{"action": "set_mode"\|"set_plugin"\|"reset_scope"\|"user_blacklist"\|"brain_scope"\|"gadmin"\|"set_global_brain"\|"set_default_policy"\|"set_group_capability"\|"set_scope_item", ...}` |
 | POST | `/paper_gate/modules/control` | 模块控制，body `{"action": "load"\|"unload"\|"reload"\|"load_all", "module": "名称"}` |
 | GET | `/paper_gate/memory` | 查询长期记忆列表（query `scope`/`limit`）与指定 `umo` 的短期历史 |
-| POST | `/paper_gate/memory/update` | 记忆操作，body `{"action": "add"\|"delete"\|"clear_short"\|"reflect", ...}` |
+| POST | `/paper_gate/memory/update` | 记忆操作，body `{"action": "add"\|"delete"\|"clear_short"\|"reflect"\|"organize", ...}` |
 | GET | `/paper_gate/memory/scopes` | 获取长期记忆去重 scope 列表与短期历史 UMO 列表 |
 | POST | `/paper_gate/gate/config` | 更新门禁 5 个全局开关，body `{"flags": {"admin_bypass": true, ...}}` |
 | GET / POST | `/paper_gate/persona` | 读取或保存人设文件（POST body `{"content": "..."}`，自动备份 `.bak` 并防路径穿越） |
-| GET | `/paper_gate/air_reader` | 获取读空气配置与当前运行群缓冲状态 |
-| POST | `/paper_gate/air_reader/update` | 读空气控制，`action` 为 `set_group`（`group_id` + `enabled`）或 `save_config`（`config`） |
+| GET | `/paper_gate/air_reader` | 获取读空气配置、群缓冲状态及增强群状态 `group_states` / 策略说明 `policy_note` |
+| POST | `/paper_gate/air_reader/update` | 读空气控制，`action` 为 `set_group`（`group_id` + `enabled`）、`toggle_group`（门禁+白名单联动开关）或 `save_config`（`config`） |
 
 **响应信封：**
 - 成功（HTTP 200）：`{"status": "ok", "data": ..., "message": "..."}`
@@ -250,6 +259,15 @@ if brain is not None:
 - `set_scope_item`（单项开关，推荐）：body `{"action": "set_scope_item", "scope_type": "group"|"umo", "scope_id": "123456", "item": "brain"|"echo_demo"|"air_reader"|"<第三方插件名>", "enabled": true|false}`。目标桶不存在时自动建白名单桶；若原本是黑名单桶则先等价迁移为白名单（把当前放行的候选模块/第三方插件/brain 写入新白名单，原本被禁的保持禁止）再加减 `item`。`item="brain"` 时同步更新 `brain_disabled_scopes`。禁止传 `"*"` 通配符。
 - `set_group_capability`（兼容旧调用）：body `{"action": "set_group_capability", "group_id": "123456", "capability": "<模块/插件名或 brain>", "enabled": true|false}`，内部走同一 `set_scope_item` 逻辑。
 - `set_default_policy`：body `{"action": "set_default_policy", "default_group_mode": "silent"|"normal", "private_default_brain": true|false}`（两参数至少传一个），返回最新完整规则文档（`engine.to_dict()`）。
+
+**长期记忆整理（去重与冲突合并）与读空气开关联动：**
+
+- **记忆整理 `memory/update` `action="organize"`**：body 可选 `scope_key`（字符串或 `null`，默认全部 scope；**只在同一 `scope_key` 内合并，绝不跨 scope 合并**）、`similarity_threshold`（0.5~1.0 浮点数，默认 `0.86`）、`dry_run`（布尔，默认 `false`，`true` 时只返回预览报告不改动数据）、`use_llm`（布尔，默认 `true`）。
+  - 第一阶段为本地高相似去重（有 Embedding 时用向量余弦相似度，无向量时降级归一化相等 + 编辑距离/Jaccard 重合度），优先保留 `importance` 高、`created_at` 新的条目并吸收更完整的代表文本。
+  - 第二阶段在配置了可用对话模型且 `use_llm=true` 时按每批最多 30 条调用 LLM 做语义去重与矛盾消解（60s 超时保护；JSON 损坏、超时或无 Provider 时安全跳过，保留本地去重结果）。
+  - 全部计算成功后一次性重建向量索引并原子落盘，Web API 侧加 `asyncio.Lock` 防并发重复整理。返回 `{dry_run, before_count, after_count, removed_count, merged_groups, llm_used, llm_skipped_reason}`。
+- **读空气开关联动 `air_reader/update` `action="toggle_group"`**：body `{"action": "toggle_group", "group_id": "123", "enabled": true}`（`enabled` 非 bool 或 `group_id` 为空返回 400）。同时更新门禁群桶 `air_reader` 名单项（脱离隐式静默并 `save_rules()` 持久化）与读空气模块 `allowed_groups`（`rt.set_group_air_enabled` + 模块配置文件落盘），返回最新 `_air_reader_payload()`，message 为 `"读空气开关已更新"`。
+- **`GET /paper_gate/air_reader` 新增字段**：保留原 `config`（7 个键）与 `groups`，新增 `policy_note`（说明「已建门禁桶的群以门禁模块开关为准，未建桶群受 `allowed_groups` 约束」）与 `group_states`（优先调 `rt.get_group_dashboard_info(gid)` 获取 `air_enabled`、`module_allowed`、`cooldown_remaining`、`replies_this_hour` 等状态，运行时无该方法时自动 fallback 组装）。原 `set_group` / `save_config` 保持兼容。
 
 **PowerShell 调用示例（带登录 JWT）：**
 
