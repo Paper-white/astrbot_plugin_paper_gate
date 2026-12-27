@@ -221,8 +221,89 @@ class GateEngine:
             "user_blacklist_group": user_blacklist_group,
             "protected_plugins": protected,
             "brain_disabled_scopes": brain_disabled_groups,
+            "group_admins": self._normalize_group_admins(rules_doc.get("group_admins")),
         }
         self._state = new_state
+
+    @staticmethod
+    def _normalize_group_admins(raw: Any) -> dict[str, list[str]]:
+        """规范化群管理员映射 {group_id: [user_id, ...]}。"""
+        result: dict[str, list[str]] = {}
+        if not isinstance(raw, dict):
+            return result
+        for gid, users in raw.items():
+            sg = str(gid or "").strip()
+            if not sg or not isinstance(users, list):
+                continue
+            cleaned: list[str] = []
+            for u in users:
+                su = str(u or "").strip()
+                if su and su not in cleaned:
+                    cleaned.append(su)
+            if cleaned:
+                result[sg] = cleaned
+        return result
+
+    def is_group_admin(self, event: Any, group_id: Any = None) -> bool:
+        """判断发送者是否为指定群（默认当前群）的群管理员（L0.5 级）。
+
+        支持名单里写纯用户 ID 或带平台前缀（platform:user_id）的格式。
+        """
+        if event.is_private_chat():
+            return False
+        gid = (
+            str(group_id).strip()
+            if group_id is not None
+            else str(event.get_group_id() or "").strip()
+        )
+        if not gid:
+            return False
+        admins = self._state.get("group_admins", {}).get(gid, [])
+        uid = str(event.get_sender_id() or "").strip()
+        platform = str(event.get_platform_name() or "").strip()
+        candidates = {uid} if uid else set()
+        if uid and platform:
+            candidates.add(f"{platform}:{uid}")
+        return bool(candidates.intersection(admins))
+
+    def is_globally_disabled(
+        self, plugin_name: str, *, protect_builtin_commands: bool = True
+    ) -> bool:
+        """判断某插件/模块是否在「全局规则」中处于禁用状态（用于限制群管理员越权开启）。
+
+        注意：此处只看全局规则本身（不受管理员豁免或 protected_plugins 干扰，
+        但 builtin_commands 若被保护则视为全局可用）。黑白名单里的 '*' 通配同样生效。
+        """
+        name = normalize_plugin_name(plugin_name)
+        if not name or name == PLUGIN_NAME:
+            return False
+        if name == BUILTIN_COMMANDS_NAME and protect_builtin_commands:
+            return False
+        gr = self._state["global_rule"]
+        matched = name in gr["plugins"] or "*" in gr["plugins"]
+        return (not matched) if gr["mode"] == "whitelist" else matched
+
+    def set_group_admin(
+        self, group_id: str | int, user_id: str | int, enabled: bool
+    ) -> None:
+        """添加或移除指定群的分群管理员。"""
+        gid = _normalize_id(group_id, "群号")
+        uid = _normalize_id(user_id, "用户 ID")
+        ga: dict[str, list[str]] = self._state.setdefault("group_admins", {})
+        users = ga.get(gid, [])
+        if enabled and uid not in users:
+            users.append(uid)
+        elif not enabled and uid in users:
+            users.remove(uid)
+        if users:
+            ga[gid] = users
+        else:
+            ga.pop(gid, None)
+
+    def list_group_admins(self, group_id: str | int) -> list[str]:
+        """返回指定群的群管理员 ID 列表。"""
+        gid = str(group_id).strip()
+        return list(self._state.get("group_admins", {}).get(gid, []))
 
     def to_dict(self) -> dict[str, Any]:
         """返回当前完整规则文档的深拷贝（用于持久化和 Web API 返回）。"""

@@ -22,7 +22,7 @@ from astrbot.core.provider.entities import ProviderRequest
 
 from . import brain_api
 from .brain import BrainService
-from .gate_engine import PLUGIN_NAME, GateEngine
+from .gate_engine import PLUGIN_NAME, GateEngine, normalize_plugin_name
 from .guards import install_guards, uninstall_guards
 from .module_loader import ModuleLoader
 from .sdk import CONTINUE, STOP
@@ -537,7 +537,75 @@ class PaperGate(Star):
     # /gate 子命令统一辅助方法（方便单测直接绑定 self 调用）
     # ------------------------------------------------------------------
     def _admin_check(self, event: Any) -> bool:
+        """L1 框架管理员检查。"""
         return bool(event.is_admin())
+
+    def _group_admin_scope_check(
+        self,
+        event: Any,
+        group_id_arg: Any,
+        *,
+        allow_global: bool = False,
+        allowed_scopes: tuple[str, ...] = ("group",),
+    ) -> tuple[bool, str | None, str | None, str]:
+        """校验 L1 或本群 L0.5 群管理员能否操作目标作用域。
+
+        Returns:
+            (是否允许, scope_type, scope_id, 错误说明)。允许时后两元组有效。
+        """
+        if event.is_private_chat() and not event.is_admin():
+            return False, None, None, "❌ 群管理员仅能在对应群的群聊中执行管理操作"
+
+        gid_arg = _s(group_id_arg)
+        is_l1 = event.is_admin()
+
+        # 群管理员绝对禁止任何 global / umo / 其他群的修改请求
+        if not is_l1:
+            if gid_arg and (
+                gid_arg.lower() == "global"
+                or gid_arg.lower().startswith("umo:")
+                or gid_arg.count(":") >= 2
+            ):
+                return (
+                    False,
+                    None,
+                    None,
+                    "❌ 群管理员不能修改全局规则或 UMO 规则，只能管理本群",
+                )
+            current_gid = _s(event.get_group_id())
+            if not current_gid:
+                return False, None, None, "❌ 无法获取当前群号"
+            if gid_arg and gid_arg != current_gid:
+                return False, None, None, "❌ 群管理员只能管理本群，不能修改其他群规则"
+            if not self.engine.is_group_admin(event, current_gid):
+                return False, None, None, "❌ 只有框架管理员或本群管理员可以执行此操作"
+            return True, "group", current_gid, ""
+
+        st, sid, _ = self._resolve_target_scope(event, gid_arg)
+        if st not in allowed_scopes and not allow_global:
+            return False, None, None, "❌ 当前命令不允许操作该作用域"
+        return True, st, sid, ""
+
+    def _plugin_rule_op_check(
+        self, event: Any, plugin_name: str, st: str, sid: str | None, allowed: bool
+    ) -> str | None:
+        """返回非 None 字符串表示拒绝原因；None 表示允许。"""
+        resolved = self.loader.resolve_module_target(plugin_name)
+        if event.is_admin():
+            return None  # L1 全局管理员不受全局禁用限制（但自身硬保护仍由引擎拦截）
+        # L0.5 群管理员只允许操作当前群 group 规则
+        if st != "group" or not sid or not self.engine.is_group_admin(event, sid):
+            return "❌ 群管理员只能修改本群的插件启用状态"
+        protect_builtin = bool(self.config.get("protect_builtin_commands", True))
+        # 检查「全局禁用」：若全局规则禁用该插件，群管理员不可将其在本群启用
+        if allowed and self.engine.is_globally_disabled(
+            resolved, protect_builtin_commands=protect_builtin
+        ):
+            return f"❌ 插件 `{resolved}` 已被全局禁用，群管理员无权在本群启用它（可联系全局管理员调整）"
+        # 保护名单内的插件也不允许群管理员尝试禁用（防绕过框架保护语义）
+        if not allowed and normalize_plugin_name(resolved) in ("paper_gate",):
+            return "❌ 门禁自身不可禁用"
+        return None
 
     async def _save_and_lock(self, mutate: Any) -> None:
         async with self._rule_lock:
@@ -590,7 +658,9 @@ async def gate_help(self: PaperGate, event: AstrMessageEvent):
         "  /gate modules —— 查看附属模块列表与加载失败信息\n"
         "  /gate load|unload|reload [模块名] —— 管理附属模块（reload 不带参数重载全部）\n"
         "  /gate brain <on|off> [群号] —— 开关全局或单群大脑（白名单群需 /gate allow brain 才会回话）\n"
-        "  /gate memory <stats|clear_short|reflect> —— 管理记忆库"
+        "  /gate memory <stats|clear_short|reflect> —— 管理记忆库\n"
+        "  /gate gadmin <add|del|list> [用户ID] [群号] —— 设置/查询群管理员（仅 L1 可操作）\n"
+        "提示：被设为群管理员(L0.5)的成员可在本群用 /gate allow /deny /mode /list 管理本群插件，不能开启全局禁用的插件。"
     )
     yield event.plain_result(text)
     event.stop_event()
@@ -617,11 +687,23 @@ async def gate_sid(self: PaperGate, event: AstrMessageEvent):
 
 @GateGroup.command("list", desc="查看门禁规则")
 async def gate_list(self: PaperGate, event: AstrMessageEvent, group_id: str = ""):
-    if not self._admin_check(event):
-        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+    # L1 可查任意作用域；L0.5 只能查本群
+    if not event.is_admin():
+        if event.is_private_chat() or not self.engine.is_group_admin(event):
+            yield event.plain_result(
+                "❌ 只有框架管理员或本群管理员可以查看完整门禁规则"
+            )
+            event.stop_event()
+            return
+    ok, st, sid, err = self._group_admin_scope_check(event, group_id)
+    if not ok:
+        yield event.plain_result(err)
         event.stop_event()
         return
-    st, sid, desc_label = self._resolve_target_scope(event, group_id)
+    assert st is not None
+    desc_label = (
+        "全局" if st == "global" else f"群({sid})" if st == "group" else f"会话({sid})"
+    )
     doc = self.engine.to_dict()
     if st == "global":
         rule = doc["global_rule"]
@@ -649,14 +731,10 @@ async def gate_list(self: PaperGate, event: AstrMessageEvent, group_id: str = ""
     event.stop_event()
 
 
-@GateGroup.command("mode", desc="设置黑白名单模式")
+@GateGroup.command("mode", desc="设置黑白名单模式（群管理员仅可设本群）")
 async def gate_mode(
     self: PaperGate, event: AstrMessageEvent, mode: str = "", group_id: str = ""
 ):
-    if not self._admin_check(event):
-        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
-        event.stop_event()
-        return
     mode_clean = _s(mode).lower()
     if mode_clean not in ("blacklist", "whitelist"):
         yield event.plain_result(
@@ -664,7 +742,15 @@ async def gate_mode(
         )
         event.stop_event()
         return
-    st, sid, desc_label = self._resolve_target_scope(event, group_id)
+    ok, st, sid, err = self._group_admin_scope_check(event, group_id)
+    if not ok:
+        yield event.plain_result(err)
+        event.stop_event()
+        return
+    assert st is not None
+    desc_label = (
+        "全局" if st == "global" else f"群({sid})" if st == "group" else f"会话({sid})"
+    )
     try:
         async with self._rule_lock:
             self.engine.set_mode(st, sid, mode_clean)
@@ -691,8 +777,16 @@ async def _set_plugin_rule(
     pname = _s(plugin_name)
     if not pname:
         return "⚠️ 请提供插件或附属模块名称"
+    ok, st, sid, err = gate._group_admin_scope_check(event, group_id)
+    if not ok or st is None:
+        return err or "❌ 权限不足"
     resolved = gate.loader.resolve_module_target(pname)
-    st, sid, desc_label = gate._resolve_target_scope(event, group_id)
+    reject = gate._plugin_rule_op_check(event, resolved, st, sid, allowed)
+    if reject:
+        return reject
+    desc_label = (
+        "全局" if st == "global" else f"群({sid})" if st == "group" else f"会话({sid})"
+    )
     try:
         async with gate._rule_lock:
             gate.engine.set_plugin_allowed(st, sid, resolved, allowed)
@@ -703,29 +797,74 @@ async def _set_plugin_rule(
         return f"⚠️ 操作失败：{exc}"
 
 
-@GateGroup.command("allow", desc="在指定作用域启用插件或附属模块")
+@GateGroup.command("allow", desc="启用插件/模块（群管理员可管理本群非全局禁用项）")
 async def gate_allow(
     self: PaperGate, event: AstrMessageEvent, plugin_name: str = "", group_id: str = ""
 ):
-    if not self._admin_check(event):
-        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
-        event.stop_event()
-        return
     msg = await _set_plugin_rule(self, event, plugin_name, group_id, True)
     yield event.plain_result(msg)
     event.stop_event()
 
 
-@GateGroup.command("deny", desc="在指定作用域禁用插件或附属模块")
+@GateGroup.command("deny", desc="禁用插件/模块（群管理员可管理本群）")
 async def gate_deny(
     self: PaperGate, event: AstrMessageEvent, plugin_name: str = "", group_id: str = ""
 ):
-    if not self._admin_check(event):
-        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
-        event.stop_event()
-        return
     msg = await _set_plugin_rule(self, event, plugin_name, group_id, False)
     yield event.plain_result(msg)
+    event.stop_event()
+
+
+@GateGroup.command("gadmin", desc="设置/查询群管理员（仅限 L1 全局管理员）")
+async def gate_gadmin(
+    self: PaperGate,
+    event: AstrMessageEvent,
+    action: str = "",
+    user_id: str = "",
+    group_id: str = "",
+):
+    # 严格只有 L1 能操作 gadmin（群管理员无权任免群管理员）
+    if not event.is_admin():
+        yield event.plain_result("❌ 只有框架管理员（L1）可以任免群管理员")
+        event.stop_event()
+        return
+    act = _s(action).lower()
+    gid_str = _s(group_id) or (
+        _s(event.get_group_id()) if not event.is_private_chat() else ""
+    )
+    if act in ("list", "") or (
+        act and not user_id and act not in ("add", "del", "remove")
+    ):
+        # 支持 /gate gadmin list [群号]
+        gid_q = _s(user_id) if act == "list" and user_id else gid_str
+        if gid_q.lower() == "all":
+            doc = self.engine.to_dict().get("group_admins", {})
+            lines = [f"群 {g}：{', '.join(us)}" for g, us in sorted(doc.items())]
+            msg = "【各群群管理员列表】\n" + ("\n".join(lines) or "（暂无）")
+        elif gid_q:
+            admins = self.engine.list_group_admins(gid_q)
+            msg = f"群({gid_q}) 的群管理员：{', '.join(admins) or '（暂无）'}"
+        else:
+            msg = "用法：/gate gadmin <add|del|list> [用户ID] [群号]"
+        yield event.plain_result(msg)
+        event.stop_event()
+        return
+
+    if act not in ("add", "del", "remove") or not _s(user_id) or not gid_str:
+        yield event.plain_result(
+            "⚠️ 用法：/gate gadmin <add|del> <用户ID> [群号]（在群里执行可省略群号；跨平台用户可加 telegram:123 前缀）"
+        )
+        event.stop_event()
+        return
+    uid = _s(user_id)
+    async with self._rule_lock:
+        self.engine.set_group_admin(gid_str, uid, act == "add")
+        await self.save_rules()
+    word = "设为" if act == "add" else "移除"
+    yield event.plain_result(
+        f"✅ 已将用户 `{uid}` {word} 群({gid_str}) 的群管理员（L0.5）。\n"
+        f"当前该群管理员：{', '.join(self.engine.list_group_admins(gid_str))}"
+    )
     event.stop_event()
 
 
@@ -982,5 +1121,6 @@ PaperGate.cmd_unload = gate_unload  # type: ignore[attr-defined]
 PaperGate.cmd_reload = gate_reload  # type: ignore[attr-defined]
 PaperGate.cmd_brain = gate_brain  # type: ignore[attr-defined]
 PaperGate.cmd_memory = gate_memory  # type: ignore[attr-defined]
+PaperGate.cmd_gadmin = gate_gadmin  # type: ignore[attr-defined]
 
 __all__ = ["GateGroup", "PaperGate", "PLUGIN_NAME"]
