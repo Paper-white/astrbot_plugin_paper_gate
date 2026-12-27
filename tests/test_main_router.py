@@ -92,6 +92,10 @@ def _cfg(brain_on: bool = False) -> dict[str, Any]:
 @pytest.fixture
 def gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _TestableGate:
     monkeypatch.setattr(_TestableGate, "_test_data_dir", tmp_path, raising=False)
+    monkeypatch.setattr(
+        "data.plugins.astrbot_plugin_paper_gate.brain.service.BrainService._resolve_plugin_root",
+        lambda self: tmp_path / "empty_plugin_root",
+    )
     g = _TestableGate(_cfg())
     yield g
 

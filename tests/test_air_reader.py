@@ -153,7 +153,7 @@ class TestAirReader:
         await rt.close()
 
     async def test_silent_reply_not_sent_and_bot_cooldown_recorded(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # 测试 PaperGate 总路由消费合成唤醒队列回调与 [不回] 处理
         from tests.test_main_router import _TestableGate
@@ -194,6 +194,10 @@ class TestAirReader:
 
         from astrbot.core.provider.entities import LLMResponse
 
+        monkeypatch.setattr(
+            "data.plugins.astrbot_plugin_paper_gate.brain.service.BrainService._resolve_plugin_root",
+            lambda self: tmp_path / "empty_plugin_root",
+        )
         gen = g.route_messages(ev)
         req = await anext(gen)
         assert req.prompt == "插话指令"

@@ -22,3 +22,6 @@ pytest-cache-files*
 *.db-shm
 *.db-wal
 .DS_Store
+
+# Secrets / API keys
+secrets/

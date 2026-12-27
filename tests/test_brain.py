@@ -238,8 +238,12 @@ async def _no_embedding() -> None:
 
 class TestBrainServiceAndTools:
     async def test_build_request_and_hook_injection_and_finalize(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        monkeypatch.setattr(
+            "data.plugins.astrbot_plugin_paper_gate.brain.service.BrainService._resolve_plugin_root",
+            lambda self: tmp_path / "empty_plugin_root",
+        )
         master = FakeMaster(_default_cfg())
         brain = BrainService(master, data_dir=tmp_path / "brain")
         master.brain = brain

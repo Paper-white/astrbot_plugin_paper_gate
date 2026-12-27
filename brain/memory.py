@@ -120,7 +120,7 @@ class MemoryStore:
             self._short = {}
             return
         try:
-            raw = json.loads(self._short_path.read_text(encoding="utf-8"))
+            raw = json.loads(self._short_path.read_text(encoding="utf-8-sig"))
             if isinstance(raw, dict):
                 self._short = {
                     str(k): {
@@ -305,7 +305,7 @@ class MemoryStore:
     def _load_long(self) -> None:
         if self._long_path.exists():
             try:
-                raw = json.loads(self._long_path.read_text(encoding="utf-8"))
+                raw = json.loads(self._long_path.read_text(encoding="utf-8-sig"))
                 self._long = raw if isinstance(raw, list) else []
             except (OSError, json.JSONDecodeError) as exc:
                 self.logger.warning("长期记忆元数据损坏，忽略并重建: %s", exc)

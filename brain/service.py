@@ -136,6 +136,51 @@ class BrainService:
                     )
         return default_text
 
+    def _begin_dialogs_path(self) -> Path:
+        """预设语气校准对话文件路径（默认与 persona.md 同目录的 begin_dialogs.json）。"""
+        root = self._resolve_plugin_root()
+        cfg = self._brain_cfg()
+        pf = str(cfg.get("persona_file", "persona/persona.md") or "persona/persona.md")
+        return (root / Path(pf)).resolve().parent / "begin_dialogs.json"
+
+    def _load_begin_dialogs(self) -> list[dict[str, str]]:
+        """读取可选的预设语气校准对话（persona/begin_dialogs.json）。
+
+        格式为 [{"user": "...", "assistant": "..."}, ...]。文件不存在时返回空列表。
+        """
+        path = self._begin_dialogs_path()
+        try:
+            path.relative_to(self._resolve_plugin_root())
+        except ValueError:
+            return []
+        if not path.is_file():
+            return []
+        try:
+            mtime = path.stat().st_mtime
+            cache_key = (str(path), mtime)
+            cached = getattr(self, "_begin_dialogs_cache", None)
+            if cached and cached[0] == cache_key:
+                return [dict(m) for m in cached[1]]
+            import json
+
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(raw, list):
+                return []
+            out: list[dict[str, str]] = []
+            for item in raw:
+                if (
+                    isinstance(item, dict)
+                    and item.get("user")
+                    and item.get("assistant")
+                ):
+                    out.append({"role": "user", "content": str(item["user"])})
+                    out.append({"role": "assistant", "content": str(item["assistant"])})
+            self._begin_dialogs_cache = (cache_key, out)
+            return [dict(m) for m in out]
+        except Exception as exc:
+            self.logger.warning("读取预设语气对话失败: %s", exc)
+            return []
+
     def system_prompt(self, extra: str = "") -> str:
         """组装自研人设提示词（基础人设在前，身份保护规则固定注入，最后追加调用方附加指令）。"""
         base = self._load_base_persona()
@@ -219,13 +264,36 @@ class BrainService:
             准备好的 ProviderRequest（可直接 yield 给管道）。
         """
         umo = str(getattr(event, "unified_msg_origin", "") or "")
-        user_prompt = (
+        raw_prompt = (
             prompt
             if prompt is not None
             else str(getattr(event, "message_str", "") or "")
         )
+        # 群聊中明确标注当前说话人身份，让模型分清谁在说话、认出白纸姐姐本人
+        is_group = not bool(getattr(event, "is_private_chat", lambda: True)())
+        is_air_prompt = str(prompt or "").startswith("【群聊读空气")
+        if is_group and raw_prompt and not is_air_prompt and extra_system_prompt == "":
+            sender_name = (
+                str(getattr(event, "get_sender_name", lambda: "")() or "").strip()
+                or "群友"
+            )
+            sender_id = str(getattr(event, "get_sender_id", lambda: "")() or "").strip()
+            platform = str(
+                getattr(event, "get_platform_name", lambda: "")() or ""
+            ).strip()
+            is_master = (sender_id and sender_id in ("1000000001", "1000000002")) or (
+                f"{platform}:{sender_id}"
+                in ("qq:1000000001", "aiocqhttp:1000000001", "telegram:1000000002")
+            )
+            role_tag = "白纸姐姐本人" if is_master else f"{sender_name}"
+            user_prompt = f"[当前说话者：{role_tag}，ID {sender_id}] {raw_prompt}"
+        else:
+            user_prompt = raw_prompt
         max_chars = int(self._brain_cfg().get("max_context_chars", 8000))
-        contexts = self.memory.get_short_contexts(umo, max_chars=max_chars)
+        # 语气校准预设对话放在真实短期历史之前（不计入历史轮数，模型仅模仿口吻与分寸）
+        contexts = self._load_begin_dialogs() + self.memory.get_short_contexts(
+            umo, max_chars=max_chars
+        )
 
         turn_id = uuid.uuid4().hex
         if len(self._pending_turns) > 200:
