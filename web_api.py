@@ -130,28 +130,31 @@ class GateWebAPI:
                 and group_id not in state.get("group_rules", {})
                 and state.get("default_group_mode") == "silent"
             )
-            explicit_caps = state.get("group_capabilities", {}).get(group_id)
-            if explicit_caps is not None:
-                capabilities = {
-                    "brain": bool(explicit_caps.get("brain", False)),
-                    "plugins": bool(explicit_caps.get("plugins", False)),
-                }
-            else:
-                brain_allowed = engine.is_brain_allowed_by_rule(
-                    sim_event, admin_bypass=False
-                ) and engine.is_brain_enabled_for(
-                    sim_event, bool(brain_cfg.get("enable", False))
-                )
-                capabilities = {
-                    "brain": bool(brain_allowed),
-                    "plugins": engine.is_plugin_allowed(
-                        sim_event,
-                        "__capability_probe_third_party__",
-                        admin_bypass=False,
-                    ),
-                }
-
+            brain_allowed = engine.is_brain_allowed_by_rule(
+                sim_event, admin_bypass=False
+            ) and engine.is_brain_enabled_for(
+                sim_event, bool(brain_cfg.get("enable", False))
+            )
             loader = self.gate.loader
+            modules_info = loader.list_modules_info()
+            for mod_info in modules_info:
+                mod_info["allowed"] = engine.is_plugin_allowed(
+                    sim_event, str(mod_info.get("name") or ""), admin_bypass=False
+                )
+            plugins_cap = (
+                all(bool(m["allowed"]) for m in modules_info)
+                if modules_info
+                else engine.is_plugin_allowed(
+                    sim_event,
+                    "__capability_probe_third_party__",
+                    admin_bypass=False,
+                )
+            )
+            capabilities = {
+                "brain": bool(brain_allowed),
+                "plugins": bool(plugins_cap),
+            }
+
             known_groups = engine_doc.get("known_groups", {})
             group_names: dict[str, str] = {}
             fetcher = getattr(self.gate, "fetch_group_names", None)
@@ -211,9 +214,11 @@ class GateWebAPI:
                         "group_id": group_id,
                         "umo": umo,
                         "is_implicit_silent": bool(is_implicit_silent),
+                        "brain_allowed": bool(brain_allowed),
+                        "brain_admin_bypass": False,
                         "capabilities": capabilities,
                     },
-                    "modules": loader.list_modules_info(),
+                    "modules": modules_info,
                     "failed_modules": dict(loader.failed_modules),
                     "third_party_plugins": third_party,
                     "brain_disabled_scopes": list(
@@ -330,21 +335,76 @@ class GateWebAPI:
                         default_group_mode=dgm,
                         private_default_brain=pdb,
                     )
-                elif action == "set_group_capability":
-                    gid = body.get("group_id")
-                    if (
-                        gid is None
-                        or isinstance(gid, bool)
-                        or not isinstance(gid, (str, int))
-                        or not str(gid).strip()
+                elif action in ("set_scope_item", "set_group_capability"):
+                    scope_type = body.get("scope_type", "group")
+                    if not isinstance(scope_type, str) or scope_type not in (
+                        "group",
+                        "umo",
+                        "global",
                     ):
-                        return self._bad("group_id 必须为非空字符串或数字")
-                    capability = body.get("capability")
-                    if capability not in ("brain", "plugins"):
-                        return self._bad("capability 必须为 brain 或 plugins")
+                        return self._bad("scope_type 必须为 group、umo 或 global")
+                    raw_sid = body.get("scope_id")
+                    if raw_sid is None:
+                        raw_sid = body.get("group_id")
+                    if scope_type != "global" and (
+                        raw_sid is None
+                        or isinstance(raw_sid, bool)
+                        or not isinstance(raw_sid, (str, int))
+                        or not str(raw_sid).strip()
+                    ):
+                        return self._bad("scope_id 必须为非空字符串或数字")
+                    item = body.get("item")
+                    if item is None:
+                        item = body.get("capability")
+                    if (
+                        not isinstance(item, str)
+                        or not item.strip()
+                        or item.strip() == "*"
+                    ):
+                        return self._bad("item 必须为非空名称且不能为 '*'")
                     if not self._is_bool(body.get("enabled")):
                         return self._bad("enabled 必须为布尔值 true 或 false")
-                    engine.set_group_capability(gid, capability, body["enabled"])
+                    sid = None if scope_type == "global" else str(raw_sid).strip()
+                    # 迁移黑名单桶时枚举所有候选目标，把当前放行的项保留进白名单
+                    from astrbot.core.star.star import star_registry
+
+                    candidates = ["brain"]
+                    for m_info in self.gate.loader.list_modules_info():
+                        m_name = str(m_info.get("name") or "").strip()
+                        if m_name and m_name not in candidates:
+                            candidates.append(m_name)
+                    for md in star_registry:
+                        tp_name = str(md.name or "").strip().lower()
+                        if tp_name and tp_name not in candidates:
+                            candidates.append(tp_name)
+
+                    enabled_val = body["enabled"]
+                    clean_item = item.strip()
+                    if (
+                        action == "set_group_capability"
+                        and clean_item.lower() == "plugins"
+                    ):
+                        # 旧版 capability="plugins" 兼容：批量切换所有非 brain 候选插件/模块
+                        engine.ensure_whitelist_bucket(scope_type, sid, candidates)
+                        for cand in candidates:
+                            if cand == "brain":
+                                continue
+                            engine.set_scope_item_allowed(
+                                scope_type, sid, cand, enabled_val
+                            )
+                    else:
+                        resolved_item = (
+                            "brain"
+                            if clean_item.lower() == "brain"
+                            else self.gate.loader.resolve_module_target(clean_item)
+                        )
+                        engine.set_scope_item_allowed(
+                            scope_type,
+                            sid,
+                            resolved_item,
+                            enabled_val,
+                            candidates=candidates,
+                        )
                 else:
                     return self._bad(f"不支持的 action: {action!r}")
 

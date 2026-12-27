@@ -28,7 +28,6 @@ DEFAULT_RULES_DOC: dict[str, Any] = {
 _KNOWN_GROUPS_LIMIT = 200
 _VALID_MODES = ("blacklist", "whitelist")
 _VALID_SCOPES = ("global", "group", "umo")
-_VALID_GROUP_CAPABILITIES = ("brain", "plugins")
 
 
 def normalize_plugin_name(raw: Any) -> str:
@@ -507,7 +506,7 @@ class GateEngine:
 
         判定顺序：paper_gate 硬保护 → builtin_commands 开关保护 →
         （隐式静默群跳过 protected_plugins 与管理员豁免）→ protected_plugins /
-        extra_protected → 管理员豁免 → 用户黑名单 → 群快捷能力简档 / 当前作用域黑白名单。
+        extra_protected → 管理员豁免 → 用户黑名单 → 当前作用域黑白名单。
         """
         name = normalize_plugin_name(target_name)
         if not name or name == PLUGIN_NAME:
@@ -531,16 +530,6 @@ class GateEngine:
 
         if self.is_user_blacklisted(event):
             return False
-
-        # 显式配置了群快捷能力简档时，按精确能力开关短路（brain 还受单群关闭名单约束）
-        gid = str(event.get_group_id() or "").strip()
-        caps = state.get("group_capabilities", {}).get(gid)
-        if not event.is_private_chat() and gid and caps is not None:
-            if name == "brain":
-                if not caps.get("brain", False):
-                    return False
-                return self.is_brain_enabled_for(event, True)
-            return bool(caps.get("plugins", False))
 
         _, rule = self.get_effective_rule(event)
         plugins = rule["plugins"]
@@ -680,59 +669,122 @@ class GateEngine:
             elif allowed and name in plugins:
                 plugins.remove(name)
 
+    def _rule_bucket_ref(
+        self, st: str, sid: str | None
+    ) -> tuple[dict[str, dict[str, Any]] | None, dict[str, Any] | None]:
+        """按已校验的作用域返回 (存储桶字典, global_rule 引用)。"""
+        if st == "global":
+            return None, self._state["global_rule"]
+        bucket = (
+            self._state["group_rules"] if st == "group" else self._state["umo_rules"]
+        )
+        return bucket, None
+
+    def ensure_whitelist_bucket(
+        self,
+        scope_type: str,
+        scope_id: str | int | None = None,
+        candidates: Iterable[str] = (),
+    ) -> dict[str, Any]:
+        """确保作用域桶为白名单模式；不存在的桶建空白名单，黑名单桶按候选集等价迁移。
+
+        Args:
+            scope_type: "group" / "umo" / "global"。
+            scope_id: 作用域 ID（global 时忽略）。
+            candidates: 从黑名单迁移为白名单时用于枚举「原本被放行项」的候选名。
+
+        Returns:
+            迁移/确保后的白名单桶深拷贝。
+        """
+        st, sid = self._scope_bucket(scope_type, scope_id)
+        if st == "group" and sid is not None:
+            self._state.get("group_capabilities", {}).pop(sid, None)
+        bucket_map, global_rule = self._rule_bucket_ref(st, sid)
+        if global_rule is not None:
+            rule: dict[str, Any] | None = global_rule
+        else:
+            assert bucket_map is not None and sid is not None
+            rule = bucket_map.get(sid)
+        if rule is None:
+            rule = {"mode": "whitelist", "plugins": []}
+            assert bucket_map is not None and sid is not None
+            bucket_map[sid] = rule
+        elif rule["mode"] == "blacklist":
+            denied = set(rule["plugins"])
+            allowed_list: list[str] = []
+            for cand in candidates:
+                name = normalize_plugin_name(cand)
+                if (
+                    name
+                    and name != "*"
+                    and name not in denied
+                    and "*" not in denied
+                    and name not in allowed_list
+                ):
+                    allowed_list.append(name)
+            rule["mode"] = "whitelist"
+            rule["plugins"] = allowed_list
+        return copy.deepcopy(rule)
+
+    def set_scope_item_allowed(
+        self,
+        scope_type: str,
+        scope_id: str | int | None,
+        item_name: str,
+        enabled: bool,
+        *,
+        candidates: Iterable[str] = (),
+    ) -> dict[str, Any]:
+        """在作用域白名单桶中单独开关一个模块/第三方插件/brain 名单项。
+
+        单一事实源：直接读写作用域黑白名单桶，不再依赖 group_capabilities 短路。
+        item 为 brain 时同步调用 set_brain_enabled_for 维护单群/单会话大脑关闭名单。
+
+        Args:
+            scope_type: "group" / "umo" / "global"。
+            scope_id: 作用域 ID（global 时忽略）。
+            item_name: 目标项名称（非空且不能为 "*" 通配符）。
+            enabled: True 加入白名单放行；False 从白名单移除。
+            candidates: 黑名单桶迁移白名单时枚举已放行项的候选名列表。
+
+        Returns:
+            更新后的白名单桶深拷贝。
+
+        Raises:
+            ValueError: item_name 为空、为 "*" 或 enabled 非布尔值。
+        """
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled 必须为布尔值")
+        raw_item = str(item_name or "").strip()
+        if not raw_item:
+            raise ValueError("item 不能为空")
+        if raw_item == "*":
+            raise ValueError("item 不能为通配符 '*'")
+        name = normalize_plugin_name(raw_item)
+
+        self.ensure_whitelist_bucket(scope_type, scope_id, candidates)
+        st, sid = self._scope_bucket(scope_type, scope_id)
+        bucket_map, global_rule = self._rule_bucket_ref(st, sid)
+        if global_rule is not None:
+            rule = global_rule
+        else:
+            assert bucket_map is not None and sid is not None
+            rule = bucket_map[sid]
+        plugins: list[str] = rule["plugins"]
+        if enabled and name not in plugins:
+            plugins.append(name)
+        elif not enabled and name in plugins:
+            plugins.remove(name)
+
+        if name == "brain" and st != "global":
+            self.set_brain_enabled_for(st, sid, enabled)
+        return copy.deepcopy(rule)
+
     def set_group_capability(
         self, group_id: str | int, capability: str, enabled: bool
     ) -> dict[str, Any]:
-        """按群快捷设置大脑或插件能力开关（自动建桶并同步简档与桶规则）。
-
-        Args:
-            group_id: 群号（字符串或整数）。
-            capability: "brain" 或 "plugins"。
-            enabled: 是否开启该能力。
-
-        Returns:
-            该群更新后的规则桶深拷贝。
-
-        Raises:
-            ValueError: 群号为空、capability 非 brain/plugins 或 enabled 非布尔值。
-        """
-        gid = _normalize_id(group_id, "群号")
-        if capability not in _VALID_GROUP_CAPABILITIES:
-            raise ValueError(
-                f"capability 必须为 brain 或 plugins，收到: {capability!r}"
-            )
-        if not isinstance(enabled, bool):
-            raise ValueError("enabled 必须为布尔值")
-
-        state = self._state
-        bucket = state["group_rules"].get(gid)
-        if bucket is None:
-            # 建桶即脱离隐式默认静默；随后按精确能力状态收紧
-            bucket = {"mode": "blacklist", "plugins": []}
-            state["group_rules"][gid] = bucket
-
-        caps = state.setdefault("group_capabilities", {}).get(gid)
-        if caps is None:
-            # 新建桶或首次切换为快捷能力模式时默认两项都关，确保「开 brain 就只开大脑」
-            caps = {"brain": False, "plugins": False}
-            state["group_capabilities"][gid] = caps
-        caps[capability] = enabled
-
-        # 把目标能力同步到黑白名单桶，让面板桶视图与实际判定一致
-        target_mode = "whitelist"
-        plugins: list[str] = []
-        if caps["brain"]:
-            plugins.append("brain")
-        if caps["plugins"]:
-            plugins.append("*")
-        bucket["mode"] = target_mode
-        bucket["plugins"] = plugins
-
-        # 大脑开启时确保不在 brain_disabled_scopes 中
-        if capability == "brain":
-            self.set_brain_enabled_for("group", gid, enabled)
-
-        return copy.deepcopy(bucket)
+        """兼容旧调用：按群开关单个名单项（等价于 set_scope_item_allowed('group', ...)）。"""
+        return self.set_scope_item_allowed("group", group_id, capability, enabled)
 
     @staticmethod
     def _bucket_allows_third_party(rule: dict[str, Any]) -> bool:
