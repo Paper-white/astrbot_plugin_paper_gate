@@ -1,5 +1,7 @@
-# Local implementation plans — never commit or track
+# Local development files & plans — never commit or track
 plans/
+tests/
+AGENTS.md
 
 # Python
 __pycache__/
