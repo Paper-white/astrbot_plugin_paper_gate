@@ -499,6 +499,38 @@ class TestBrainServiceAndTools:
         assert "SHOULD_NOT_READ" not in prompt3
         _ = svc_mod  # 保持模块引用
 
+    async def test_master_and_stranger_speaker_tags(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "data.plugins.astrbot_plugin_paper_gate.brain.service.BrainService._resolve_plugin_root",
+            lambda self: tmp_path / "empty_plugin_root",
+        )
+        master = FakeMaster(_default_cfg())
+        brain = BrainService(master, data_dir=tmp_path / "b")
+        # 姐姐本人的 TG ID
+        ev_master = FakeEvent(
+            "咕咕，姐姐累了",
+            group_id="1000000002",
+            sender_id="1000000002",
+            private=True,
+            platform="telegram",
+        )
+        req1 = brain.build_request(ev_master)
+        assert "白纸姐姐本人" in req1.prompt
+        await brain.finalize_turn(ev_master, "姐姐我在，先靠一会儿。")
+        # 陌生人 ID
+        ev_stranger = FakeEvent(
+            "咕咕！在吗",
+            group_id="999888",
+            sender_id="999888",
+            private=True,
+            platform="telegram",
+        )
+        req2 = brain.build_request(ev_stranger)
+        assert "白纸姐姐本人" not in req2.prompt
+        await brain.finalize_turn(ev_stranger, "在的。")
+
 
 async def _async_val(v: Any) -> Any:
     return v
