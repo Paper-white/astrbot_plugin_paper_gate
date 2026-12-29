@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import inspect
 import logging
@@ -66,6 +67,11 @@ def _should_drop_llm_result(event: Any) -> bool:
         return False
     try:
         if event.get_extra("_paper_gate_discard_llm_result"):
+            return True
+        # 事件循环阻塞后，发送阶段可能抢在计时器回调之前恢复。
+        deadline = event.get_extra("_paper_gate_turn_deadline")
+        if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+            event.set_extra("_paper_gate_discard_llm_result", True)
             return True
         # 兜底：带大脑标记的事件若对应回合已被取消/超时取消，则不让其结果发出去
         if event.get_extra("agent_stop_requested") and event.get_extra(
@@ -382,11 +388,11 @@ def install_guards(
 
     _install(WakingCheckStage, "process", _wrapped_waking_process)
 
-    # 7) ResultDecorateStage / RespondStage：发送前最后一道防线，拦截被捂嘴/超时取消的迟到 LLM 结果
+    # 7) 自有回合的发送保护不依赖第三方门禁开关，避免迟到结果被原生管道重新写回后发出。
     orig_respond = RespondStage.process
 
     async def _wrapped_respond_process(self: Any, event: Any) -> Any:
-        if _guard_enabled() and _should_drop_llm_result(event):
+        if _should_drop_llm_result(event):
             if hasattr(event, "clear_result"):
                 event.clear_result()
             return None
@@ -397,7 +403,7 @@ def install_guards(
     orig_decorate = ResultDecorateStage.process
 
     async def _wrapped_decorate_process(self: Any, event: Any):
-        if _guard_enabled() and _should_drop_llm_result(event):
+        if _should_drop_llm_result(event):
             if hasattr(event, "clear_result"):
                 event.clear_result()
             if hasattr(event, "stop_event"):

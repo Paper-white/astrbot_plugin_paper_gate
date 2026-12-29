@@ -13,18 +13,20 @@ import asyncio
 import inspect
 import time
 import traceback
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 from astrbot.core.provider.entities import ProviderRequest
+from astrbot.core.utils.active_event_registry import active_event_registry
 
 from . import brain_api
 from .brain import BrainService
 from .gate_engine import PLUGIN_NAME, GateEngine, normalize_plugin_name
-from .guards import install_guards, uninstall_guards
+from .guards import _should_drop_llm_result, install_guards, uninstall_guards
 from .module_loader import ModuleLoader
 from .sdk import CONTINUE, STOP
 from .web_api import GateWebAPI
@@ -94,6 +96,7 @@ class PaperGate(Star):
         self._mute_until: dict[str, float] = {}
         # 捂嘴触发时刻（墙钟时间戳 time.time()），用于判定迟到 LLM 结果是否产生于捂嘴之前
         self._last_mute_ts: dict[str, float] = {}
+        self._turn_aborts: set[Callable[[], None]] = set()
 
         self.context.register_web_api(
             "/paper_gate/overview",
@@ -220,6 +223,8 @@ class PaperGate(Star):
 
     async def terminate(self) -> None:
         """插件卸载：首先还原全部 monkey patch，再卸载模块与关闭大脑。"""
+        for abort in tuple(getattr(self, "_turn_aborts", ())):
+            abort()
         # 先还原外部包装，即便后续模块卸载报错也绝不残留框架 patch
         uninstall_guards()
         brain_api._set_brain_service(None)
@@ -248,8 +253,8 @@ class PaperGate(Star):
         self, event: AstrMessageEvent, response: Any
     ) -> None:
         air = event.get_extra("_paper_gate_air_task")
-        if air is not None and air.cancelled:
-            # 普通对话抢先发言或模块已卸载：在框架发送前拦住迟到的插话。
+        if _should_drop_llm_result(event) or (air is not None and air.cancelled):
+            # 迟到回复可能发生在回合标记清除之后，仍需在发送前拦截。
             response.completion_text = ""
             response.result_chain = MessageChain(chain=[])
             event.set_extra("_paper_gate_discard_llm_result", True)
@@ -394,6 +399,12 @@ class PaperGate(Star):
                         event, hit[0], hit[1], parts[1:]
                     ):
                         consumed = True
+                        if isinstance(out, ProviderRequest) and event.get_extra(
+                            "_paper_gate_brain_turn"
+                        ):
+                            async with self._brain_turn(event):
+                                yield out
+                            return
                         yield out
                         if event.is_stopped():
                             break
@@ -402,20 +413,17 @@ class PaperGate(Star):
 
             # 4. 若尚未被终止，运行当前作用域允许模块的被动监听器
             if not event.is_stopped():
-                stopped_by_listener = False
-                async for out in self._dispatch_listeners(event):
-                    stopped_by_listener = True
-                    yield out
-                    if event.is_stopped():
-                        break
-                if stopped_by_listener and event.is_stopped():
-                    return
+                # 外层生成器被提前关闭时，同步关闭仍悬挂在 yield req 的监听器。
+                async with aclosing(self._dispatch_listeners(event)) as listeners:
+                    async for out in listeners:
+                        yield out
+                        if event.is_stopped():
+                            return
 
             if not getattr(event, "is_at_or_wake_command", False):
                 return
 
-        reply = ""
-        handled = air is not None
+        started = False
         try:
             if (
                 blocked
@@ -447,59 +455,99 @@ class PaperGate(Star):
                 extra_system_prompt=air.extra_system_prompt if air is not None else "",
                 image_urls=[] if air is not None else await self._extract_images(event),
             )
-            handled = True
-            fallback = ""
-            turn_started_ts = time.time()
-            timeout_sec = float(
-                (self.config.get("brain", {}) or {}).get("turn_timeout", 120) or 120
-            )
-            timed_out = False
-            try:
-                # 给大脑回合设置超时硬顶（防止模型/网络卡死无限占用回合）
-                async with asyncio.timeout(max(5.0, timeout_sec)):
-                    yield req
-                res = event.get_result()
-                if res is not None and hasattr(res, "get_plain_text"):
-                    try:
-                        fallback = res.get_plain_text() or ""
-                    except Exception:
-                        fallback = ""
-            except TimeoutError:
-                timed_out = True
-                self.logger.warning(
-                    "大脑回合超时（%s 秒），丢弃迟到回复 (umo=%s)", timeout_sec, umo
-                )
-            finally:
-                mute_ts = getattr(self, "_last_mute_ts", {}).get(umo, 0.0)
-                if (
-                    self._is_muted(umo)
-                    or mute_ts >= turn_started_ts
-                    or timed_out
-                    or (air is not None and air.cancelled)
-                ):
-                    discard = getattr(self.brain, "discard_pending_turn", None)
-                    if callable(discard):
-                        discard(event)
-                    self._clear_discarded_llm_result(event)
-                else:
-                    try:
-                        reply = await self.brain.finalize_turn(
-                            event, fallback_text=fallback
-                        )
-                    except Exception as fin_exc:
-                        self.logger.warning(
-                            "finalize_turn 收尾异常（已忽略并继续收尾）: %s",
-                            fin_exc,
-                            exc_info=True,
-                        )
-                    if air is None and reply:
-                        self._sync_air_reader_bot_sent(event, reply)
+            async with self._brain_turn(event, air):
+                started = True
+                yield req
         finally:
-            if handled:
+            if air is not None and not started:
                 event.should_call_llm(True)
                 event.stop_event()
+                air.finish("")
+
+    @asynccontextmanager
+    async def _brain_turn(self, event: Any, air: Any = None) -> AsyncIterator[None]:
+        """原生管道在消费方执行，超时只停止当前事件，绝不取消消费方的 Task。"""
+        loop = asyncio.get_running_loop()
+        umo = event.unified_msg_origin
+        started = time.time()
+        try:
+            timeout = max(
+                5.0, float((self.config.get("brain") or {}).get("turn_timeout", 120))
+            )
+        except (ValueError, TypeError):
+            timeout = 120.0
+        deadline = loop.time() + timeout
+        if not hasattr(self, "_turn_aborts"):
+            self._turn_aborts = set()
+
+        def abort() -> None:
+            if abort not in self._turn_aborts:
+                return
+            self._turn_aborts.remove(abort)
+            timer.cancel()
+            self._clear_discarded_llm_result(event)
+            event.should_call_llm(True)
+            self.brain.discard_pending_turn(event)
+            if air is not None:
+                air.finish("")
+            # InternalAgentSubStage 将未标明用户中断的 CANCELLED 重新抛给父管道。
+            event.set_extra("agent_user_aborted", True)
+            event.set_extra("agent_stop_requested", True)
+            # 原生 execute_native_loop 的 watcher 监听此信号；不调用按 UMO 群停的 stop_all。
+            active_event_registry.get_background_stop_signal(event).set()
+
+        def expire() -> None:
+            if abort in self._turn_aborts:
+                abort()
+                self.logger.warning(
+                    "大脑回合超时（%s 秒），丢弃迟到回复 (umo=%s)", timeout, umo
+                )
+
+        timer = loop.call_at(deadline, expire)
+        self._turn_aborts.add(abort)
+        event.set_extra("_paper_gate_turn_deadline", deadline)
+        try:
+            yield
+            # 只有消费方正常恢复生成器才可写历史；事件循环繁忙时可能先恢复再执行计时器。
+            if loop.time() >= deadline:
+                expire()
+            if (
+                abort not in self._turn_aborts
+                or self._is_muted(umo)
+                or getattr(self, "_last_mute_ts", {}).get(umo, 0.0) >= started
+                or event.get_extra("agent_stop_requested")
+                or event.get_extra("agent_user_aborted")
+                or (air is not None and air.cancelled)
+            ):
+                return
+            timer.cancel()
+            event.set_extra("_paper_gate_turn_deadline", None)
+            reply = ""
+            if event.get_extra("_paper_gate_discard_llm_result"):
+                # 正常静默不是取消，不给已完成回合设置原生中断信号。
+                self.brain.discard_pending_turn(event)
+            else:
+                try:
+                    reply = await self.brain.finalize_turn(
+                        event, fallback_text=self.brain.peek_reply(event)
+                    )
+                except Exception:
+                    self.logger.exception("大脑回合收尾异常 (umo=%s)", umo)
+                    return
+            if abort not in self._turn_aborts:
+                return
+            self._turn_aborts.remove(abort)
             if air is not None:
                 air.finish(reply)
+            elif reply:
+                self._sync_air_reader_bot_sent(event, reply)
+        finally:
+            abort()
+            event.set_extra("_paper_gate_turn_deadline", None)
+            if event.get_extra("_paper_gate_discard_llm_result"):
+                self._clear_discarded_llm_result(event)
+            event.should_call_llm(True)
+            event.stop_event()
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=-10000)
     async def whitelist_last_guard(
@@ -571,8 +619,6 @@ class PaperGate(Star):
 
     def _activate_mute(self, event: Any) -> None:
         """中断当前 UMO 正在进行的 LLM 执行，并设置 10 分钟捂嘴期。"""
-        from astrbot.core.utils.active_event_registry import active_event_registry
-
         umo = str(getattr(event, "unified_msg_origin", "") or "")
         if not umo:
             return
@@ -731,11 +777,13 @@ class PaperGate(Star):
                         return
                     if isinstance(item, ProviderRequest):
                         # 附属模块（如读空气）主动发起的大脑请求：交由原生管道执行
-                        req = self._adopt_module_brain_request(event, mod.name, item)
-                        yield req
-                        await self.brain.finalize_turn(event, fallback_text="")
-                        # 模块主动请求大脑回复属于已插话，阻止其他第三方重复抢答
-                        event.stop_event()
+                        req = (
+                            item
+                            if event.get_extra("_paper_gate_brain_turn")
+                            else self._adopt_module_brain_request(event, mod.name, item)
+                        )
+                        async with self._brain_turn(event):
+                            yield req
                         return
                     res = self._coerce_result(event, item)
                     if res is not None:

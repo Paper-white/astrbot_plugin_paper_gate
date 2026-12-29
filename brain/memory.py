@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import hashlib
 import json
 import logging
 import time
@@ -288,18 +289,58 @@ class MemoryStore:
     def _new_index(self, dim: int) -> Any:
         return faiss.IndexIDMap2(faiss.IndexFlatIP(int(dim)))
 
-    def _save_long_sync(self) -> None:
-        self._atomic_write_text(
-            self._long_path, json.dumps(self._long, ensure_ascii=False, indent=2)
-        )
-        if self._index is not None and self._index.ntotal > 0:
-            # 用 bytes 序列化落盘，避免 Windows 非 ASCII 路径 C++ fopen 失败
-            raw = faiss.serialize_index(self._index)
-            tmp = self._faiss_path.with_suffix(".faiss.tmp")
-            tmp.write_bytes(bytes(raw))
-            tmp.replace(self._faiss_path)
-        elif self._faiss_path.exists():
-            self._faiss_path.unlink()
+    @staticmethod
+    def _cache_stamp(metadata: str, vectors: bytes) -> bytes:
+        """将缓存绑定到同次提交的元数据和向量，不能仅凭行数认定两者匹配。"""
+        digest = hashlib.sha256(metadata.encode("utf-8"))
+        digest.update(vectors)
+        return digest.digest()
+
+    def _save_long_sync(
+        self,
+        items: list[dict[str, Any]],
+        vectors: np.ndarray | None,
+        *,
+        incremental: bool = False,
+    ) -> None:
+        """持锁准备独立候选，以 JSON 原子替换为唯一提交点，FAISS 仅作派生缓存。"""
+        metadata = json.dumps(items, ensure_ascii=False, indent=2)
+        index = None
+        rows: dict[int, str] = {}
+        if vectors is not None:
+            # 不在已发布索引上 reset 或追加，否则 JSON 失败后旧引用也无法回滚。
+            if incremental:
+                index = faiss.clone_index(self._index)
+                ids = np.array([len(items)], dtype=np.int64)
+            else:
+                index = self._new_index(vectors.shape[1])
+                ids = np.arange(1, len(items) + 1, dtype=np.int64)
+            index.add_with_ids(vectors, ids)
+            rows = {i: str(m["id"]) for i, m in enumerate(items, 1)}
+
+        self._atomic_write_text(self._long_path, metadata)
+        # 两次 replace 间崩溃时，旧缓存仍在，但加载端会因指纹不同拒绝它。
+        try:
+            if index is not None:
+                raw = bytes(faiss.serialize_index(index))
+                tmp = self._faiss_path.with_suffix(".faiss.tmp")
+                tmp.write_bytes(raw + self._cache_stamp(metadata, raw))
+                tmp.replace(self._faiss_path)
+            else:
+                self._faiss_path.unlink(missing_ok=True)
+        except Exception:
+            index = None
+            rows = {}
+            self.logger.warning(
+                "长期记忆 JSON 已提交，FAISS 缓存更新失败，降级关键词检索，后续写入时重建",
+                exc_info=True,
+            )
+        self._long = items
+        self._index = index
+        self._row_to_id = rows
+        self._next_row_id = len(rows) + 1
+        if index is not None:
+            self._rebuild_cooldown_until = 0.0
 
     def _load_long(self) -> None:
         if self._long_path.exists():
@@ -314,20 +355,23 @@ class MemoryStore:
         self._index = None
         if self._faiss_path.exists() and self._long:
             try:
-                buf = np.frombuffer(self._faiss_path.read_bytes(), dtype=np.uint8)
-                self._index = faiss.deserialize_index(buf)
+                cache = self._faiss_path.read_bytes()
+                size = hashlib.sha256().digest_size
+                vectors, stamp = cache[:-size], cache[-size:]
+                # 由解析后的列表重新序列化，忽略 BOM、CRLF 和 JSON 排版差异。
+                metadata = json.dumps(self._long, ensure_ascii=False, indent=2)
+                if stamp != self._cache_stamp(metadata, vectors):
+                    raise ValueError("旧版无指纹缓存或与当前记忆不匹配")
+                index = faiss.deserialize_index(np.frombuffer(vectors, dtype=np.uint8))
+                if index.ntotal != len(self._long):
+                    raise ValueError("向量数量与记忆条数不一致")
+                self._index = index
             except Exception as exc:
-                self.logger.warning("FAISS 索引损坏，稍后按需重建: %s", exc)
-                self._index = None
-        # 建立向量顺序与元数据对应映射（若向量索引存在则按内部存储顺序近似映射行号）
-        # 由于使用 IndexIDMap2 且每次插入行号连续递增，简单校验后重建映射
-        if self._index is not None and self._index.ntotal == len(self._long):
+                self.logger.warning("FAISS 缓存失效，降级检索，后续写入时重建: %s", exc)
+        if self._index is not None:
             for idx in range(len(self._long)):
                 self._row_to_id[idx + 1] = str(self._long[idx]["id"])
             self._next_row_id = len(self._long) + 1
-        elif self._index is not None and self._index.ntotal != len(self._long):
-            # 索引与元数据数量不一致，标记待下次写入时重建
-            self._index = None
 
     async def _get_embedding_provider(self) -> Any | None:
         try:
@@ -361,28 +405,6 @@ class MemoryStore:
             return None
         faiss.normalize_L2(arr)
         return arr
-
-    def _ensure_index_shape(self, dim: int) -> bool:
-        """确保向量索引维度匹配；无法匹配已有向量时清空向量索引（元数据仍用于降级检索）。"""
-        if self._index is None or self._index.d != dim:
-            self._index = self._new_index(dim)
-            self._row_to_id = {}
-            self._next_row_id = 1
-            return False
-        return True
-
-    def _apply_index_vectors(
-        self, arr: np.ndarray, items: list[dict[str, Any]]
-    ) -> None:
-        """在锁内用已算好的向量数组构建全量索引与行号映射（纯本地计算）。"""
-        self._ensure_index_shape(arr.shape[1])
-        self._index.reset()
-        self._row_to_id = {}
-        ids = np.arange(1, len(items) + 1, dtype=np.int64)
-        self._next_row_id = len(items) + 1
-        for i in range(1, len(items) + 1):
-            self._row_to_id[i] = str(items[i - 1]["id"])
-        self._index.add_with_ids(arr, ids)
 
     async def add(
         self,
@@ -437,69 +459,45 @@ class MemoryStore:
         # 网络 embedding 全部放在全局锁外执行，失败降级 None；冷却期内不触发任何 embedding
         arr: np.ndarray | None = None
         all_arr: np.ndarray | None = None
-        snapshot_texts: list[str] = []
+        snapshot = self._long
         need_full = False
         if attempt_embed:
             arr = await self._embed([clean])
             async with self._lock:
-                snapshot_texts = [str(m["text"]) for m in self._long]
+                snapshot = self._long
                 need_full = arr is not None and (
                     self._index is None
                     or self._index.d != arr.shape[1]
-                    or self._index.ntotal != len(snapshot_texts)
+                    or self._index.ntotal != len(snapshot)
                 )
-            if need_full and snapshot_texts:
-                all_arr = await self._embed(snapshot_texts + [clean])
+            if need_full and snapshot:
+                all_arr = await self._embed(
+                    [str(m["text"]) for m in snapshot] + [clean]
+                )
             elif need_full:
                 all_arr = arr
 
         async with self._lock:
-            self._long.append(item)
-            if self._enable_long_term():
-                now_mono = time.monotonic()
-                if now_mono < self._rebuild_cooldown_until or arr is None:
-                    # 冷却期内或单条向量获取失败：不写残缺索引，走纯 Python 降级检索
-                    self._index = None
-                    self._row_to_id = {}
+            vectors = None
+            incremental = False
+            failed = False
+            now = time.monotonic()
+            if self._enable_long_term() and now >= self._rebuild_cooldown_until:
+                if arr is None or (need_full and all_arr is None):
                     # 跳过调用不算失败，持续新增也不能推迟下一次重试。
-                    if attempt_embed and now_mono >= self._rebuild_cooldown_until:
-                        self._rebuild_cooldown_until = now_mono + 300.0
-                elif need_full:
-                    # 需要全量重建：使用锁外预计算好的全量向量（all_arr 为 None 说明批量获取失败）
-                    if all_arr is None:
-                        self._index = None
-                        self._row_to_id = {}
-                        self._rebuild_cooldown_until = time.monotonic() + 300.0
-                    else:
-                        cur_texts = [str(m["text"]) for m in self._long]
-                        full_arr = (
-                            all_arr if cur_texts == snapshot_texts + [clean] else None
-                        )
-                        if full_arr is None:
-                            # 并发增删导致快照过期：仅清空索引留待下次重建，不触发冷却
-                            self._index = None
-                            self._row_to_id = {}
-                        else:
-                            self._apply_index_vectors(full_arr, self._long)
-                            self._rebuild_cooldown_until = 0.0
+                    failed = attempt_embed
+                elif need_full and snapshot is self._long:
+                    vectors = all_arr
                 elif (
                     self._index is not None
                     and self._index.d == arr.shape[1]
-                    and self._index.ntotal == len(self._long) - 1
+                    and self._index.ntotal == len(self._long)
                 ):
-                    # 无需全量重建的正常增量追加
-                    rid = self._next_row_id
-                    self._next_row_id += 1
-                    self._row_to_id[rid] = item["id"]
-                    self._index.add_with_ids(arr, np.array([rid], dtype=np.int64))
-                else:
-                    # 并发变化导致索引状态与预期不符：清空索引，下次写入时全量重建（不进冷却）
-                    self._index = None
-                    self._row_to_id = {}
-            else:
-                self._index = None
-                self._row_to_id = {}
-            self._save_long_sync()
+                    vectors = arr
+                    incremental = True
+            self._save_long_sync([*self._long, item], vectors, incremental=incremental)
+            if failed:
+                self._rebuild_cooldown_until = now + 300.0
         return dict(item)
 
     def _visible_scope_keys(self, event: Any | None) -> set[str]:
@@ -531,26 +529,29 @@ class MemoryStore:
         if k <= 0 or not self._enable_long_term() or not self._long:
             return []
 
-        if scope_key == "all":
-            candidates = list(self._long)
-        else:
+        allowed_scopes = None
+        if scope_key != "all":
             allowed_scopes = (
                 {self.scope_key_for(event, scope_key)}
                 if scope_key is not None
                 else self._visible_scope_keys(event)
             )
-            candidates = [m for m in self._long if m["scope_key"] in allowed_scopes]
-        if not candidates:
-            return []
+            if not any(m["scope_key"] in allowed_scopes for m in self._long):
+                return []
 
         q = (query or "").strip()
-        candidate_ids = {m["id"] for m in candidates}
+        # 查询向量返回后重新取最新候选，避免旧元数据搭配已提交的新索引。
+        arr = await self._embed([q]) if q and self._index is not None else None
+        candidates = (
+            self._long
+            if allowed_scopes is None
+            else [m for m in self._long if m["scope_key"] in allowed_scopes]
+        )
         id_to_item = {m["id"]: m for m in candidates}
 
         # 1) 尝试向量检索
         scored: list[tuple[float, dict[str, Any]]] = []
         if q:
-            arr = await self._embed([q])
             if arr is not None and self._index is not None and self._index.ntotal > 0:
                 if self._index.d == arr.shape[1]:
                     fetch_k = min(self._index.ntotal, max(k * 4, 20))
@@ -559,7 +560,7 @@ class MemoryStore:
                         if row_id < 0:
                             continue
                         mid = self._row_to_id.get(int(row_id))
-                        if mid and mid in candidate_ids and mid in id_to_item:
+                        if mid and mid in id_to_item:
                             # 用重要度微调节分
                             item = id_to_item[mid]
                             score = (
@@ -659,32 +660,21 @@ class MemoryStore:
         if not mid:
             return False
         async with self._lock:
-            before = len(self._long)
-            remaining = [m for m in self._long if m["id"] != mid]
-            if len(remaining) == before:
+            snapshot = self._long
+            remaining = [m for m in snapshot if m["id"] != mid]
+            if len(remaining) == len(snapshot):
                 return False
-            self._long = remaining
-            remaining_ids = [str(m["id"]) for m in remaining]
             remaining_texts = [str(m["text"]) for m in remaining]
-        # 网络 embedding 放在锁外执行
+        # 取消或异常时还没有发布任何变更。
         arr = await self._embed(remaining_texts) if remaining_texts else None
         async with self._lock:
-            cur_ids = [str(m["id"]) for m in self._long]
-            if not remaining_texts:
-                self._index = None
-                self._row_to_id = {}
-            elif (
-                cur_ids == remaining_ids
-                and arr is not None
-                and arr.shape[0] == len(self._long)
-            ):
-                self._apply_index_vectors(arr, self._long)
-                self._rebuild_cooldown_until = 0.0
-            else:
-                # 向量获取失败或期间有并发增删：索引留空走降级检索，不锁内重试网络
-                self._index = None
-                self._row_to_id = {}
-            self._save_long_sync()
+            if self._long is not snapshot:
+                # 只从最新数据删除目标，不能用旧快照覆盖并发新增或复活其他删除。
+                remaining = [m for m in self._long if m["id"] != mid]
+                if len(remaining) == len(self._long):
+                    return False
+                arr = None
+            self._save_long_sync(remaining, arr)
         return True
 
     def list_memories(
@@ -753,7 +743,7 @@ class MemoryStore:
         只在同一 ``scope_key`` 内部合并，绝不跨 scope 合并。``dry_run=True`` 时不修改
         内存数据、不重建索引也不落盘。正式执行时先在锁内快照目标记忆，释放锁完成全部
         网络 embedding、本地聚类与 LLM 合并，最后短暂持锁合并回写：并发 ``add`` 新增的
-        记忆保留，整理期间并发 ``delete`` 删除的记忆不复活；若落盘抛错则回滚内存状态。
+        记忆保留，整理期间并发 ``delete`` 删除的记忆不复活；JSON 提交失败时保留原状态。
 
         Args:
             scope_key: 限定整理的长期记忆范围（None 或空串表示全部 scope）。
@@ -1063,37 +1053,15 @@ class MemoryStore:
             current_snapshot = [m for m in old_long if str(m["id"]) in snapshot_ids]
             if current_snapshot != snapshot_items:
                 raise ValueError("整理期间目标记忆已删除或修改，已放弃本次整理，请重试")
-            old_index = self._index
-            old_row_to_id = dict(self._row_to_id)
-            old_next_row_id = self._next_row_id
-            try:
-                # 快照外项（并发 add 的新增项、非目标 scope 项）原样保留。
-                new_long: list[dict[str, Any]] = []
-                for m in old_long:
-                    mid = str(m["id"])
-                    if mid in snapshot_ids and mid in all_drop_ids:
-                        continue
-                    new_long.append(
-                        updated_map.get(mid, m) if mid in snapshot_ids else m
-                    )
-                self._long = new_long
-                expected_texts = [str(m["text"]) for m in merged_snapshot_long]
-                cur_texts = [str(m["text"]) for m in self._long]
-                if pre_arr is not None and cur_texts == expected_texts:
-                    self._apply_index_vectors(pre_arr, self._long)
-                    self._rebuild_cooldown_until = 0.0
-                else:
-                    # 向量预计算失败或整理期间有并发新增/变更：清空索引走降级检索，不锁内联网
-                    self._index = None
-                    self._row_to_id = {}
-                self._save_long_sync()
-            except Exception:
-                self._long = old_long
-                self._index = old_index
-                self._row_to_id = old_row_to_id
-                self._next_row_id = old_next_row_id
-                self.logger.exception("长期记忆整理落盘失败，已回滚内存状态")
-                raise
+            # 快照外项（并发 add 的新增项、非目标 scope 项）原样保留。
+            new_long = [
+                updated_map.get(str(m["id"]), m)
+                for m in old_long
+                if str(m["id"]) not in all_drop_ids
+            ]
+            self._save_long_sync(
+                new_long, pre_arr if new_long == merged_snapshot_long else None
+            )
         return report
 
     def stats(self) -> dict[str, int]:
