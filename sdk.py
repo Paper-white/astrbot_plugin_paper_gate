@@ -27,13 +27,16 @@ _LISTENER_ATTR = "_gate_listener"
 
 def _write_module_config(path: Path, data: dict[str, Any]) -> None:
     """SDK 和 Web 共用同目录的独占临时文件，关闭后再替换以兼容 Windows。"""
-    text = json.dumps(data, ensure_ascii=False, indent=2)
-    tmp = NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False
-    )
+    text = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False)
+    _replace_config(path, text.encode("utf-8"))
+
+
+def _replace_config(path: Path, content: bytes) -> None:
+    """原子写入或还原原始文件，避免回滚改变旧配置的格式。"""
+    tmp = NamedTemporaryFile(mode="wb", dir=path.parent, suffix=".tmp", delete=False)
     try:
         with tmp:
-            tmp.write(text)
+            tmp.write(content)
         os.replace(tmp.name, path)
     except Exception:
         Path(tmp.name).unlink(missing_ok=True)
@@ -65,7 +68,32 @@ class ModuleContext:
 
     @property
     def _config_path(self) -> Path:
-        return self.data_dir / "module_config.json"
+        path = self.data_dir / "module_config.json"
+        if path.is_symlink() or path.is_junction():
+            raise ValueError("拒绝访问链接配置文件")
+        return path
+
+    def _config_snapshot(self) -> tuple[bytes | None, dict[str, Any]]:
+        """面板读改写不能将损坏或不可读的文件误判为空配置。"""
+        try:
+            raw = self._config_path.read_bytes()
+        except FileNotFoundError:
+            return None, {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError
+            json.dumps(data, allow_nan=False)
+        except ValueError as exc:
+            raise ValueError("模块配置文件损坏，请先修复") from exc
+        return raw, data
+
+    def _restore_config(self, raw: bytes | None) -> None:
+        """恢复事务前的配置，包括首次保存前文件不存在的状态。"""
+        if raw is None:
+            self._config_path.unlink(missing_ok=True)
+        else:
+            _replace_config(self._config_path, raw)
 
     def load_config(self) -> dict[str, Any]:
         """读取模块配置文件（module_config.json），不存在或损坏时返回空 dict。

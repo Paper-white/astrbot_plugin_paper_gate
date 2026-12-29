@@ -10,8 +10,9 @@
 
   const PAGE_META = {
     overview: { title: '总览', subtitle: '门禁、大脑与附属模块运行态势' },
+    stats: { title: '统计中心', subtitle: '查看模型调用、Token 用量与工具使用情况' },
     rules: { title: '门禁与群规则', subtitle: '按全局、群号或精确 UMO 配置黑白名单、大脑开关与管理员' },
-    modules: { title: '附属模块', subtitle: '管理 Paper Gate 内置模块的加载、热重载与卸载' },
+    modules: { title: '附属模块', subtitle: '配置、重载或卸载 Paper Gate 内置模块' },
     brain: { title: '大脑与人设', subtitle: '全局大脑开关、门禁全局策略与在线人设文件编辑' },
     memory: { title: '记忆库', subtitle: '查看与维护长期记忆，回顾会话短期上下文与触发反思' },
     kb: { title: '知识库', subtitle: '知识库绑定与检索策略' },
@@ -73,7 +74,8 @@
       scopeOvLoading: false,
       scopeOvSeq: 0,
     },
-    modules: { actionLoading: '' },
+    modules: { editor: null },
+    stats: { days: 7, group: '', source: '', model: '', filters: {}, seq: 0 },
     brain: {
       persona: null,
       personaLoading: false,
@@ -99,6 +101,7 @@
       organizeReport: null,
     },
     air: {
+      seq: 0,
       data: null,
       loading: false,
       loaded: false,
@@ -145,6 +148,7 @@
   }
 
   function unwrap(res) {
+    if (res?.status === 'error') throw new Error(res.message || '请求失败');
     if (res && typeof res === 'object' && res.status === 'ok' && 'data' in res) {
       return res.data;
     }
@@ -649,6 +653,8 @@
         if (!state.overview.data) await loadOverview(true);
         if (!state.rules.data) await loadRules(false);
         renderOverviewResults();
+      } else if (tab === 'stats') {
+        await loadStats();
       } else if (tab === 'rules') {
         await Promise.all([loadRules(false), loadOverview(false)]);
         await fetchRulesScopeOverview();
@@ -692,6 +698,8 @@
         if (state.tab === 'overview') {
           await Promise.all([loadOverview(true, currentOverviewParams()), loadRules(true)]);
           renderOverviewResults();
+        } else if (state.tab === 'stats') {
+          return loadStats();
         } else if (state.tab === 'rules') {
           const { type, id } = currentRuleScope();
           const scopeOvPromise = type === 'group' && id
@@ -746,6 +754,7 @@
     }
 
     if (state.tab === 'overview') return renderOverviewPage();
+    if (state.tab === 'stats') return renderStatsPage();
     if (state.tab === 'rules') return renderRulesPage();
     if (state.tab === 'modules') return renderModulesPage();
     if (state.tab === 'brain') return renderBrainPage();
@@ -760,6 +769,130 @@
 
   function emptyBlock(text) {
     return `<div class="empty-state">${esc(text)}</div>`;
+  }
+
+  // ------------------------------ 统计中心 ------------------------------
+  const sourceNames = new Map(Object.entries({
+    chat: '大脑对话', air_judge: '读空气判定', air_reply: '读空气回复', summary: '摘要',
+    reflection: '反思', organize: '记忆整理', embedding: '向量化', other: '其他',
+  }));
+  const statNumber = (value) => Number.isFinite(value) ? value.toLocaleString('zh-CN') : '未上报';
+
+  function renderStatsPage() {
+    $('#page-content').innerHTML = `
+      <section class="card" id="stats-filters">
+        <div class="card-header">
+          <h2 class="card-title">${icon('stats')} 统计范围</h2>
+          <div class="segmented">${[1, 7, 30].map(days => `
+            <button data-action="stats-days" data-days="${days}">${days === 1 ? '今日' : `近 ${days} 天`}</button>`).join('')}
+          </div>
+        </div>
+        <div class="form-grid">
+          <label>群<select class="select" name="group"></select></label>
+          <label>来源<select class="select" name="source"></select></label>
+          <label>模型<select class="select" name="model"></select></label>
+        </div>
+      </section>
+      <div id="stats-results"></div>`;
+    syncStatsFilters();
+  }
+
+  function syncStatsFilters() {
+    const s = state.stats;
+    const { groups = [], sources = [], models = [] } = s.filters;
+    // 复合键避免跨平台同号串群。某轮无匹配时仍保留当前选项，让用户可以单独撤销。
+    const options = {
+      group: groups.map(g => JSON.stringify([g.platform, g.group_id])), source: sources, model: models,
+    };
+    const labels = { group: '全部群与私聊', source: '全部来源', model: '全部模型' };
+    for (const el of $$('#stats-filters select')) {
+      const key = el.name;
+      el.replaceChildren(new Option(labels[key], ''));
+      for (const value of new Set([...options[key], s[key]])) {
+        if (!value) continue;
+        let label = value;
+        if (key === 'group') label = JSON.parse(value).join(' · ');
+        if (key === 'source') label = sourceNames.get(value) || value;
+        el.add(new Option(label, value));
+      }
+      el.value = s[key];
+    }
+    for (const btn of $$('#stats-filters button')) {
+      const selected = Number(btn.dataset.days) === s.days;
+      btn.classList.toggle('active', selected);
+      btn.setAttribute('aria-pressed', String(selected));
+    }
+  }
+
+  async function loadStats() {
+    const s = state.stats;
+    const seq = ++s.seq;
+    const wrap = $('#stats-results');
+    if (!wrap) return;
+    const [platform, group_id] = s.group ? JSON.parse(s.group) : [];
+    syncStatsFilters();
+    wrap.innerHTML = loadingBlock('正在读取统计…');
+    try {
+      const data = await apiGet('stats', { days: s.days, platform, group_id, source: s.source, model: s.model });
+      if (seq !== s.seq || !wrap.isConnected) return;
+      if (!data?.totals || !['daily', 'sources', 'models', 'groups', 'tools'].every(k => Array.isArray(data[k]))) {
+        throw new Error('统计数据不完整');
+      }
+      s.filters = data.filters || {};
+      syncStatsFilters();
+      const t = data.totals;
+      const n = statNumber;
+      if (!t.calls && !t.turns && !t.tool_calls && !t.reported && !data.tools.length) {
+        wrap.innerHTML = `<div class="card">${emptyBlock('这个范围内还没有记录，试试更长的时间或减少筛选条件。')}</div>`;
+        return;
+      }
+      const cards = [
+        ['已知模型调用', t.calls, `回合 ${n(t.turns)} · 重试 ${n(t.retries)}`],
+        ['成功回合', t.success, `错误 ${n(t.errors)} · 超时 ${n(t.timeouts)} · 取消 ${n(t.cancelled)}`],
+        ['已知 Token 合计', t.total_tokens, `已上报总 Token 的样本数：${n(t.reported)}`],
+        ['工具调用', t.tool_calls, `使用工具 ${n(data.tools.length)} 种`],
+      ];
+      wrap.innerHTML = `
+        <div class="grid-4">${cards.map(([title, value, sub]) => `
+          <article class="stat-card"><div class="stat-top">${title}</div>
+            <div class="stat-value">${n(value)}</div><div class="stat-sub">${sub}</div></article>`).join('')}
+        </div>
+        <section class="card">
+          <div class="form-row"><strong>已知 Token</strong> 输入 ${n(t.input_tokens)} · 输出 ${n(t.output_tokens)} · 缓存 ${n(t.cached_tokens)}</div>
+          <p class="card-desc">未上报不等于 0。只统计已上报的数值，不能作为完整账单。缓存单列，不重复计入合计。</p>
+        </section>
+        ${statsBreakdown('每日趋势', data.daily, 'daily')}
+        <div class="grid-2">
+          ${statsBreakdown('来源分布', data.sources, 'sources')}
+          ${statsBreakdown('模型分布', data.models, 'models')}
+          ${statsBreakdown('群分布', data.groups, 'groups')}
+          ${statsBreakdown('工具分布', data.tools, 'tools')}
+        </div>`;
+    } catch (err) {
+      if (seq !== s.seq || !wrap.isConnected) return;
+      wrap.innerHTML = `<div class="card form-row" role="alert">统计读取失败：${esc(errText(err))}
+        <button class="btn btn-secondary" data-action="stats-retry">重试</button></div>`;
+    }
+  }
+
+  function statsBreakdown(title, rows, kind) {
+    const tools = kind === 'tools';
+    // 调用次数可能未上报，用始终有记录的回合数比较活跃度。
+    const measure = tools ? 'count' : 'turns';
+    const peak = rows.reduce((max, r) => Math.max(max, Number(r[measure]) || 0), 1);
+    const sorted = kind === 'daily' ? rows : [...rows].sort((a, b) => b[measure] - a[measure]);
+    return `<section class="card stats-breakdown">
+      <h3 class="card-title">${title}</h3><p class="card-desc">横条表示${tools ? '工具调用次数' : '回合数'}</p>
+      <div class="stats-rows">${sorted.map(r => {
+        const name = kind === 'sources' ? sourceNames.get(r.name) || r.name : r.name;
+        const count = r[measure];
+        const width = Number.isFinite(count) ? 100 * count / peak : 0;
+        return `<div class="stats-row">
+          <strong>${esc(name)}</strong><span>${statNumber(count)}${tools ? ' 次' : ' 回合'}</span>
+          <div class="stats-bar" aria-hidden="true"><div style="width:${width}%"></div></div>
+          ${tools ? '' : `<span class="small muted">调用：${statNumber(r.calls)} · 已知 Token：${statNumber(r.total_tokens)} · 已上报样本：${statNumber(r.reported)}</span>`}
+        </div>`;
+      }).join('') || emptyBlock('暂无记录')}</div></section>`;
   }
 
   // ------------------------------ 全局默认策略卡片 ------------------------------
@@ -1787,6 +1920,7 @@
             ${previewCmds ? `<div class="chip-list">${previewCmds}</div>` : ''}
           </div>
           <div class="form-row" style="border-top:1px solid var(--pg-border);padding-top:12px;justify-content:flex-end">
+            <button class="btn btn-sm btn-soft" data-action="settings-open" data-module="${esc(name)}" style="margin-right:auto">模块配置</button>
             <button class="btn btn-sm btn-secondary" data-action="modules-action" data-module-action="reload" data-module="${esc(name)}">${icon('refresh')} 重载</button>
             <button class="btn btn-sm btn-danger-soft" data-action="modules-unload" data-module="${esc(name)}">卸载</button>
           </div>
@@ -1810,6 +1944,163 @@
     wrap.innerHTML = (cards.length || failedCards.length)
       ? `<div class="grid-modules">${cards.join('')}${failedCards.join('')}</div>`
       : `<div class="card">${emptyBlock('当前未加载任何附属模块，可点击右上角「全部重载并扫描新模块」扫描 modules/ 目录')}</div>`;
+  }
+
+  // 配置表单置于页面容器外，刷新列表不会替换正在编辑的字段。
+  async function openSettings(name) {
+    if (state.modules.editor) return;
+    const editor = { name, dirty: false, saving: false };
+    state.modules.editor = editor;
+    const fields = $('#settings-fields');
+    fields.disabled = false;
+    fields.innerHTML = loadingBlock('正在读取模块配置…');
+    $('#settings-title').textContent = `${name} · 模块配置`;
+    $('#settings-status').textContent = '';
+    $('#settings-discard').hidden = true;
+    $('#settings-save').hidden = true;
+    $('#module-settings').showModal();
+    try {
+      const data = await apiGet('modules/config');
+      if (state.modules.editor !== editor) return;
+      const row = data.modules.find(m => m.name === name);
+      if (!row) {
+        fields.innerHTML = `<p>这个模块没有可配置的参数，或配置暂时无法读取。</p>
+          <button type="button" class="btn btn-secondary" data-action="settings-retry">重新检查</button>`;
+        return;
+      }
+      if (!Array.isArray(row.fields)) throw new Error('模块配置格式不正确');
+      $('#settings-title').textContent = `${row.display_name || name} · 模块配置`;
+      if (!row.fields.length) {
+        fields.textContent = '这个模块没有可配置的参数。';
+        return;
+      }
+      if (!row.revision || !row.values) throw new Error('配置不完整，无法安全保存');
+      fields.replaceChildren(...row.fields.map(field => settingsField(field, row.values[field.key] ?? field.default)));
+      editor.row = row;
+      $('#settings-save').disabled = true;
+      $('#settings-save').hidden = false;
+      $('#settings-status').textContent = '配置对整个模块生效，不会修改群门禁规则。';
+    } catch (err) {
+      if (state.modules.editor !== editor) return;
+      fields.innerHTML = `<div role="alert">读取失败：${esc(errText(err))}</div>
+        <button type="button" class="btn btn-secondary" data-action="settings-retry">重试</button>`;
+    }
+  }
+
+  function settingsField(field, value) {
+    const { type, label, key, min, max, options } = field;
+    const box = document.createElement('label');
+    box.className = 'field-group';
+    const title = document.createElement('strong');
+    title.textContent = label || key;
+    const help = document.createElement('span');
+    help.className = 'field-hint';
+    let initial = field.default;
+    let input;
+    if (type === 'select') {
+      input = document.createElement('select');
+      input.className = 'select';
+      options.forEach((o, index) => input.add(new Option(o.label, String(index))));
+      input.selectedIndex = options.findIndex(o => o.value === value);
+      input.required = true;
+      initial = options.find(o => o.value === initial)?.label ?? initial;
+    } else if (type === 'string_list' || type === 'string') {
+      input = document.createElement('textarea');
+      input.className = 'textarea';
+      input.rows = type === 'string_list' ? 4 : 2;
+      input.value = type === 'string_list' ? value.join('\n') : value;
+      if (type === 'string_list') initial = initial.join('、');
+    } else if (type === 'boolean') {
+      input = document.createElement('input');
+      input.type = 'checkbox';
+      input.checked = value;
+      initial = initial ? '开启' : '关闭';
+    } else if (type === 'number' || type === 'integer') {
+      input = document.createElement('input');
+      input.type = 'number';
+      input.className = 'input';
+      input.required = true;
+      if (min != null) input.min = min;
+      if (max != null) input.max = max;
+      input.step = type === 'integer' ? '1' : 'any';
+      input.value = value;
+    } else {
+      throw new Error(`不支持的字段类型：${type}`);
+    }
+    help.textContent = [field.description, type === 'string_list' && '每行一项，空行忽略',
+      min != null && `最小 ${min}`, max != null && `最大 ${max}`,
+      `默认值：${initial === '' ? '空' : initial}`].filter(Boolean).join(' · ');
+    input.dataset.field = key;
+    box.append(title, input, help);
+    return box;
+  }
+
+  function closeSettings(discard = false) {
+    const editor = state.modules.editor;
+    if (!editor || editor.saving) return;
+    if (editor.dirty && !discard) {
+      $('#settings-status').textContent = '还有未保存的修改。要放弃修改吗？';
+      $('#settings-discard').hidden = false;
+      return;
+    }
+    state.modules.editor = null;
+    $('#module-settings').close();
+    $('#settings-fields').replaceChildren();
+  }
+
+  async function saveSettings(e) {
+    e.preventDefault();
+    const editor = state.modules.editor;
+    if (!editor?.dirty || editor.saving || !e.target.reportValidity()) return;
+    const { name, row } = editor;
+    const status = $('#settings-status');
+    const inputs = $$('#settings-fields [data-field]');
+    const values = Object.create(null);
+    for (const [index, field] of row.fields.entries()) {
+      const input = inputs[index];
+      let value = input.value;
+      if (field.type === 'boolean') value = input.checked;
+      if (field.type === 'select') value = field.options[input.selectedIndex].value;
+      if (field.type === 'string_list') value = value.split('\n').map(s => s.trim()).filter(Boolean);
+      if (field.type === 'number' || field.type === 'integer') {
+        value = input.valueAsNumber;
+        if (!Number.isFinite(value) || (field.type === 'integer' && !Number.isSafeInteger(value))) {
+          status.textContent = `请检查「${field.label}」的数值范围和格式`;
+          input.focus();
+          return;
+        }
+      }
+      values[field.key] = value;
+    }
+    if (name === 'air_reader' && values.allowed_groups?.includes('*') && !row.values.allowed_groups?.includes('*') && !editor.confirmAll) {
+      editor.confirmAll = true;
+      status.textContent = '「*」会对所有符合门禁规则的群开放插话，可能增加模型费用。确定要开放，请再次点保存。';
+      return;
+    }
+    editor.saving = true;
+    status.textContent = '正在保存…';
+    $('#settings-fields').disabled = true;
+    const buttons = $$('#module-settings button');
+    buttons.forEach(btn => { btn.disabled = true; });
+    try {
+      const result = await apiPost('modules/config', { name, values, revision: row.revision });
+      if (result?.name !== name || !result.revision) throw new Error('没有收到新版配置，请重新打开确认');
+      if (name === 'air_reader') {
+        // 丢弃旧面板离开前尚未返回的轮询结果。
+        state.air.seq++;
+        state.air.loading = state.air.loaded = false;
+        state.air.data = null;
+      }
+      editor.dirty = false;
+      showToast('模块配置已保存');
+    } catch (err) {
+      status.textContent = `保存失败：${errText(err)}。修改已保留。如果配置已变更，请先复制修改，再关闭并重新打开。`;
+    } finally {
+      editor.saving = false;
+      $('#settings-fields').disabled = false;
+      buttons.forEach(btn => { btn.disabled = false; });
+      if (!editor.dirty) closeSettings();
+    }
   }
 
   async function handleModuleAction(action, moduleName, btn) {
@@ -2339,8 +2630,10 @@
       return;
     }
     state.air.loading = true;
+    const seq = ++state.air.seq;
     try {
       const data = await apiGet('air_reader');
+      if (seq !== state.air.seq) return;
       state.air.data = data || { loaded: false, config: {}, groups: [] };
       state.air.loaded = true;
       // 若当前焦点在输入框内（如正在填群号或节奏参数），仅局部刷新避免打断输入或跳变
@@ -2362,7 +2655,7 @@
       if (wrap && !state.air.loaded) wrap.innerHTML = `<div class="card"><div class="callout callout-danger">${icon('alert')}<div>读空气接口加载失败：${esc(errText(err))}</div></div></div>`;
       throw err;
     } finally {
-      state.air.loading = false;
+      if (seq === state.air.seq) state.air.loading = false;
     }
   }
 
@@ -3109,6 +3402,21 @@
     const action = btn.dataset.action;
 
     switch (action) {
+      case 'stats-days':
+        state.stats.days = Number(btn.dataset.days);
+        return loadStats();
+      case 'stats-retry':
+        return loadStats();
+      case 'settings-open':
+        return openSettings(btn.dataset.module);
+      case 'settings-retry': {
+        const name = state.modules.editor.name;
+        closeSettings();
+        return openSettings(name);
+      }
+      case 'settings-close':
+      case 'settings-discard':
+        return closeSettings(action === 'settings-discard');
       case 'refresh-current':
         return refreshCurrentPage(btn);
       case 'refresh-all':
@@ -3501,9 +3809,8 @@
           const num = Number(input?.value);
           cfg[p.key] = Number.isFinite(num) ? num : Number(state.air.data?.config?.[p.key]);
         });
-        const payload = { ...(state.air.data?.config || {}), ...cfg };
         try {
-          await withBtnLoading(btn, apiPost('air_reader/update', { action: 'save_config', config: payload }));
+          await withBtnLoading(btn, apiPost('air_reader/update', { action: 'save_config', config: cfg }));
           showToast('读空气参数已保存并生效');
           await loadAirReader(true);
         } catch (err) {
@@ -3608,6 +3915,7 @@
       showToast(errText(err), 'error');
     }
     renderCurrentPage();
+    if (state.tab === 'stats') await loadStats();
   }
 
   function hideOrUpdateBridgeBannerForDirect() {
@@ -3691,6 +3999,10 @@
 
   function onChangeEvent(e) {
     const el = e.target;
+    if (el.matches('#stats-filters select')) {
+      state.stats[el.name] = el.value;
+      return loadStats();
+    }
     const inputKey = el.dataset?.input;
     if (inputKey === 'ov-preview-type') {
       state.overview.previewType = el.value;
@@ -3915,6 +4227,25 @@
 
   // ------------------------------ 启动 ------------------------------
   function bindEvents() {
+    $('#module-settings').addEventListener('cancel', (e) => {
+      e.preventDefault();
+      closeSettings();
+    });
+    $('#settings-form').addEventListener('submit', saveSettings);
+    $('#settings-form').addEventListener('input', () => {
+      const editor = state.modules.editor;
+      if (!editor?.row || editor.saving) return;
+      editor.dirty = true;
+      editor.confirmAll = false;
+      $('#settings-discard').hidden = true;
+      $('#settings-save').disabled = false;
+      $('#settings-status').textContent = '有修改尚未保存';
+    });
+    window.addEventListener('beforeunload', (e) => {
+      if (!state.modules.editor?.dirty) return;
+      e.preventDefault();
+      e.returnValue = true;
+    });
     document.addEventListener('click', (e) => {
       const nav = e.target.closest('.nav-item[data-tab]');
       if (nav) {

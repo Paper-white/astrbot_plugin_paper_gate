@@ -48,6 +48,7 @@ class MarketAPIClient:
         self.min_interval = max(0.0, float(min_interval))
         self.max_concurrency = max(1, int(max_concurrency))
         self.default_ttl = max(30, int(default_ttl))
+        self.trust_env = trust_env
         self.ttl_overrides = dict(ttl_overrides or {})
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
@@ -198,6 +199,11 @@ class MarketAPIClient:
     async def post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         """POST 请求快捷方法。"""
         return await self.request("POST", path, json_body=body)
+
+    async def retire(self) -> None:
+        """服务切换客户端后，等待旧的单飞任务自然完成再释放连接。"""
+        await asyncio.gather(*self._inflight.values(), return_exceptions=True)
+        await self.close()
 
     async def close(self) -> None:
         """取消并等待所有在途请求退出，再关闭自有连接。"""

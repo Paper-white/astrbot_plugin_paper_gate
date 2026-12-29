@@ -131,6 +131,14 @@
 
 升级后，无校验信息的旧索引、与正文不匹配的索引都会被忽略。启用长期记忆且 Embedding 可用时，后续新增记忆会尝试重建索引，首次写入可能较慢。
 
+### 用量统计（框架管理员）
+
+`/stats` 查询今日全局用量，`/stats 7d` 看近七天。可在时间前加 `token`（用量）、`model`（模型）、`tools`（工具）或 `group`（当前平台的当前群）。例如 `/stats group 7d`、`/stats tools 30d`。时间支持 `1d`、`7d`、`30d`。指令本身不调用模型。全局统计建议在私聊查询，群里发出的回复群成员也能看到。
+
+从启用新版插件后开始记录，按本机自然日保留最近 30 天的聚合值。回合、模型请求、工具调用是不同指标；已知的 Token 只合计有用量的记录，缓存命中不重复计入总数。未提供的指标显示为未知，部分上报时合计不是完整账单。统计不保存聊天正文、工具参数或私聊用户号；群统计含平台和群号。
+
+统计保存在插件数据目录的 `usage_stats.json`，通常每 5 秒合并写入，卸载时再保存。异常退出可能丢失尚未落盘的增量。每日详细维度超出 512 组后按来源合并，每组超过 32 种工具的新增工具归入 `other`。后台摘要、反思、整理、读空气判定和 Embedding 各自计量；多模型回合按最后可观察的模型归组，不代表逐模型计费。没有明确重试信息时不会从工具轮数推算重试次数。
+
 ## 附属模块帮助菜单
 
 发送 `/help` 或 `/帮助` 查看当前会话已加载且获准使用的模块。菜单不调用模型。发送 `/help <模块名或别名>` 查看具体用法：
@@ -270,6 +278,20 @@ async def on_weather(ctx: ModuleContext, event):
   await ctx.brain.memory.add("白纸姐姐喜欢茉莉花茶", event=event, source_name="白纸姐姐", importance=3)
   ```
 
+### 在附属模块中声明面板配置
+
+`HELP` 仍是必填项，`CONFIG_SCHEMA` 可选。在模块入口导出需要管理员调整的字段，不要声明密钥、内部状态或只读数据。例如给已有的限量查询功能配置条数上限：
+
+```python
+CONFIG_SCHEMA = {
+    "limit": {"type": "integer", "label": "返回条数", "default": 5, "min": 1, "max": 20},
+}
+```
+
+声明支持 `string`、`integer`、`number`、`boolean`、`string_list`、`select`。每项需要 `label`、`type`、`default`，可加 `description`。数值支持 `min`、`max`；选择项需提供 `options`，例如 `[{"value": "short", "label": "简短"}]`。模块仍要自行读取配置，并确保使用的默认值与声明一致。
+
+已有配置沿用各模块自己的 `module_config.json`。未声明的旧字段保留在文件中，不返回面板。可选的 `normalize_config(config)` 仅规整旧文件读入值；`validate_config(config)` 同步检查业务约束，非法时抛 `ValueError`；`apply_config(ctx, config)` 同步或异步更新运行时，不要在钩子里重复写盘或重入加载器。未提供应用钩子时由总控重载该模块。
+
 ### 外部独立自研 Star 插件接入
 
 如果你有一个独立安装在 `data/plugins/` 下的自研插件，想共享 Paper Gate 的长期记忆或大脑，可以直接 import 公开入口：
@@ -290,14 +312,17 @@ if brain is not None:
 
 插件已在 `metadata.yaml` 声明 AstrBot 4.30 `views` 独立视图。安装或重载插件后，AstrBot WebUI 左侧边栏「扩展页面 / 插件视图」下会出现 **「门禁与大脑面板」**（路由 `/plugin-view/paper_gate/dashboard`），无需重启 AstrBot 本体即可通过单插件热重载启用。
 
-面板通过框架注入的 Bridge SDK（`window.AstrBotPluginView` 的 `apiGet` / `apiPost`）调用下表接口，自动携带登录鉴权并适配 AstrBot 深/浅色主题，包含 6 个标签页：
+面板通过框架注入的 Bridge SDK（`window.AstrBotPluginView` 的 `apiGet` / `apiPost`）调用下表接口，自动携带登录鉴权并适配 AstrBot 深/浅色主题，主要功能如下：
 
 1. **总览**：大脑/门禁/模块/记忆核心指标卡，按全局、群号或 UMO 预览生效规则与第三方插件放行情况。
 2. **门禁与群规则**：按全局/群/UMO 切换黑白名单、单独开关大脑、任免群管理员（L0.5）、重置规则、插件与附属模块放行矩阵（明确区分「本群设置 / 继承全局」与「放行 / 禁用」）、全局与分群用户黑名单。
-3. **附属模块**：查看已加载与加载失败模块，执行重载、卸载或扫描加载新模块。
+3. **附属模块**：查看模块状态、重载、卸载或扫描新模块。读空气、CSL 皮肤日志、魔兽拍卖行支持按模块编辑配置。配置由所有使用该模块的会话共享，不改变群门禁。若其他管理员先保存或模块已重载，请刷新后重新编辑。回声示例没有可编辑参数。
 4. **大脑与人设**：全局大脑开关、按群关闭大脑名单管理、门禁 5 个全局开关，以及在线编辑 `persona/persona.md`（保存自动备份为 `persona.md.bak`、下轮对话自动生效）。
 5. **记忆库**：查看统计与长期/短期记忆，按 scope 筛选、手动添加/删除长期记忆、查看指定 UMO 的短期对话时间线并支持清空或触发反思。
 6. **读空气**：管理允许插话的群白名单（含 `allowed_groups` 为空的安全旁听提示与 `*` 全局开放警告）、调节防抖/冷却/配额参数、查看各群缓冲与最近判定状态。
+
+7. **知识库**：配置检索模式与知识库绑定。
+8. **统计中心**：查看用量趋势和分布，按时间、平台群组、模型或来源筛选。
 
 ### REST Web API
 
@@ -307,6 +332,9 @@ if brain is not None:
 |---|---|---|
 | GET | `/paper_gate/overview` | 概览（支持 query `group_id` / `umo` 预览生效规则；返回门禁配置、`policy` 默认策略、`known_groups` 活跃群、大脑开关与 provider_id、记忆统计、模块与第三方插件清单；`modules[i].allowed` 为当前预览作用域下该附属模块是否放行，`active_scope` 含 `is_implicit_silent`、`brain_allowed`（普通成员视角，不受管理员豁免影响）、`brain_admin_bypass: false` 与 `capabilities`） |
 | GET | `/paper_gate/rules` | 获取完整门禁规则 JSON |
+| GET | `/paper_gate/stats` | 可选 `days`（1–30）、`platform`、`group_id`、`model`、`source`，返回汇总、分布与筛选项。 |
+| GET | `/paper_gate/modules/config` | 返回已加载且声明配置的模块、公开字段、当前值和 `revision`。 |
+| POST | `/paper_gate/modules/config` | 提交 `name`、`values`（仅修改项）与读取时的 `revision`，成功返回更新后的模块配置。 |
 | POST | `/paper_gate/rules/update` | 更新规则，body `{"action": "set_mode"\|"set_plugin"\|"reset_scope"\|"user_blacklist"\|"brain_scope"\|"gadmin"\|"set_global_brain"\|"set_default_policy"\|"set_group_capability"\|"set_scope_item", ...}` |
 | POST | `/paper_gate/modules/control` | 模块控制，body `{"action": "load"\|"unload"\|"reload"\|"load_all", "module": "名称"}` |
 | GET | `/paper_gate/memory` | 查询长期记忆列表（query `scope`/`limit`）与指定 `umo` 的短期历史 |

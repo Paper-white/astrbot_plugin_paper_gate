@@ -37,11 +37,13 @@ class MemoryStore:
         embedding_resolver: Callable[[], Awaitable[Any | None]],
         *,
         logger: logging.Logger | Any | None = None,
+        provider_call: Callable[..., Awaitable[Any]] | None = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.config_getter = config_getter
         self.embedding_resolver = embedding_resolver
+        self._provider_call = provider_call
         self.logger = logger or logging.getLogger("paper_gate.memory")
 
         self._short_path = self.data_dir / "short_term.json"
@@ -380,18 +382,21 @@ class MemoryStore:
             self.logger.debug("解析 Embedding provider 失败: %s", exc)
             return None
 
-    async def _embed(self, texts: list[str]) -> np.ndarray | None:
+    async def _embed(self, texts: list[str], *, event: Any = None) -> np.ndarray | None:
         prov = await self._get_embedding_provider()
         if prov is None or not texts:
             return None
+
+        async def call(method: Callable, value: str | list[str]) -> Any:
+            if self._provider_call is not None:
+                return await self._provider_call("embedding", event, method, 15, value)
+            return await asyncio.wait_for(method(value), timeout=15)
+
         try:
-            vecs = await asyncio.wait_for(prov.get_embeddings(texts), timeout=15)
+            vecs = await call(prov.get_embeddings, texts)
         except AttributeError:
             try:
-                vecs = [
-                    await asyncio.wait_for(prov.get_embedding(t), timeout=15)
-                    for t in texts
-                ]
+                vecs = [await call(prov.get_embedding, t) for t in texts]
             except Exception as exc:
                 self.logger.debug("Embedding 调用失败，走降级检索: %s", exc)
                 return None
@@ -462,7 +467,7 @@ class MemoryStore:
         snapshot = self._long
         need_full = False
         if attempt_embed:
-            arr = await self._embed([clean])
+            arr = await self._embed([clean], event=event)
             async with self._lock:
                 snapshot = self._long
                 need_full = arr is not None and (
@@ -541,7 +546,11 @@ class MemoryStore:
 
         q = (query or "").strip()
         # 查询向量返回后重新取最新候选，避免旧元数据搭配已提交的新索引。
-        arr = await self._embed([q]) if q and self._index is not None else None
+        arr = (
+            await self._embed([q], event=event)
+            if q and self._index is not None
+            else None
+        )
         candidates = (
             self._long
             if allowed_scopes is None

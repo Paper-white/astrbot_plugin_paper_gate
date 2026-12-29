@@ -6,6 +6,7 @@ star_handlers_registry，也不会作为独立插件出现在 WebUI 插件列表
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import inspect
 import logging
@@ -13,11 +14,13 @@ import re
 import sys
 import time
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .gate_engine import normalize_plugin_name
+from .module_config import config_view, register_schema, validate_values
 from .sdk import ModuleContext
 
 _META_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
@@ -40,6 +43,7 @@ class LoadedModule:
     help_aliases: tuple[str, ...] = ()
     help_summary: str = ""
     help_usage: dict[str, str | Callable[[], str]] = field(default_factory=dict)
+    config_schema: dict[str, dict] = field(default_factory=dict)
 
     def register_help(self, declaration: object) -> None:
         """校验入口 HELP，在候选实例上保存独立副本，不执行动态用法函数。
@@ -148,9 +152,17 @@ class ModuleLoader:
         # 指令名/别名（小写） -> (所属模块标准名, 指令字典)
         self.command_index: dict[str, tuple[str, dict[str, Any]]] = {}
         self._help_aliases: dict[str, list[str]] = {}
+        self._lifecycle_lock = asyncio.Lock()
+        self._config_lock = getattr(self.master, "_rule_lock", None) or asyncio.Lock()
+        self._pending_views: dict[str, dict] = {}
 
     def _build_context(self, module_name: str) -> ModuleContext:
         data_dir = (self.data_base_dir / module_name).resolve()
+        if (
+            data_dir != self.data_base_dir / module_name
+            or data_dir.parent != self.data_base_dir
+        ):
+            raise ValueError("拒绝访问模块目录之外的配置")
         brain = getattr(self.master, "brain", None)
         return ModuleContext(self.master, module_name, data_dir, brain=brain)
 
@@ -299,6 +311,12 @@ class ModuleLoader:
             ValueError: 模块不存在、META 或 HELP 缺失或非法。
             Exception: 模块执行导入错误或 on_load 钩子失败（同时记入 failed_modules）。
         """
+        async with self._lifecycle_lock:
+            return await self._load_module(name_or_stem)
+
+    async def _load_module(
+        self, name_or_stem: str, *, expected: LoadedModule | None = None
+    ) -> LoadedModule:
         stem = self._find_stem_for_identifier(name_or_stem)
         if not stem:
             message = f"未找到附属模块: {name_or_stem}"
@@ -379,6 +397,12 @@ class ModuleLoader:
                 listeners=listeners,
             )
             loaded.register_help(getattr(mod, "HELP", None))
+            loaded.config_schema = register_schema(mod)
+            if expected is not None and (
+                loaded.name != expected.name
+                or loaded.config_schema != expected.config_schema
+            ):
+                raise ValueError("模块声明已改变，请重新加载模块并刷新")
             ctx = self._build_context(std_name)
             await self._run_hook(mod, "on_load", ctx)
         except BaseException as exc:
@@ -422,6 +446,10 @@ class ModuleLoader:
         Returns:
             True 表示找到并卸载了模块；False 表示该模块未在已加载列表中。
         """
+        async with self._lifecycle_lock:
+            return await self._unload_module(name_or_stem)
+
+    async def _unload_module(self, name_or_stem: str) -> bool:
         std_name = self.resolve_module_target(name_or_stem)
         loaded = self.modules.get(std_name)
         if loaded is None:
@@ -565,6 +593,89 @@ class ModuleLoader:
         if mod is None:
             return None
         return mod, cmd
+
+    def list_module_configs(self) -> list[dict[str, Any]]:
+        """列出已加载模块的公开配置，不向读取者发布未完成热应用的值。"""
+        result = []
+        for name in sorted(self.modules):
+            loaded = self.modules[name]
+            if not loaded.config_schema:
+                continue
+            if name in self._pending_views:
+                result.append(deepcopy(self._pending_views[name]))
+                continue
+            try:
+                _, stored = self._build_context(name)._config_snapshot()
+                result.append(config_view(loaded, stored))
+            except Exception:
+                self.logger.exception("无法读取附属模块 %s 的配置", name)
+        return result
+
+    async def update_module_config(
+        self, name: str, values: dict, revision: str
+    ) -> dict[str, Any]:
+        """按版本合并公开字段，保存并热应用；无应用钩子时安全替换实例。
+
+        Raises:
+            ValueError: 未声明配置、输入非法或版本冲突。
+            RuntimeError: 模块应用配置失败。
+        """
+        if not isinstance(name, str) or not isinstance(values, dict) or not values:
+            raise ValueError("模块名或配置参数非法")
+        # 旧读空气表单仅持有规则锁；内部加载方法不再次获取生命周期锁。
+        async with self._lifecycle_lock, self._config_lock:
+            loaded = self.modules.get(name)
+            if not loaded or not loaded.config_schema:
+                raise ValueError("模块未加载或未声明配置")
+            if values.keys() - loaded.config_schema.keys():
+                raise ValueError("配置含未声明字段")
+            ctx = self._build_context(loaded.name)
+            raw, stored = ctx._config_snapshot()
+            current = config_view(loaded, stored)
+            if not isinstance(revision, str) or revision != current["revision"]:
+                raise ValueError("模块配置已改变，请刷新后再保存")
+            before = stored | current["values"]
+            candidate = before | deepcopy(values)
+            validate_values(loaded.config_schema, candidate)
+            validate = getattr(loaded.module_obj, "validate_config", None)
+            if validate is not None and validate(deepcopy(candidate)) is not None:
+                raise ValueError("validate_config 必须返回 None")
+            apply = getattr(loaded.module_obj, "apply_config", None)
+
+            async def run_apply(config: dict) -> None:
+                result = apply(ctx, deepcopy(config))
+                if inspect.isawaitable(result):
+                    await result
+
+            ctx.save_config(candidate)
+            self._pending_views[name] = current
+            try:
+                if apply is not None:
+                    await run_apply(candidate)
+                else:
+                    loaded = await self._load_module(loaded.stem, expected=loaded)
+            except BaseException as exc:
+                # 安全重载在发布新实例后才释放旧资源；此时若取消，必须保留新文件。
+                if self.modules.get(name) is loaded:
+                    try:
+                        ctx._restore_config(raw)
+                    finally:
+                        if apply is not None:
+                            try:
+                                await run_apply(before)
+                            except Exception:
+                                self.logger.exception(
+                                    "附属模块 %s 恢复运行时配置失败，尝试从原文件重载",
+                                    name,
+                                )
+                                await self._load_module(loaded.stem, expected=loaded)
+                if not isinstance(exc, Exception):
+                    raise
+                self.logger.exception("附属模块 %s 应用配置失败", name)
+                raise RuntimeError("应用模块配置失败") from exc
+            finally:
+                self._pending_views.pop(name, None)
+            return config_view(loaded, candidate, legacy=False)
 
     def list_modules_info(self) -> list[dict[str, Any]]:
         """返回所有已加载模块的可 JSON 序列化摘要信息（不包含函数对象）。"""

@@ -23,6 +23,7 @@ from astrbot.core.provider.entities import LLMResponse, ProviderRequest
 
 from .memory import ChatFunc, MemoryStore
 from .tools import ToolBridge
+from .usage_capture import native_metrics, response_metrics
 
 _BRAIN_TURN_EXTRA_KEY = "_paper_gate_brain_turn"
 BRAIN_ERROR_REPLY = "请联系白纸姐姐尝试修复，或稍后重试"
@@ -51,6 +52,7 @@ class BrainService:
             data_dir=self._default_memory_dir() if data_dir is None else data_dir,
             config_getter=self._memory_cfg,
             embedding_resolver=self._resolve_embedding_provider,
+            provider_call=self._provider_call,
             logger=self.logger,
         )
         self.tools = ToolBridge(master, logger=self.logger)
@@ -340,6 +342,9 @@ class BrainService:
                 is_air_prompt or str(raw_prompt or "").startswith("【群聊读空气")
             ),
             "created_at": time.time(),
+            "started": time.monotonic(),
+            "model": model,
+            "tools": [],
         }
         event.set_extra(_BRAIN_TURN_EXTRA_KEY, turn_id)
         # 关闭流式与思考过程外发：确保拿到完整文本、不把推理过程当聊天消息发给群友，
@@ -490,11 +495,111 @@ class BrainService:
                 return text.strip()
         return ""
 
+    def on_agent_begin(self, event: Any, run_context: Any) -> None:
+        """保留原生输出回合引用，收尾时只读取已经发布的事件。"""
+        try:
+            rec = self._pending_turns.get(event.get_extra(_BRAIN_TURN_EXTRA_KEY))
+            if rec is not None:
+                rec["turn"] = getattr(run_context.context, "_output_turn", None)
+        except Exception:
+            self.logger.debug("无法关联原生输出回合")
+
+    def on_tool_start(self, event: Any, tool: Any) -> None:
+        """只收集实际启动的工具名，不保存参数或工具对象。"""
+        try:
+            rec = self._pending_turns.get(event.get_extra(_BRAIN_TURN_EXTRA_KEY))
+            if rec is not None:
+                rec["multi_step"] = True
+                name = tool if isinstance(tool, str) else getattr(tool, "name", None)
+                if isinstance(name, str) and name:
+                    rec["tools"].append(name)
+        except Exception:
+            self.logger.debug("无法采集工具名")
+
+    def _record_usage(
+        self, source: str, event: Any, status: str, started: float, metrics: dict
+    ) -> None:
+        try:
+            store = getattr(self.master, "usage_stats", None)
+            if store is None:
+                return
+            platform = group_id = ""
+            if event is not None:
+                platform = getattr(event, "get_platform_name", lambda: "")() or ""
+                if isinstance(event, _UMOEvent):
+                    parts = event.unified_msg_origin.split(":")
+                    if len(parts) != 3 or parts[1] not in (
+                        "GroupMessage",
+                        "FriendMessage",
+                    ):
+                        platform = ""
+                    elif parts[1] == "GroupMessage":
+                        group_id = parts[2]
+                elif not getattr(event, "is_private_chat", lambda: True)():
+                    group_id = getattr(event, "get_group_id", lambda: "")() or ""
+            store.record(
+                source=source,
+                platform=platform,
+                group_id=str(group_id),
+                status=status,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                **metrics,
+            )
+        except Exception:
+            self.logger.debug("模型用量统计写入失败")
+
+    def _settle_usage(self, event: Any, rec: dict) -> None:
+        try:
+            status = event.get_extra("_paper_gate_usage_status")
+            if status not in ("timeout", "error", "cancelled"):
+                status = (
+                    "error" if event.get_extra("_paper_gate_brain_failed") else "ok"
+                )
+            try:
+                metrics = native_metrics(rec.get("turn"), event)
+            except Exception:
+                self.logger.debug("原生回合用量不可用")
+                metrics = {}
+            fallback = rec.get("response_metrics", {})
+            # 最终回复只代表末次请求，不能补到多步回合或与原生用量相加。
+            if (
+                not rec.get("multi_step")
+                and not metrics.get("tools")
+                and metrics.get("calls") in (None, 1)
+                and not any(key.endswith("_tokens") for key in metrics)
+            ):
+                metrics = fallback | metrics
+            metrics.setdefault("calls", None)
+            if not metrics.get("model"):
+                metrics["model"] = fallback.get("model") or rec.get("model") or ""
+            if not metrics.get("tools"):
+                metrics["tools"] = rec.get("tools", [])
+            self._record_usage(
+                "air_reply" if rec.get("allow_prefix_silent") else "chat",
+                event,
+                status,
+                rec["started"],
+                metrics,
+            )
+        except Exception:
+            self.logger.debug("大脑回合用量结算失败")
+
     def on_llm_response(self, event: Any, response: LLMResponse) -> None:
         """on_llm_response 钩子逻辑：跳过工具调用中间轮，记录最终文本到待收尾回合。"""
         turn_id = event.get_extra(_BRAIN_TURN_EXTRA_KEY)
         if not turn_id or turn_id not in self._pending_turns:
             return
+        rec = self._pending_turns[turn_id]
+        if (
+            response.tools_call_name
+            or response.role == "tool"
+            or "response_metrics" in rec
+        ):
+            rec["multi_step"] = True
+        try:
+            rec["response_metrics"] = response_metrics(response)
+        except Exception:
+            self.logger.debug("响应未提供可用统计")
         # 4.30.5 原生失败通常绕过本钩子；兼容仍会把错误响应交给钩子的调用方。
         if response.role == "err":
             event.set_extra("_paper_gate_brain_failed", True)
@@ -568,6 +673,8 @@ class BrainService:
         try:
             turn_id = event.get_extra(_BRAIN_TURN_EXTRA_KEY)
             rec = self._pending_turns.pop(turn_id, None) if turn_id else None
+            if rec:
+                self._settle_usage(event, rec)
             event.set_extra(_BRAIN_TURN_EXTRA_KEY, None)
             if not rec or event.get_extra("_paper_gate_brain_failed"):
                 return ""
@@ -612,12 +719,59 @@ class BrainService:
         """丢弃当前事件关联的大脑回合（被捂嘴或超时取消），不写入短期记忆。"""
         turn_id = event.get_extra(_BRAIN_TURN_EXTRA_KEY)
         if turn_id:
-            self._pending_turns.pop(turn_id, None)
+            rec = self._pending_turns.pop(turn_id, None)
+            if rec:
+                self._settle_usage(event, rec)
         event.set_extra(_BRAIN_TURN_EXTRA_KEY, None)
 
     def _track_task(self, task: asyncio.Task[Any]) -> None:
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
+
+    async def _provider_call(
+        self,
+        source: str,
+        event: Any,
+        method: Any,
+        timeout: float | None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """一次实际的直接调用独立计量，保留调用方原有超时与异常语义。"""
+        started = time.monotonic()
+        status = "error"
+        response = None
+        try:
+            request = method(*args, **kwargs)
+            response = (
+                await request
+                if timeout is None
+                else await asyncio.wait_for(request, timeout)
+            )
+            status = "ok"
+            return response
+        except TimeoutError:
+            status = "timeout"
+            raise
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        finally:
+            metrics = {}
+            try:
+                if response is not None:
+                    if getattr(response, "role", None) == "err":
+                        status = "error"
+                    metrics = response_metrics(response)
+                if not metrics.get("model"):
+                    provider = getattr(method, "__self__", None)
+                    model = getattr(provider, "model", None)
+                    if isinstance(model, str):
+                        metrics["model"] = model
+            except Exception:
+                self.logger.debug("直接调用未提供可用统计")
+            metrics["calls"] = 1
+            self._record_usage(source, event, status, started, metrics)
 
     async def _compress_bg(self, umo: str) -> None:
         try:
@@ -627,14 +781,15 @@ class BrainService:
             timeout = float(self._brain_cfg().get("turn_timeout", 120))
 
             async def _chat(prompt: str, system_prompt: str) -> str:
-                resp = await asyncio.wait_for(
-                    prov.text_chat(
-                        prompt=prompt,
-                        contexts=[],
-                        system_prompt=system_prompt,
-                        func_tool=None,
-                    ),
-                    timeout=timeout,
+                resp = await self._provider_call(
+                    "summary",
+                    _UMOEvent(umo),
+                    prov.text_chat,
+                    timeout,
+                    prompt=prompt,
+                    contexts=[],
+                    system_prompt=system_prompt,
+                    func_tool=None,
                 )
                 return str(getattr(resp, "completion_text", "") or "")
 
@@ -654,6 +809,7 @@ class BrainService:
         persist: bool = True,
         use_memory: bool = True,
         include_short_contexts: bool = True,
+        _reflection_umo: str | None = None,
     ) -> str:
         """不经过消息管道直接获取大脑模型的一次回复（不触发第三方工具循环）。
 
@@ -667,6 +823,7 @@ class BrainService:
             persist: 是否把本轮追加进自研短期历史。
             use_memory: 是否注入召回的长期记忆。
             include_short_contexts: 是否传入该会话的短期对话历史（读空气判定等无状态调用可传 False）。
+            _reflection_umo: 内部反思调用的目标会话，仅用于用量归属。
 
         Returns:
             模型回复文本（失败时抛异常由调用方捕获）。
@@ -692,14 +849,21 @@ class BrainService:
                 self.logger.debug("对话前长期记忆召回失败，跳过注入: %s", exc)
 
         timeout = float(self._brain_cfg().get("turn_timeout", 120))
-        resp = await asyncio.wait_for(
-            prov.text_chat(
-                prompt=prompt,
-                contexts=contexts,
-                system_prompt=sys_prompt,
-                func_tool=None,
-            ),
-            timeout=timeout,
+        source = "air_judge" if not include_short_contexts else "other"
+        usage_event = event
+        if _reflection_umo is not None:
+            source = "reflection"
+            if _reflection_umo != umo:
+                usage_event = _UMOEvent(_reflection_umo)
+        resp = await self._provider_call(
+            source,
+            usage_event,
+            prov.text_chat,
+            timeout,
+            prompt=prompt,
+            contexts=contexts,
+            system_prompt=sys_prompt,
+            func_tool=None,
         )
         text = str(getattr(resp, "completion_text", "") or "").strip()
         if persist and text and not self.is_silent_reply(text):
@@ -732,6 +896,7 @@ class BrainService:
             extra_system_prompt="你是精确的记忆提取器，只输出 JSON 数组，不要输出多余解释。",
             persist=False,
             use_memory=False,
+            _reflection_umo=target_umo,
         )
         # 提取 JSON 数组（兼容模型包 ```json 代码块）
         start = resp_text.find("[")
@@ -780,7 +945,11 @@ class BrainService:
             if prov is not None:
 
                 async def _chat(prompt: str, system_prompt: str) -> str:
-                    resp = await prov.text_chat(
+                    resp = await self._provider_call(
+                        "organize",
+                        None,
+                        prov.text_chat,
+                        None,
                         prompt=prompt,
                         contexts=[],
                         system_prompt=system_prompt,

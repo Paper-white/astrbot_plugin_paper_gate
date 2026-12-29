@@ -392,7 +392,7 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 
 .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
 .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
-.grid-modules { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 14px; }
+.grid-modules { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(290px, 100%), 1fr)); gap: 14px; overflow-wrap: anywhere; }
 
 .stat-card {
   background: var(--pg-surface);
@@ -1042,6 +1042,52 @@ table.pg-table { width: 100%; border-collapse: collapse; font-size: 12.5px; min-
 .modal-actions { display: flex; justify-content: flex-end; gap: 10px; }
 @keyframes pg-fade-in { from { opacity: 0; } to { opacity: 1; } }
 @keyframes pg-modal-in { from { opacity: 0; transform: scale(0.97) translateY(6px); } to { opacity: 1; transform: none; } }
+
+/* ---------- 统计中心 ---------- */
+.main-wrap:has(#stats-filters) .global-search { display: none; }
+#stats-filters label { min-width: 0; color: var(--pg-text-2); font-size: 12px; }
+#stats-filters select { margin-top: 5px; }
+#stats-results { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+#stats-results .stat-card:nth-child(3) { background: linear-gradient(120deg, var(--pg-primary-soft), transparent), var(--pg-surface); border-color: var(--pg-primary-border); }
+.stats-breakdown { min-width: 0; }
+.stats-rows { max-height: 360px; overflow-y: auto; padding-right: 6px; }
+.stats-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 10px; padding-top: 13px; }
+.stats-bar { grid-column: 1 / -1; height: 5px; background: var(--pg-neutral-bg); border-radius: 5px; }
+.stats-bar > div { height: 100%; border-radius: inherit; background: var(--pg-primary); }
+.stats-row .muted { grid-column: 1 / -1; }
+@media (min-width: 700px) {
+  #stats-results > .stats-breakdown .stats-row { grid-template-columns: 96px minmax(0, 1fr) 85px minmax(190px, 44%); }
+  #stats-results > .stats-breakdown .stats-bar { grid-column: 2; grid-row: 1; }
+  #stats-results > .stats-breakdown .muted { grid-column: 4; }
+}
+@media (max-width: 600px) {
+  #stats-results .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  #stats-results .stat-card { padding: 12px; gap: 5px; }
+  #stats-results .stat-value { font-size: 19px; }
+}
+
+/* ---------- 模块配置 ---------- */
+#module-settings {
+  width: min(580px, 94vw);
+  max-height: 90dvh;
+  border: 1px solid var(--pg-border);
+  border-radius: var(--pg-radius);
+  box-shadow: var(--pg-shadow-lg);
+  background: var(--pg-surface);
+  color: var(--pg-text);
+  overflow-wrap: anywhere;
+  padding: 18px;
+}
+#module-settings::backdrop { background: var(--pg-overlay); }
+#module-settings [hidden] { display: none; }
+#module-settings .card-header { align-items: center; }
+#module-settings .card-actions { justify-content: flex-end; }
+#settings-fields { border: 0; margin: 0; padding: 0 6px 0 0; min-width: 0; max-height: 52dvh; overflow-y: auto; }
+#settings-fields .field-group { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px; padding: 12px 0; border-top: 1px solid var(--pg-border); }
+#settings-fields :is(.field-hint, .input, .select, .textarea) { grid-column: 1 / -1; margin: 0; white-space: pre-wrap; }
+#settings-fields [type="checkbox"] { accent-color: var(--pg-primary); width: 18px; height: 18px; }
+#settings-status { margin: 12px 0; color: var(--pg-text-2); }
+#settings-status:has(+ .card-actions #settings-save:not(:disabled)) { color: var(--pg-warn); }
 
 /* ---------- 响应式 ---------- */
 @media (max-width: 1240px) {

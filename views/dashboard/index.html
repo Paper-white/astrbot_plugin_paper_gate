@@ -18,6 +18,7 @@
     <symbol id="i-db" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></symbol>
     <symbol id="i-ear" viewBox="0 0 24 24"><path d="M6 8.5a6 6 0 1 1 12 0c0 3-2.5 4-3.5 5.5S13.5 20 10.5 20A3.5 3.5 0 0 1 7 16.5"/><path d="M9 9a3 3 0 0 1 6 0c0 1.5-1.5 2-2 3"/></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-15.5-6.4L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 15.5 6.4L21 16"/><path d="M21 21v-5h-5"/></symbol>
+    <symbol id="i-stats" viewBox="0 0 24 24"><path d="M3 3v18h18M8 16v-5m5 5V5m5 11V8"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
@@ -52,6 +53,9 @@
       <nav class="nav-list" id="nav-list" aria-label="主导航">
         <button class="nav-item active" data-tab="overview">
           <svg class="icon"><use href="#i-overview"></use></svg><span class="nav-label">总览</span>
+        </button>
+        <button class="nav-item" data-tab="stats">
+          <svg class="icon"><use href="#i-stats"></use></svg><span class="nav-label">统计中心</span>
         </button>
         <button class="nav-item" data-tab="rules">
           <svg class="icon"><use href="#i-shield"></use></svg><span class="nav-label">门禁与群规则</span>
@@ -99,6 +103,21 @@
 
   <div class="toast-stack" id="toast-stack" aria-live="assertive"></div>
   <div class="modal-root" id="modal-root"></div>
+  <dialog id="module-settings" aria-labelledby="settings-title">
+    <div class="card-header">
+      <h2 class="card-title" id="settings-title"></h2>
+      <button class="icon-btn" data-action="settings-close" aria-label="关闭配置"><svg class="icon"><use href="#i-x"></use></svg></button>
+    </div>
+    <form id="settings-form">
+      <fieldset id="settings-fields"></fieldset>
+      <div id="settings-status" class="small muted" role="status"></div>
+      <div class="card-actions">
+        <button type="button" class="btn btn-secondary" data-action="settings-close">关闭</button>
+        <button type="button" class="btn btn-danger-soft" id="settings-discard" data-action="settings-discard" hidden>放弃修改并关闭</button>
+        <button type="submit" class="btn btn-primary" id="settings-save" hidden>保存配置</button>
+      </div>
+    </form>
+  </dialog>
 
   <script src="./app.js" defer></script>
 </body>

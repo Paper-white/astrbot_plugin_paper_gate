@@ -8,10 +8,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from typing import Any
 
+from ...module_config import validate_values
 from ...sdk import ModuleContext, command
 from .client import MarketAPIClient, MarketAPIError
 from .domain import MARKET_DISPLAY_NAMES, resolve_market_key
@@ -67,10 +69,51 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "trust_env_proxy": False,
 }
 
+CONFIG_SCHEMA = {
+    "default_market": {
+        "type": "select",
+        "label": "默认市场",
+        "default": "pvp-alliance",
+        "options": [
+            {"value": key, "label": name} for key, name in MARKET_DISPLAY_NAMES.items()
+        ],
+    },
+    "timeout": {
+        "type": "number",
+        "label": "请求超时（秒）",
+        "default": 15.0,
+        "min": 0.1,
+        "max": 300,
+    },
+    "min_interval_sec": {
+        "type": "number",
+        "label": "最小请求间隔（秒）",
+        "default": 0.8,
+        "min": 0,
+        "max": 300,
+    },
+    "max_concurrency": {
+        "type": "integer",
+        "label": "最大并发请求数",
+        "default": 2,
+        "min": 1,
+        "max": 32,
+    },
+    "default_cache_ttl_sec": {
+        "type": "integer",
+        "label": "默认缓存时长（秒）",
+        "default": 300,
+        "min": 30,
+        "description": "部分接口有独立缓存时长，修改后仅影响新写入的缓存。",
+    },
+    "trust_env_proxy": {"type": "boolean", "label": "使用系统代理", "default": False},
+}
+
 # 模块级服务单例：on_load 创建，on_unload 关闭，供指令与 get_llm_tools 共用缓存
 _service: WowMarketService | None = None
 _client: MarketAPIClient | None = None
 _unloaded = False
+_retiring: dict[asyncio.Task[None], MarketAPIClient] = {}
 
 
 def _merged_config(ctx: ModuleContext) -> dict[str, Any]:
@@ -83,6 +126,70 @@ def _merged_config(ctx: ModuleContext) -> dict[str, Any]:
     return cfg
 
 
+def _make_client(cfg: dict[str, Any]) -> MarketAPIClient:
+    return MarketAPIClient(
+        timeout=float(cfg["timeout"]),
+        min_interval=float(cfg["min_interval_sec"]),
+        max_concurrency=int(cfg["max_concurrency"]),
+        trust_env=bool(cfg["trust_env_proxy"]),
+        default_ttl=int(cfg["default_cache_ttl_sec"]),
+    )
+
+
+def normalize_config(config: dict[str, Any]) -> dict[str, Any]:
+    """将旧文件中的市场别名、数字字符串转为面板支持的标准值。"""
+    if "default_market" in config:
+        try:
+            config["default_market"] = resolve_market_key(config["default_market"])
+        except ValueError:
+            config["default_market"] = DEFAULT_CONFIG["default_market"]
+    if "timeout" in config:
+        config["timeout"] = float(config["timeout"])
+    if "min_interval_sec" in config:
+        config["min_interval_sec"] = max(0.0, float(config["min_interval_sec"]))
+    if "max_concurrency" in config:
+        config["max_concurrency"] = max(1, int(config["max_concurrency"]))
+    if "default_cache_ttl_sec" in config:
+        config["default_cache_ttl_sec"] = max(30, int(config["default_cache_ttl_sec"]))
+    return config
+
+
+def validate_config(config: dict[str, Any]) -> None:
+    """校验市场及请求参数，市场选项以领域层支持的键为准。"""
+    validate_values(CONFIG_SCHEMA, config)
+
+
+def _retired(task: asyncio.Task[None]) -> None:
+    _retiring.pop(task, None)
+    if not task.cancelled() and (error := task.exception()):
+        logger.error("旧行情客户端关闭失败", exc_info=error)
+
+
+async def apply_config(ctx: ModuleContext, config: dict[str, Any]) -> None:
+    """保留指令和工具共用的服务；仅在连接或并发参数变动时切换客户端。"""
+    global _client
+    if _unloaded or _client is None or _service is None:
+        raise RuntimeError("拍卖行模块未初始化")
+    cfg = DEFAULT_CONFIG | config
+    market = resolve_market_key(cfg["default_market"])
+    old = _client
+    if (old.timeout, old.max_concurrency, old.trust_env) != (
+        cfg["timeout"],
+        cfg["max_concurrency"],
+        cfg["trust_env_proxy"],
+    ):
+        # 先构造成功再发布；旧请求可完成，之后的请求走新连接池和独立缓存。
+        new = _make_client(cfg)
+        task = asyncio.create_task(old.retire())
+        _retiring[task] = old
+        task.add_done_callback(_retired)
+        _client = _service.client = new
+    else:
+        old.min_interval = float(cfg["min_interval_sec"])
+        old.default_ttl = int(cfg["default_cache_ttl_sec"])
+    _service.default_market = market
+
+
 def _get_or_init_service(ctx: ModuleContext) -> WowMarketService:
     """惰性获取或初始化模块行情服务（兼容直接调用指令而未经 on_load 的测试场景）。"""
     global _service, _client
@@ -91,13 +198,7 @@ def _get_or_init_service(ctx: ModuleContext) -> WowMarketService:
     if _service is not None and _client is not None and not _client._closed:
         return _service
     cfg = _merged_config(ctx)
-    _client = MarketAPIClient(
-        timeout=float(cfg["timeout"]),
-        min_interval=float(cfg["min_interval_sec"]),
-        max_concurrency=int(cfg["max_concurrency"]),
-        trust_env=bool(cfg["trust_env_proxy"]),
-        default_ttl=int(cfg["default_cache_ttl_sec"]),
-    )
+    _client = _make_client(cfg)
     try:
         default_mk = resolve_market_key(str(cfg["default_market"]))
     except ValueError:
@@ -123,6 +224,8 @@ async def on_unload(ctx: ModuleContext) -> None:
     _client = None
     if client is not None:
         await client.close()
+    if _retiring:
+        await asyncio.gather(*(old.close() for old in _retiring.values()), *_retiring)
     logger.info("魔兽世界拍卖行模块已卸载")
 
 

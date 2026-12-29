@@ -89,6 +89,68 @@ class GateWebAPI:
     # ------------------------------------------------------------------
     # 门禁与概览接口
     # ------------------------------------------------------------------
+    async def get_stats(self) -> Any:
+        """按自然日和精确条件查询用量；拒绝拼错或重复的筛选条件。"""
+        try:
+            query = request.query
+            keys = ("platform", "group_id", "source", "model")
+            if any(
+                key not in (*keys, "days") or len(query.getlist(key)) != 1
+                for key in query.keys()
+            ):
+                return self._bad("统计参数未知或重复")
+            days = query.get("days", "1")
+            if not (
+                1 <= len(days) <= 2
+                and days.isascii()
+                and days.isdecimal()
+                and 1 <= int(days) <= 30
+            ):
+                return self._bad("days 必须为 1 至 30 的整数")
+            filters = {key: query.get(key, "") for key in keys}
+            if any(
+                len(value) > 256 or value.strip() != value or not value.isprintable()
+                for value in filters.values()
+            ):
+                return self._bad("统计筛选条件格式不正确")
+            return self._ok(self.gate.usage_stats.summary(days=int(days), **filters))
+        except Exception as exc:
+            logger.error("读取统计失败 (%s)", type(exc).__name__)
+            return self._bad("暂时无法读取用量统计", 500)
+
+    async def get_module_configs(self) -> Any:
+        """读取加载器公开的模块配置。"""
+        try:
+            return self._ok({"modules": self.gate.loader.list_module_configs()})
+        except Exception as exc:
+            logger.error("读取模块配置失败 (%s)", type(exc).__name__)
+            return self._bad("读取模块配置失败", 500)
+
+    async def update_module_config(self) -> Any:
+        """加载器在同一把锁内校验版本、合并并保存模块配置。"""
+        try:
+            body = await self._json_body()
+            if body is None or body.keys() != {"name", "values", "revision"}:
+                return self._bad("请提供 name、values、revision")
+            name, values, revision = body["name"], body["values"], body["revision"]
+            if not isinstance(values, dict) or any(
+                not isinstance(s, str)
+                or not s
+                or s.strip() != s
+                or not s.isprintable()
+                or len(s) > 256
+                for s in (name, revision)
+            ):
+                return self._bad("模块名、配置对象或版本格式不正确")
+            row = await self.gate.loader.update_module_config(name, values, revision)
+            return self._ok(row)
+        except ValueError:
+            # 模块自定义校验可能把原始配置拼进异常，禁止透传。
+            return self._bad("模块配置无效或版本已变更，请刷新后检查配置")
+        except Exception as exc:
+            logger.error("保存模块配置失败 (%s)", type(exc).__name__)
+            return self._bad("保存模块配置失败", 500)
+
     async def overview(self) -> Any:
         """获取门禁、大脑与模块运行概览。"""
         try:
@@ -783,10 +845,18 @@ class GateWebAPI:
     def _save_air_reader_config(self, cfg: dict[str, Any]) -> None:
         path = self._air_reader_config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        _write_module_config(path, cfg)
+        # 旧面板只读写已知字段；避免把未展示的配置回传给浏览器或覆盖掉。
+        raw = json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
+        if not isinstance(raw, dict):
+            raise ValueError("读空气配置文件不是 JSON 对象")
+        _write_module_config(path, raw | cfg)
         rt = self._air_reader_runtime()
         if rt is not None:
-            rt.config = dict(cfg)
+            update = getattr(rt, "update_config", None)
+            if callable(update):
+                update(dict(cfg))
+            else:
+                rt.config = dict(cfg)
 
     def _air_reader_payload(self) -> dict[str, Any]:
         loader = self.gate.loader

@@ -20,6 +20,7 @@ import httpx
 from astrbot.api.message_components import File as CompFile
 from astrbot.api.message_components import Reply as CompReply
 
+from ...module_config import validate_values
 from ...sdk import CONTINUE, STOP, ModuleContext, command, on_message
 
 logger = logging.getLogger("paper_gate.csl_log")
@@ -48,7 +49,35 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auto_analyze": True,
 }
 
-_DEFAULT_PATTERN = r"CustomSkinLoader.*\.log$"
+CONFIG_SCHEMA = {
+    "filename_pattern": {
+        "type": "string",
+        "label": "日志文件名正则",
+        "default": DEFAULT_CONFIG["filename_pattern"],
+    },
+    "max_size_mb": {
+        "type": "number",
+        "label": "文件大小上限（MB）",
+        "default": 2,
+        "min": 0.001,
+        "max": 100,
+    },
+    "show_loadlist": {
+        "type": "boolean",
+        "label": "显示皮肤站加载列表",
+        "default": True,
+    },
+    "max_listed_sites": {
+        "type": "integer",
+        "label": "最多显示站点数",
+        "default": 15,
+        "min": 1,
+    },
+    "stale_days": {"type": "integer", "label": "日志过期天数", "default": 3, "min": 0},
+    "auto_analyze": {"type": "boolean", "label": "自动解析群文件", "default": True},
+}
+
+_DEFAULT_PATTERN = DEFAULT_CONFIG["filename_pattern"]
 _TOO_LARGE_TEXT = (
     "文件太大啦（＞{max_mb}MB）～ 这么大的日志一般是累积太久导致的，"
     "建议：先关闭游戏 → 删除旧的日志文件 → 重新启动游戏 → "
@@ -653,6 +682,24 @@ def _load_cfg(ctx: ModuleContext) -> dict[str, Any]:
     _CONFIG.clear()
     _CONFIG.update(cfg)
     return dict(_CONFIG)
+
+
+def validate_config(config: dict[str, Any]) -> None:
+    """按文件匹配时使用的相同标记检查正则，避免保存后静默回退。"""
+    validate_values(CONFIG_SCHEMA, config)
+    pattern = config.get("filename_pattern", _DEFAULT_PATTERN)
+    if not pattern.strip():
+        raise ValueError("日志文件名正则不能为空")
+    try:
+        re.compile(pattern, re.IGNORECASE)
+    except (re.error, OverflowError, RecursionError) as exc:
+        raise ValueError("日志文件名正则无效") from exc
+
+
+def apply_config(ctx: ModuleContext, config: dict[str, Any]) -> None:
+    """替换配置快照，已开始解析的文件仍沿用原有大小限制。"""
+    global _CONFIG
+    _CONFIG = DEFAULT_CONFIG | config
 
 
 def on_load(ctx: ModuleContext) -> None:

@@ -27,6 +27,7 @@ from astrbot.core.utils.active_event_registry import active_event_registry
 from . import brain_api
 from .brain import BrainService
 from .brain.service import BRAIN_ERROR_REPLY
+from .brain.usage_stats import UsageStats
 from .gate_engine import PLUGIN_NAME, GateEngine, normalize_plugin_name
 from .guards import (
     _capture_brain_error,
@@ -37,6 +38,7 @@ from .guards import (
 )
 from .module_loader import LoadedModule, ModuleLoader
 from .sdk import CONTINUE, STOP
+from .stats_commands import stats_reply
 from .web_api import GateWebAPI
 
 
@@ -96,6 +98,7 @@ class PaperGate(Star):
             star_instance=self,
             logger=self.logger,
         )
+        self.usage_stats = UsageStats(self.loader.data_base_dir.parent)
         self.brain = BrainService(self, logger=self.logger)
         self.web_api = GateWebAPI(self)
         # 每个 UMO 只允许一个未领取的读空气合成事件，任务对象由热加载模块持有。
@@ -123,6 +126,24 @@ class PaperGate(Star):
             self.web_api.update_rules,
             ["POST"],
             "更新门禁规则",
+        )
+        self.context.register_web_api(
+            "/paper_gate/stats",
+            self.web_api.get_stats,
+            ["GET"],
+            "查询大脑用量统计",
+        )
+        self.context.register_web_api(
+            "/paper_gate/modules/config",
+            self.web_api.get_module_configs,
+            ["GET"],
+            "查询附属模块配置",
+        )
+        self.context.register_web_api(
+            "/paper_gate/modules/config",
+            self.web_api.update_module_config,
+            ["POST"],
+            "更新附属模块配置",
         )
         self.context.register_web_api(
             "/paper_gate/modules/control",
@@ -246,6 +267,8 @@ class PaperGate(Star):
             await self.brain.close()
         except Exception as exc:
             self.logger.warning("关闭大脑后台任务异常: %s", exc)
+        finally:
+            await self.usage_stats.close()
 
     # ------------------------------------------------------------------
     # LLM 钩子：只对带大脑回合标记的事件生效（保护 paper_gate 永不被 guards 裁掉）
@@ -255,6 +278,20 @@ class PaperGate(Star):
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
         await self.brain.on_llm_request(event, req)
+
+    @filter.on_agent_begin(priority=10000)
+    async def brain_agent_begin_hook(
+        self, event: AstrMessageEvent, run_context: Any
+    ) -> None:
+        """仅由大脑服务关联受控回合的原生执行上下文。"""
+        self.brain.on_agent_begin(event, run_context)
+
+    @filter.on_using_llm_tool(priority=10000)
+    async def brain_tool_start_hook(
+        self, event: AstrMessageEvent, tool: Any, tool_args: Any
+    ) -> None:
+        """统计实际触发的工具，不采集参数。"""
+        self.brain.on_tool_start(event, tool)
 
     @filter.on_llm_response(priority=-1000)
     async def brain_llm_response_hook(
@@ -401,7 +438,8 @@ class PaperGate(Star):
                 raw_token = parts[0]
                 command, _, bot = raw_token.partition("@")
                 cmd_token = command.lower()
-                if cmd_token.removeprefix("/") in {"help", "帮助"} and (
+                builtin = cmd_token.removeprefix("/")
+                if builtin in {"help", "帮助", "stats"} and (
                     cmd_token.startswith("/")
                     or bot
                     or getattr(event, "is_at_or_wake_command", False)
@@ -410,7 +448,17 @@ class PaperGate(Star):
                         event.should_call_llm(True)
                         event.stop_event()
                         return
-                    yield event.plain_result(self._module_help(event, parts[1:]))
+                    if builtin == "stats":
+                        try:
+                            reply = stats_reply(self.usage_stats, event, parts[1:])
+                        except Exception as exc:
+                            self.logger.warning(
+                                "查询用量统计失败 (%s)", type(exc).__name__
+                            )
+                            reply = "暂时无法读取用量统计。"
+                    else:
+                        reply = self._module_help(event, parts[1:])
+                    yield event.plain_result(reply)
                     event.stop_event()
                     event.should_call_llm(True)
                     return
@@ -528,13 +576,14 @@ class PaperGate(Star):
             except Exception as exc:
                 self.logger.warning("大脑故障提示发送失败 (%s)", type(exc).__name__)
 
-        def abort() -> None:
+        def abort(status: str = "cancelled") -> None:
             if abort not in self._turn_aborts:
                 return
             self._turn_aborts.remove(abort)
             timer.cancel()
             self._clear_discarded_llm_result(event)
             event.should_call_llm(True)
+            event.set_extra("_paper_gate_usage_status", status)
             self.brain.discard_pending_turn(event)
             if air is not None:
                 air.finish("")
@@ -547,14 +596,18 @@ class PaperGate(Star):
         def expire() -> None:
             if abort in self._turn_aborts:
                 # abort 自身也会写入停止标记，必须先区分外部中断和真实超时。
-                notify = (
-                    air is None
-                    and not event.is_stopped()
-                    and not event.get_extra("agent_stop_requested")
-                    and not event.get_extra("agent_user_aborted")
-                    and not event.get_extra("_paper_gate_discard_llm_result")
+                interrupted = (
+                    event.is_stopped()
+                    or event.get_extra("agent_stop_requested")
+                    or event.get_extra("agent_user_aborted")
+                    or event.get_extra("_paper_gate_discard_llm_result")
                 )
-                abort()
+                notify = air is None and not interrupted
+                abort(
+                    "cancelled"
+                    if interrupted or muted() or (air is not None and air.cancelled)
+                    else "timeout"
+                )
                 if notify:
                     task = loop.create_task(notify_failure())
                     self._turn_aborts.add(task.cancel)
@@ -593,6 +646,7 @@ class PaperGate(Star):
                 event, event.get_result()
             ):
                 self.logger.warning("大脑原生 Agent 请求失败 (umo=%s)", umo)
+                event.set_extra("_paper_gate_usage_status", "error")
                 self.brain.discard_pending_turn(event)
                 if not event.is_stopped():
                     await notify_failure()
@@ -604,6 +658,7 @@ class PaperGate(Star):
                     )
                 except Exception:
                     self.logger.exception("大脑回合收尾异常 (umo=%s)", umo)
+                    abort("error")
                     return
             if abort not in self._turn_aborts:
                 return
@@ -612,6 +667,9 @@ class PaperGate(Star):
                 air.finish(reply)
             elif reply:
                 self._sync_air_reader_bot_sent(event, reply)
+        except Exception as exc:
+            abort("timeout" if isinstance(exc, TimeoutError) else "error")
+            raise
         finally:
             abort()
             event.set_extra("_paper_gate_turn_deadline", None)
@@ -1068,6 +1126,7 @@ async def gate_help(self: PaperGate, event: AstrMessageEvent):
         "  /gate load|unload|reload [模块名] —— 管理附属模块（reload 不带参数重载全部）\n"
         "  /gate brain <on|off> [群号] —— 开关全局或单群大脑（白名单群需 /gate allow brain 才会回话）\n"
         "  /gate memory <stats|clear_short|reflect> —— 管理记忆库\n"
+        "  /stats [token|group|model|tools] [1d|7d|30d] —— 框架管理员查询用量，默认今日，group 仅查当前群\n"
         "  /gate gadmin <add|del|list> [用户ID] [群号] —— 设置/查询群管理员（仅 L1 可操作）\n"
         "提示：被设为群管理员(L0.5)的成员可在本群用 /gate allow /deny /mode /list 管理本群插件，不能开启全局禁用的插件。"
     )
