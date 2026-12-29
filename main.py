@@ -392,11 +392,21 @@ class PaperGate(Star):
                 return
 
         # 5. 自研大脑接管：
-        # a) 读空气等后台模块通过 StarTools.create_event 投递的带 _paper_gate_air_reply 标记合成事件；
+        # a) 读空气等后台模块通过 StarTools.create_event 投递的带专属标记合成事件；
         # b) 用户普通消息（被 @ 或唤醒前缀触发且未被其他处理器消费）
         umo = str(getattr(event, "unified_msg_origin", "") or "")
+        msg_obj = getattr(event, "message_obj", None)
+        is_air_event = bool(
+            getattr(msg_obj, "_paper_gate_air_wakeup", False)
+            or getattr(event, "_paper_gate_air_wakeup", False)
+        )
         pending_air = self.air_wakeup_queue.get(umo)
-        is_air_wakeup = bool(pending_air)
+        # 只有带插话标记的合成事件才允许消费插话队列；
+        # 普通用户消息即使 UMO 相同也不抢走插话任务（防止插话事件随后空跑触发默认 LLM）。
+        is_air_wakeup = bool(pending_air) and (
+            is_air_event
+            or (not text and getattr(event, "is_at_or_wake_command", False))
+        )
         if self._is_muted(umo):
             # 捂嘴禁言期：读空气插话静默丢弃；普通唤醒闲聊不交给大脑；
             # 后续第三方功能指令照常执行，由 priority=-10000 的 whitelist_last_guard 兜底阻断默认 LLM。
@@ -530,6 +540,12 @@ class PaperGate(Star):
                     reply = await self.brain.finalize_turn(
                         event, fallback_text=fallback
                     )
+                    # 任何自研大脑回合结束后都禁止框架默认 LLM 再跑一遍
+                    # （尤其是 [不回] 静默标记清空 result 后 _has_send_oper 仍为 False 时）
+                    event.should_call_llm(True)
+                    # 普通对话 Bot 发言后同步读空气冷却，避免读空气紧接着把同一话题再插话一遍
+                    if not is_air_wakeup and reply:
+                        self._sync_air_reader_bot_sent(event, reply)
                     if callable(air_done_cb):
                         try:
                             cb_res = air_done_cb(reply)
@@ -576,6 +592,24 @@ class PaperGate(Star):
         event.stop_event()
         if False:
             yield None
+
+    def _sync_air_reader_bot_sent(self, event: Any, reply: str) -> None:
+        """普通大脑回复发出后同步读空气的冷却计时（模块未加载时静默忽略）。"""
+        if event.is_private_chat():
+            return
+        gid = str(event.get_group_id() or "").strip()
+        if not gid:
+            return
+        entry = getattr(getattr(self, "loader", None), "modules", {}).get("air_reader")
+        get_rt = getattr(getattr(entry, "module_obj", None), "get_runtime", None)
+        if not callable(get_rt):
+            return
+        try:
+            rt = get_rt()
+            if rt is not None and hasattr(rt, "note_bot_sent"):
+                rt.note_bot_sent(gid, reply)
+        except Exception as exc:
+            self.logger.debug("同步读空气冷却失败: %s", exc)
 
     @staticmethod
     def _is_gate_admin_text(text: str) -> bool:

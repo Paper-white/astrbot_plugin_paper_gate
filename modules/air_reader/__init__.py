@@ -461,7 +461,9 @@ class AirReaderRuntime:
                 message_str="",
                 group_id=session_part,
             )
-            # 投递唤醒事件（is_wake=True 使其进入 ProcessStage 并被总路由识别队列任务）
+            # 给 abm 打上专属标记，总路由据此确认当前事件确为本条插话事件，
+            # 避免同群并发普通消息抢走 air_wakeup_queue 任务造成串队列/重复触发。
+            abm._paper_gate_air_wakeup = True
             platform_id = parts[0]
             await StarTools.create_event(abm, platform=platform_id, is_wake=True)
             return True
@@ -621,6 +623,16 @@ async def on_group_message(ctx: ModuleContext, event: Any) -> str:
     self_id = str(event.get_self_id() or "")
     if sender and self_id and sender == self_id:
         return CONTINUE  # 防自回环
+    # 合成插话事件本身不再进入读空气素材缓冲（防止回流再次触发插话）
+    msg_obj = getattr(event, "message_obj", None)
+    if getattr(msg_obj, "_paper_gate_air_wakeup", False) or getattr(
+        event, "_paper_gate_air_wakeup", False
+    ):
+        return CONTINUE
+    # 用户已经 @ 机器人或用唤醒前缀让大脑正面回答的消息，不攒入读空气插话素材，
+    # 避免主大脑刚答完，读空气又把同一个问题捡起来再答一遍。
+    if getattr(event, "is_at_or_wake_command", False):
+        return CONTINUE
     # 检查模块在当前群是否被总控门禁启用
     if not ctx.master.engine.is_plugin_allowed(event, "air_reader"):
         return CONTINUE

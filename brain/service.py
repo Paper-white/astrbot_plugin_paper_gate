@@ -498,6 +498,16 @@ class BrainService:
                 text = response.result_chain.get_plain_text()
             except Exception:
                 text = ""
+        # 静默标记（[不回] / <refuse/>）必须在框架 yield result 发送前拦截，
+        # 否则 finalize_turn 阶段消息早已发出；清空结果并让 main 阻断默认 LLM 重跑。
+        if self.is_silent_reply(text):
+            response.completion_text = ""
+            if getattr(response, "result_chain", None) is not None:
+                response.result_chain = None
+            event.set_extra("_paper_gate_discard_llm_result", True)
+            event.should_call_llm(True)
+            self._pending_turns[turn_id]["last_text"] = ""
+            return
         self._pending_turns[turn_id]["last_text"] = text
 
     @staticmethod
