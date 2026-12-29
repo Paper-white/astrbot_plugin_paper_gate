@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, overload
 
 BASE_URL = "https://qiandao.com/wow-auction-web/v1"
 DATA_SOURCE_LABEL = "千岛拍卖行（qiandao.com/wow-market）"
@@ -117,13 +117,21 @@ def fmt_bp(bp: int | float | None) -> str:
     return f"{bp / 100:+.2f}%"
 
 
-def parse_int(value: Any, default: int = 0) -> int:
+@overload
+def parse_int(value: Any, default: int = 0) -> int: ...
+
+
+@overload
+def parse_int(value: Any, default: None) -> int | None: ...
+
+
+def parse_int(value: Any, default: int | None = 0) -> int | None:
     """安全整数转换，失败返回 default。"""
     try:
         if value is None or isinstance(value, bool):
             return default
         return int(round(float(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 

@@ -123,6 +123,8 @@ class ModuleLoader:
         if not key or "/" in key or "\\" in key or key in ("..", "."):
             return None
         lower_key = key.lower()
+        if lower_key in self.stem_to_name:
+            return self.modules[self.stem_to_name[lower_key]].stem
         for real_stem in self.scan_available():
             if real_stem.lower() == lower_key:
                 return real_stem
@@ -142,19 +144,18 @@ class ModuleLoader:
             return pkg_init, True
         return self.modules_dir / f"{stem}.py", False
 
-    def _import_fresh(self, stem: str) -> tuple[Any, str]:
-        """从磁盘全新导入模块（先清理 sys.modules 旧缓存），失败不留半初始化缓存。"""
-        file_path, is_pkg = self._module_location(stem)
-        full_name = f"{self.package_root}.modules.{stem}"
+    @staticmethod
+    def _detach_package(full_name: str) -> dict[str, Any]:
+        """移出入口及全部子模块，保留对象引用以便失败时原样恢复。"""
+        return {
+            key: sys.modules.pop(key)
+            for key in list(sys.modules)
+            if key == full_name or key.startswith(full_name + ".")
+        }
 
-        # 清理该模块本身及其子模块缓存，确保重载时读取最新代码
-        to_remove = [
-            k
-            for k in list(sys.modules.keys())
-            if k == full_name or k.startswith(full_name + ".")
-        ]
-        for k in to_remove:
-            sys.modules.pop(k, None)
+    def _import_fresh(self, stem: str, full_name: str) -> Any:
+        """在已腾空的包命名空间中导入候选模块。"""
+        file_path, is_pkg = self._module_location(stem)
 
         # 确保父包 data.plugins.<plugin>.modules 可导入（namespace package 或含 __init__.py）
         parent_pkg = f"{self.package_root}.modules"
@@ -181,19 +182,15 @@ class ModuleLoader:
 
         mod = importlib.util.module_from_spec(spec)
         sys.modules[full_name] = mod
-        try:
-            # 直接读取磁盘源码编译执行，绕过 .pyc 字节码缓存：
-            # 防止同秒内修改同长度代码时 SourceFileLoader 误判 mtime/size 未变而返回旧代码。
-            source_bytes = file_path.read_bytes()
-            code = compile(source_bytes, str(file_path), "exec", dont_inherit=True)
-            exec(code, mod.__dict__)  # noqa: S102 - 模块加载器核心职责
-        except Exception:
-            sys.modules.pop(full_name, None)
-            raise
-        return mod, full_name
+        # 同秒等长编辑也必须读取最新入口源码，不使用时间戳校验的 pyc。
+        code = compile(
+            file_path.read_bytes(), str(file_path), "exec", dont_inherit=True
+        )
+        exec(code, mod.__dict__)  # noqa: S102 - 模块加载器核心职责
+        return mod
 
     async def load_module(self, name_or_stem: str) -> LoadedModule:
-        """加载单个附属模块；若已存在同名模块则先卸载旧实例再加载。
+        """候选模块通过校验和初始化后才替换同一 stem 的旧实例。
 
         Raises:
             ValueError: 模块不存在、META 缺失或非法。
@@ -201,10 +198,17 @@ class ModuleLoader:
         """
         stem = self._find_stem_for_identifier(name_or_stem)
         if not stem:
-            raise ValueError(f"未找到附属模块: {name_or_stem}")
+            message = f"未找到附属模块: {name_or_stem}"
+            self.failed_modules[name_or_stem] = f"ValueError: {message}"
+            self.logger.error(message)
+            raise ValueError(message)
 
+        full_name = f"{self.package_root}.modules.{stem}"
+        ctx: ModuleContext | None = None
+        previous = self.modules.get(self.stem_to_name.get(stem.lower(), ""))
+        old_package = self._detach_package(full_name)
         try:
-            mod, full_name = self._import_fresh(stem)
+            mod = self._import_fresh(stem, full_name)
             meta = getattr(mod, "META", None)
             if not isinstance(meta, dict) or not meta.get("name"):
                 raise ValueError(f"模块 {stem} 缺少合法的 META['name'] 声明")
@@ -216,13 +220,12 @@ class ModuleLoader:
                 )
             std_name = meta_name_raw.lower()
 
-            # 若同名（META 名）模块已由另一个文件加载，先清理旧的
             existing = self.modules.get(std_name)
-            if existing is not None:
-                await self._teardown_loaded(existing, remove_entry=False)
-
-            ctx = self._build_context(std_name)
-            await self._run_hook(mod, "on_load", ctx)
+            if existing is not None and existing.stem != stem:
+                raise ValueError(
+                    f"附属模块名 {std_name} 与已加载模块 {existing.stem} "
+                    "冲突，请修改 META['name'] 避免重名"
+                )
 
             commands: list[dict[str, Any]] = []
             listeners: list[dict[str, Any]] = []
@@ -233,12 +236,18 @@ class ModuleLoader:
                 cmd_meta = getattr(value, "_gate_command", None)
                 lis_meta = getattr(value, "_gate_listener", None)
                 if isinstance(cmd_meta, dict):
+                    aliases = set(cmd_meta["alias"])
+                    if not all(
+                        isinstance(token, str) and token.strip()
+                        for token in (cmd_meta["name"], *aliases)
+                    ):
+                        raise ValueError(f"模块 {stem} 的指令名或别名非法")
                     seen_fn_ids.add(id(value))
                     commands.append(
                         {
                             "handler": value,
                             "name": cmd_meta["name"],
-                            "alias": set(cmd_meta["alias"]),
+                            "alias": aliases,
                             "desc": cmd_meta.get("desc", ""),
                             "admin_only": bool(cmd_meta.get("admin_only", False)),
                         }
@@ -266,45 +275,42 @@ class ModuleLoader:
                 commands=commands,
                 listeners=listeners,
             )
-            self.modules[std_name] = loaded
-            self.stem_to_name[stem.lower()] = std_name
-            self.failed_modules.pop(stem, None)
-            self.failed_modules.pop(std_name, None)
-            self._rebuild_command_index()
-            self.logger.info("附属模块已加载: %s (%s)", std_name, stem)
-            return loaded
-        except Exception as exc:
+            ctx = self._build_context(std_name)
+            await self._run_hook(mod, "on_load", ctx)
+        except BaseException as exc:
+            # on_load 可能已分配部分资源；取消时也必须恢复原包，再传播取消信号。
             self.failed_modules[stem] = f"{type(exc).__name__}: {exc}"
-            self.logger.error(
-                "加载附属模块 %s 失败: %s\n%s",
-                stem,
-                exc,
-                getattr(__import__("traceback"), "format_exc")(),
-            )
+            try:
+                self.logger.exception("加载附属模块 %s 失败", stem)
+                if ctx is not None:
+                    await self._run_unload(loaded, ctx)
+            finally:
+                self._detach_package(full_name)
+                sys.modules.update(old_package)
             raise
 
-    async def _teardown_loaded(
-        self, loaded: LoadedModule, *, remove_entry: bool
-    ) -> None:
-        """执行模块卸载钩子、清理 sys.modules 与内部索引。"""
-        ctx = self._build_context(loaded.name)
-        try:
-            await self._run_hook(loaded.module_obj, "on_unload", ctx)
-        except Exception as exc:
-            self.logger.warning(
-                "附属模块 %s 的 on_unload 钩子执行出错: %s", loaded.name, exc
-            )
-
-        full_name = loaded.module_path
-        for key in list(sys.modules.keys()):
-            if key == full_name or key.startswith(full_name + "."):
-                sys.modules.pop(key, None)
-
-        if remove_entry:
-            self.modules.pop(loaded.name, None)
-        for stem_key in [s for s, n in self.stem_to_name.items() if n == loaded.name]:
-            self.stem_to_name.pop(stem_key, None)
+        if previous is not None:
+            self.modules.pop(previous.name)
+        self.modules[std_name] = loaded
+        self.stem_to_name[stem.lower()] = std_name
+        self.failed_modules.pop(stem, None)
         self._rebuild_command_index()
+        if previous is not None:
+            # 同名 sys.modules 与索引现在属于新实例，仅释放旧实例的资源。
+            await self._run_unload(previous)
+        self.logger.info("附属模块已加载: %s (%s)", std_name, stem)
+        return loaded
+
+    async def _run_unload(
+        self, loaded: LoadedModule, ctx: ModuleContext | None = None
+    ) -> None:
+        """仅调用指定实例的卸载钩子，不操作包缓存或路由。"""
+        try:
+            if ctx is None:
+                ctx = self._build_context(loaded.name)
+            await self._run_hook(loaded.module_obj, "on_unload", ctx)
+        except Exception:
+            self.logger.exception("附属模块 %s 的 on_unload 钩子执行出错", loaded.name)
 
     async def unload_module(self, name_or_stem: str) -> bool:
         """卸载已加载的附属模块。
@@ -315,9 +321,14 @@ class ModuleLoader:
         std_name = self.resolve_module_target(name_or_stem)
         loaded = self.modules.get(std_name)
         if loaded is None:
-            # 若处于失败状态也允许清除失败记录
             return False
-        await self._teardown_loaded(loaded, remove_entry=True)
+        await self._run_unload(loaded)
+        if sys.modules.get(loaded.module_path) is loaded.module_obj:
+            self._detach_package(loaded.module_path)
+        if self.modules.get(loaded.name) is loaded:
+            self.modules.pop(loaded.name)
+            self.stem_to_name.pop(loaded.stem.lower(), None)
+            self._rebuild_command_index()
         self.logger.info("附属模块已卸载: %s", loaded.name)
         return True
 
@@ -330,35 +341,21 @@ class ModuleLoader:
         succeeded: list[str] = []
         if name_or_stem is not None and str(name_or_stem).strip():
             target = str(name_or_stem).strip()
-            # 先在已加载中找 stem，再卸载后重新从磁盘导入
+            # 先在已加载中找 stem，再重新从磁盘导入
             loaded = self.modules.get(self.resolve_module_target(target))
             stem = loaded.stem if loaded is not None else target
-            if loaded is not None:
-                await self.unload_module(loaded.name)
+            stems = [stem]
+        else:
+            stems = [m.stem for m in self.modules.values()]
+            stems.extend(
+                s for s in self.scan_available() if s.lower() not in self.stem_to_name
+            )
+        for stem in stems:
             try:
                 mod = await self.load_module(stem)
-                succeeded.append(mod.name)
             except Exception:
-                # 失败信息已记入 failed_modules
-                pass
-            return succeeded
-
-        existing_stems = [m.stem for m in self.modules.values()]
-        for stem in existing_stems:
-            if await self.unload_module(stem):
-                try:
-                    mod = await self.load_module(stem)
-                    succeeded.append(mod.name)
-                except Exception:
-                    pass
-        for stem in self.scan_available():
-            if self.resolve_module_target(stem) not in self.modules:
-                try:
-                    mod = await self.load_module(stem)
-                    if mod.name not in succeeded:
-                        succeeded.append(mod.name)
-                except Exception:
-                    pass
+                continue  # load_module 已记录具体失败原因
+            succeeded.append(mod.name)
         return succeeded
 
     async def load_all(self) -> None:

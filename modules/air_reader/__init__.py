@@ -49,6 +49,64 @@ _JUDGE_PROMPT = (
 )
 
 
+_QUEUE_TTL = 180.0
+
+
+class _Wakeup:
+    """一次性插话任务：排队超时、投递失败、发言冲突和卸载都走同一结算路径。"""
+
+    def __init__(self, master: Any, st: _GroupState, umo: str, log_text: str) -> None:
+        self.queue = master.air_wakeup_queue
+        self.st = st
+        self.umo = umo
+        self.token = object()
+        self.prompt = (
+            f"【群聊读空气插话任务】以下是群聊最近的对话记录：\n{log_text}\n\n"
+            "请你判断现在是否适合自然地接一句话（呼应话题、接梗或回答大家感兴趣的问题）。"
+            "如果接话会显得突兀或没必要，请只回复：[不回]。"
+        )
+        self.extra_system_prompt = _SILENT_PROMPT.format(log=log_text)
+        self.cancelled = False
+        loop = asyncio.get_running_loop()
+        self.deadline = loop.time() + _QUEUE_TTL
+        self.timer = loop.call_at(self.deadline, self.finish, "", "插话排队超时")
+        self.queue[umo] = st.pending = self
+        # 投递先占配额；即使放弃也保留最小冷却，避免重复判定刷屏。
+        self.ts = st.last_bot_ts = time.time()
+        st.reply_ts_window.append(self.ts)
+
+    def claim(self) -> bool:
+        """领取后取消排队超时，由大脑回合的超时和 finally 接管。"""
+        if self.queue.get(self.umo) is not self:
+            return False
+        if asyncio.get_running_loop().time() >= self.deadline:
+            self.finish("", "插话排队超时")
+            return False
+        self.timer.cancel()
+        del self.queue[self.umo]
+        return True
+
+    def finish(self, reply: str, reason: str = "本轮未插话") -> None:
+        """仅结算当前任务一次，不触碰热重载后的新任务。"""
+        st = self.st
+        if st.pending is not self:
+            return
+        self.timer.cancel()
+        if self.queue.get(self.umo) is self:
+            del self.queue[self.umo]
+        st.pending = None
+        if self.ts in st.reply_ts_window:
+            st.reply_ts_window.remove(self.ts)
+        if not reply:
+            self.cancelled = True
+            st.last_reason = reason
+            return
+        st.last_bot_ts = time.time()
+        st.reply_ts_window.append(st.last_bot_ts)
+        st.records.append(f"[{time.strftime('%H:%M:%S')}] [我自己]: {reply}")
+        st.last_reason = f"已自然插话: {reply[:40]}"
+
+
 class _GroupState:
     """单个群的缓冲、冷却与后台防抖状态。"""
 
@@ -59,6 +117,8 @@ class _GroupState:
         self.reply_ts_window: deque[float] = deque()
         self.last_judge_ts = 0.0
         self.judge_failures = 0  # 连续判定失败次数（退避用）
+        self.last_judge_fail_ts = 0.0  # 最近一次判定失败的时间戳
+        self.pending: _Wakeup | None = None
         self.timer_task: asyncio.Task[None] | None = None
         self.generation = 0  # 每来新消息自增，用于防抖失效旧计时任务
         self.in_flight = False  # 是否正在判定或正在发送插话
@@ -99,6 +159,10 @@ class AirReaderRuntime:
         self.config = cfg
 
     def save_config_via_ctx(self, ctx: ModuleContext) -> None:
+        data_dir = getattr(ctx, "data_dir", None)
+        if data_dir is not None:
+            self._write_config_atomic(Path(data_dir) / "module_config.json")
+            return
         ctx.save_config(self.config)
 
     def group_state(self, group_id: str) -> _GroupState:
@@ -135,7 +199,9 @@ class AirReaderRuntime:
         gid = str(group_id or "").strip()
         if not gid or not self._module_allowed(gid, umo):
             return False
-        state = self.master.engine.to_dict()
+        engine = self.master.engine
+        raw_state = getattr(engine, "_state", None)
+        state = raw_state if isinstance(raw_state, dict) else engine.to_dict()
         sim_ev = self._sim_event(gid, umo)
         group_rules = state.get("group_rules") or {}
         umo_rules = state.get("umo_rules") or {}
@@ -163,16 +229,25 @@ class AirReaderRuntime:
         self._persist_config()
 
     def _persist_config(self) -> None:
+        data_dir = self.data_dir
+        if data_dir is None and self._ctx is not None:
+            raw_dir = getattr(self._ctx, "data_dir", None)
+            data_dir = Path(raw_dir) if raw_dir else None
+        if data_dir is not None:
+            self._write_config_atomic(Path(data_dir) / "module_config.json")
+            return
         if self._ctx is not None and hasattr(self._ctx, "save_config"):
             self._ctx.save_config(self.config)
-            return
-        if self.data_dir is not None:
-            path = Path(self.data_dir) / "module_config.json"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(
-                json.dumps(self.config, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+
+    def _write_config_atomic(self, path: Path) -> None:
+        """先写临时文件再原子替换，避免中途写坏配置文件。"""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps(self.config, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        tmp.replace(path)
 
     def _muted_remaining(self, umo: str) -> float:
         is_muted = getattr(self.master, "_is_muted", None)
@@ -227,7 +302,7 @@ class AirReaderRuntime:
             "pending_count": int(st.pending_count) if st is not None else 0,
             "buffer_size": len(st.records) if st is not None else 0,
             "last_reason": st.last_reason if st is not None else "尚未产生消息记录",
-            "in_flight": bool(st.in_flight) if st is not None else False,
+            "in_flight": bool(st and (st.in_flight or st.pending)),
             "last_bot_ts": last_bot_ts,
             "muted_remaining": muted_remaining,
         }
@@ -310,6 +385,8 @@ class AirReaderRuntime:
         while st.reply_ts_window and cur - st.reply_ts_window[0] > 3600:
             st.reply_ts_window.popleft()
 
+        if st.pending is not None:
+            return False, "已有插话正在生成中"
         if len(st.reply_ts_window) >= int(self.config["max_replies_per_hour"]):
             return False, "已达每小时插话上限"
         since_bot = cur - st.last_bot_ts
@@ -319,6 +396,10 @@ class AirReaderRuntime:
         cooldown = float(self.config["bot_cooldown_after_reply"])
         if st.last_bot_ts > 0 and since_bot < cooldown:
             return False, "处于机器人发言后静默期"
+        if st.judge_failures > 0:
+            backoff = min(300.0, 30.0 * (2 ** min(st.judge_failures - 1, 4)))
+            if cur - st.last_judge_fail_ts < backoff:
+                return False, "判定失败退避中"
         return True, "节奏门禁通过"
 
     def recent_log_text(self, group_id: str, limit: int = 30) -> str:
@@ -343,7 +424,7 @@ class AirReaderRuntime:
             st.last_reason = "处于「咕咕闭嘴」禁言期，跳过判定"
             st.pending_count = 0
             return False
-        if st.judge_lock.locked():
+        if self._closed or st.judge_lock.locked():
             st.last_reason = "上一轮插话判定/生成尚未完成，跳过并发重入"
             return False
 
@@ -362,33 +443,56 @@ class AirReaderRuntime:
                     st.pending_count = 0
                     return False
 
+                last_bot_ts = st.last_bot_ts
                 st.last_judge_ts = time.time()
                 st.pending_count = 0
                 brain = self.master.brain
                 umo = st.last_umo or f"group:{group_id}"
                 judge_ev = _GroupCtxEvent(group_id, umo)
                 try:
-                    decision = await brain.chat(
-                        judge_ev,
-                        _JUDGE_PROMPT.format(log=log_text),
-                        extra_system_prompt="",
-                        persist=False,
-                        use_memory=False,
+                    chat_fn = brain.chat
+                    chat_kwargs: dict[str, Any] = {
+                        "extra_system_prompt": "",
+                        "persist": False,
+                        "use_memory": False,
+                    }
+                    # 兼容不支持 include_short_contexts 的假 brain / 旧签名
+                    try:
+                        sig = inspect.signature(chat_fn)
+                        params = sig.parameters
+                        if "include_short_contexts" in params or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in params.values()
+                        ):
+                            chat_kwargs["include_short_contexts"] = False
+                    except (TypeError, ValueError):
+                        pass
+                    decision = await asyncio.wait_for(
+                        chat_fn(
+                            judge_ev, _JUDGE_PROMPT.format(log=log_text), **chat_kwargs
+                        ),
+                        timeout=20.0,
                     )
                 except Exception as exc:
-                    # 判定 API 出错：宁可不回、不记节奏惩罚，用轻度退避防止故障轰炸
+                    # 判定 API 出错/超时：宁可不回、不记节奏配额惩罚，用指数退避防止故障轰炸
                     st.judge_failures += 1
-                    st.last_reason = f"判定模型异常（宁可不回）: {exc}"
+                    st.last_judge_fail_ts = time.time()
+                    st.last_reason = f"判定模型异常或超时（宁可不回）: {exc}"
                     self.logger.warning("读空气判定失败(%s): %s", group_id, exc)
                     return False
 
                 st.judge_failures = 0
-                clean_decision = decision.strip().upper()
-                if not clean_decision.startswith("REPLY"):
+                stripped = (decision or "").strip()
+                first_line = stripped.splitlines()[0].strip() if stripped else ""
+                norm_decision = first_line.strip(".,，。!！").upper()
+                if norm_decision != "REPLY" and stripped.upper() != "REPLY":
                     st.last_reason = f"模型判定 SKIP（原输出: {decision.strip()[:30]}）"
                     return False
 
                 # 二次确认冷却与配额（判定耗时期间若有其他 Bot 发言则拦截）
+                if self._closed or st.last_bot_ts != last_bot_ts:
+                    st.last_reason = "判定期间已有其他发言或模块关闭"
+                    return False
                 ok2, reason2 = self.check_pacing_gate(group_id)
                 if not ok2:
                     st.last_reason = f"生成前二次门禁拦截: {reason2}"
@@ -421,27 +525,13 @@ class AirReaderRuntime:
             else f"{source_event.get_platform_name()}:GroupMessage:{group_id}"
         )
 
-        async def _on_done(reply: str) -> None:
-            st = self.group_state(group_id)
-            if reply:
-                ts = time.strftime("%H:%M:%S", time.localtime())
-                st.records.append(f"[{ts}] [我自己]: {reply}")
-                st.last_bot_ts = time.time()
-                st.reply_ts_window.append(st.last_bot_ts)
-                st.last_reason = f"已自然插话: {reply[:40]}"
-            else:
-                st.last_reason = "大脑二次判断决定不插话（[不回]）"
-
-        st = self.group_state(group_id)
-        master.air_wakeup_queue.setdefault(real_umo, []).append(
-            (
-                f"【群聊读空气插话任务】以下是群聊最近的对话记录：\n{log_text}\n\n"
-                "请你判断现在是否适合自然地接一句话（呼应话题、接梗或回答大家感兴趣的问题）。"
-                "如果接话会显得突兀或没必要，请只回复：[不回]。",
-                _SILENT_PROMPT.format(log=log_text),
-                _on_done,
-            )
-        )
+        if (
+            self._closed
+            or st.pending is not None
+            or real_umo in master.air_wakeup_queue
+        ):
+            return False
+        task = _Wakeup(master, st, real_umo, log_text)
 
         # 投递合成唤醒消息到对应平台（走原生管道）
         try:
@@ -461,19 +551,16 @@ class AirReaderRuntime:
                 message_str="",
                 group_id=session_part,
             )
-            # 给 abm 打上专属标记，总路由据此确认当前事件确为本条插话事件，
-            # 避免同群并发普通消息抢走 air_wakeup_queue 任务造成串队列/重复触发。
-            abm._paper_gate_air_wakeup = True
-            platform_id = parts[0]
-            await StarTools.create_event(abm, platform=platform_id, is_wake=True)
+            if task.cancelled:
+                return False
+            abm._paper_gate_air_wakeup = task.token
+            await StarTools.create_event(abm, platform=parts[0], is_wake=True)
             return True
+        except asyncio.CancelledError:
+            task.finish("", "投递取消")
+            raise
         except Exception as exc:
-            # 投递失败时弹出队列任务并记日志，防止残留队列导致下次用户说话触发插话内容
-            q = master.air_wakeup_queue.get(real_umo)
-            if q:
-                for item in list(q):
-                    if item[2] is _on_done:
-                        q.remove(item)
+            task.finish("", "投递失败")
             self.logger.warning(
                 "读空气投递合成事件失败(%s): %s", group_id, exc, exc_info=True
             )
@@ -482,11 +569,15 @@ class AirReaderRuntime:
     def note_bot_sent(self, group_id: str, reply_text: str) -> None:
         """外部（如普通对话）Bot 发言后也同步冷却计时，避免抢话。"""
         st = self.group_state(group_id)
+        if st.pending is not None:
+            st.pending.finish("", "普通对话已回复，丢弃本轮插话")
         st.last_bot_ts = time.time()
 
     async def close(self) -> None:
         self._closed = True
         for st in self.groups.values():
+            if st.pending is not None:
+                st.pending.finish("", "模块已关闭")
             if st.timer_task is not None and not st.timer_task.done():
                 st.timer_task.cancel()
         for t in list(self._tasks):
@@ -544,14 +635,10 @@ async def on_load(ctx: ModuleContext) -> None:
 
 
 async def on_unload(ctx: ModuleContext) -> None:
-    """模块卸载钩子：取消全部防抖任务，保存配置。"""
+    """模块卸载钩子：取消防抖任务并清理旧实例队列残留（配置已在修改时实时持久化）。"""
     global _RUNTIME
     if _RUNTIME is not None:
         await _RUNTIME.close()
-        try:
-            _RUNTIME.save_config_via_ctx(ctx)
-        except Exception:
-            pass
         _RUNTIME = None
 
 

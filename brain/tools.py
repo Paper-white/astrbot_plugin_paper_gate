@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
+from copy import copy
 from typing import Any
 
 from astrbot.core.agent.tool import FunctionTool, ToolSet
@@ -15,6 +17,15 @@ from ..gate_engine import resolve_handler_target, resolve_tool_target
 
 # 门禁自身的保护工具名（防止大脑通过工具绕过管理员限制去改门禁配置）
 _RESERVED_BRAIN_TOOL_NAMES = {"paper_gate_admin_override"}
+_TOOL_TEXT_MAX_CHARS = 4000
+
+
+def _truncate_tool_text(text: str) -> str:
+    """把工具返回文本限制在 4000 字符以内，超出部分以省略提示结尾。"""
+    if len(text) <= _TOOL_TEXT_MAX_CHARS:
+        return text
+    suffix = "...(已截断)"
+    return text[: _TOOL_TEXT_MAX_CHARS - len(suffix)] + suffix
 
 
 class _BoundMemoryTool(FunctionTool):
@@ -38,7 +49,7 @@ class _BoundMemoryTool(FunctionTool):
         self._callback = callback
 
     async def call(self, context: Any, **kwargs: Any) -> str:
-        return await self._callback(**kwargs)
+        return _truncate_tool_text(await self._callback(**kwargs))
 
 
 class ToolBridge:
@@ -86,22 +97,12 @@ class ToolBridge:
         if context is not None:
             try:
                 llm_mgr = context.get_llm_tool_manager()
-                candidates = llm_mgr.get_registered_tools()
+                candidates = list(llm_mgr.get_registered_tools())
             except Exception as exc:
                 self.logger.warning("读取框架工具注册表失败: %s", exc)
                 candidates = []
             for tool in candidates:
-                if not getattr(tool, "active", True):
-                    continue
-                name = str(getattr(tool, "name", "") or "")
-                if not name or name in _RESERVED_BRAIN_TOOL_NAMES:
-                    continue
-                target = resolve_tool_target(tool)
-                # 不暴露 paper_gate 自身的工具给 LLM（避免改门禁/自触发）
-                if target == "paper_gate":
-                    continue
-                if self._allowed_target(event, target):
-                    tool_set.add_tool(tool)
+                self._add_external_tool(tool_set, event, tool)
 
         brain_cfg = (getattr(self.master, "config", {}) or {}).get("brain", {}) or {}
         if bool(brain_cfg.get("wrap_plugin_commands", False)):
@@ -153,15 +154,54 @@ class ToolBridge:
                 try:
                     ctx = loader._build_context(str(mod_name))
                     extra_tools = provider(ctx, event)
-                    for tool in extra_tools or []:
-                        name = str(getattr(tool, "name", "") or "")
-                        if name and not tool_set.get_tool(name):
-                            tool_set.add_tool(tool)
-                except Exception as exc:
-                    self.logger.warning(
-                        "收集附属模块 %s 的 LLM 工具失败: %s", mod_name, exc
-                    )
+                    if inspect.isawaitable(extra_tools):
+                        close_fn = getattr(extra_tools, "close", None)
+                        if callable(close_fn):
+                            close_fn()
+                        self.logger.warning(
+                            "附属模块 %s 的 get_llm_tools 返回了协程/awaitable，"
+                            "必须同步返回 list[FunctionTool]，已跳过",
+                            mod_name,
+                        )
+                        continue
+                    if extra_tools is None:
+                        continue
+                    for tool in extra_tools:
+                        self._add_external_tool(tool_set, event, tool, mod_name)
+                except Exception:
+                    self.logger.exception("收集附属模块 %s 的 LLM 工具失败", mod_name)
         return tool_set
+
+    def _add_external_tool(
+        self, tools: ToolSet, event: Any, tool: Any, module: str | None = None
+    ) -> None:
+        # 单项隔离：一个插件的损坏工具不应影响同一批次的其他工具。
+        try:
+            if not isinstance(tool, FunctionTool):
+                self.logger.warning(
+                    "%s 返回非 FunctionTool 项，已跳过", module or "框架"
+                )
+                return
+            name = tool.name
+            if (
+                not tool.active
+                or not isinstance(name, str)
+                or not name.strip()
+                or name in _RESERVED_BRAIN_TOOL_NAMES
+                or not isinstance(tool.parameters, dict)
+                or not isinstance(tool.description, str)
+            ):
+                return
+            if module is not None:
+                if tools.get_tool(name):
+                    return
+            else:
+                target = resolve_tool_target(tool)
+                if target == "paper_gate" or not self._allowed_target(event, target):
+                    return
+            tools.add_tool(tool)
+        except Exception:
+            self.logger.exception("收集 %s 的单项工具失败，已跳过", module or "框架")
 
     def _build_kb_tool(self, event: Any, kb_names: list[str]) -> _BoundMemoryTool:
         """构建绑定当前 event 与知识库列表的 paper_gate_kb_search 工具。"""
@@ -179,7 +219,9 @@ class ToolBridge:
             except Exception as exc:
                 self.logger.warning("知识库工具检索失败: %s", exc)
                 return "知识库检索出现错误，请稍后再试"
-            return text if text else "知识库中未找到相关内容"
+            if not text:
+                return "知识库中未找到相关内容"
+            return str(text)
 
         return _BoundMemoryTool(
             name="paper_gate_kb_search",
@@ -201,15 +243,45 @@ class ToolBridge:
             timeout=25.0,
         )
 
+    @staticmethod
+    def _public_command(event: Any, handler: Any) -> Any | None:
+        """只允许能在脱离原始指令文本时完整复核的普通指令。"""
+        from astrbot.core.star.filter.command import CommandFilter
+        from astrbot.core.star.filter.event_message_type import EventMessageTypeFilter
+        from astrbot.core.star.filter.permission import (
+            PermissionType,
+            PermissionTypeFilter,
+        )
+        from astrbot.core.star.filter.platform_adapter_type import (
+            PlatformAdapterTypeFilter,
+        )
+
+        command = None
+        for f in handler.event_filters:
+            # 不接受子类：其额外条件可能只在框架的 filter() 分派中生效。
+            if type(f) is CommandFilter:
+                if (
+                    command is not None
+                    or f.custom_filter_list
+                    or any(f.parent_command_names)
+                ):
+                    return None
+                command = f
+            elif type(f) is PermissionTypeFilter:
+                if f.permission_type is not PermissionType.MEMBER:
+                    return None
+            elif type(f) in (EventMessageTypeFilter, PlatformAdapterTypeFilter):
+                # 这两个原生过滤器只依赖事件类型和平台，不读取配置。
+                if f.filter(event, {}) is not True:
+                    return None
+            else:
+                return None
+        return command
+
     def _wrap_allowed_commands(
         self, event: Any, existing: ToolSet
     ) -> list[FunctionTool]:
-        """把当前作用域允许的第三方非管理员 CommandFilter 指令包装成工具。
-
-        跳过 paper_gate 自身、内置 builtin_commands（指令带权限保护复杂）、带管理员限制或
-        未解析出指令名的 handler。执行结果作为字符串返回给模型总结。
-        """
-        from astrbot.core.star.filter.command import CommandFilter
+        """按事件绑定普通第三方指令，管理员发起的回合也不暴露受限指令。"""
         from astrbot.core.star.star_handler import EventType, star_handlers_registry
 
         wrapped: list[FunctionTool] = []
@@ -218,48 +290,37 @@ class ToolBridge:
                 EventType.AdapterMessageEvent, only_activated=True
             )
         except Exception:
+            self.logger.exception("获取插件指令注册表失败，跳过指令工具包装")
             return wrapped
 
         existing_names = {t.name for t in existing.tools}
         for h in handlers:
-            target = resolve_handler_target(h)
-            # 自身、群上下文内置插件、框架内置指令、未识别来源不包装
-            if target in (None, "paper_gate", "group_context", "builtin_commands"):
-                continue
-            if not self._allowed_target(event, target):
-                continue
-            for ef in getattr(h, "event_filters", []):
-                if not isinstance(ef, CommandFilter):
+            try:
+                target = resolve_handler_target(h)
+                if target in (None, "paper_gate", "group_context", "builtin_commands"):
                     continue
-                cmd_name = str(getattr(ef, "command_name", "") or "").strip()
-                if not cmd_name or " " in cmd_name:
+                if not self._allowed_target(event, target):
                     continue
-                # 跳过显式声明管理员权限的指令
-                has_admin_filter = any(
-                    type(f).__name__ == "PermissionTypeFilter"
-                    for f in getattr(h, "event_filters", [])
-                )
-                if has_admin_filter:
-                    break
-                safe_tool_name = f"cmd_{target[:20]}_{cmd_name[:20]}".replace(
-                    "-", "_"
-                ).lower()
-                safe_tool_name = "".join(
-                    ch for ch in safe_tool_name if ch.isalnum() or ch == "_"
-                )
-                if not safe_tool_name or safe_tool_name in existing_names:
+                cf = self._public_command(event, h)
+                if cf is None or not callable(h.handler):
+                    continue
+                cmd_name = cf.command_name.strip()
+                if not cmd_name or len(cmd_name.split()) != 1:
+                    continue
+                name = f"cmd_{target[:20]}_{cmd_name[:20]}".replace("-", "_").lower()
+                name = "".join(ch for ch in name if ch.isalnum() or ch == "_")
+                if name in existing_names:
                     continue
                 desc = (
                     str(getattr(h, "desc", "") or "").strip()
                     or f"执行插件指令 /{cmd_name}"
                 )
-                existing_names.add(safe_tool_name)
                 wrapped.append(
-                    self._make_command_tool(
-                        safe_tool_name, cmd_name, desc, h.handler, ef
-                    )
+                    self._make_command_tool(name, cmd_name, desc, h, cf, event, target)
                 )
-                break
+                existing_names.add(name)
+            except Exception:
+                self.logger.exception("第三方指令元数据或过滤器异常，跳过该指令")
         return wrapped
 
     def _make_command_tool(
@@ -267,60 +328,71 @@ class ToolBridge:
         tool_name: str,
         cmd_name: str,
         desc: str,
-        raw_handler: Any,
+        handler: Any,
         cf: Any,
+        event: Any,
+        target: str,
     ) -> FunctionTool:
-        """构造一个以字符串参数 args 调用指令 handler 的工具。"""
+        """调用收集时绑定的事件、handler 和参数转换器，不借用其他回合的身份。"""
+        raw_handler = handler.handler
 
         async def _run_command(args: str = "") -> str:
-            ev = self._current_event_for_tool()
-            if ev is None:
-                # 若 guards 上下文外（例如后台），回退使用构造工具时捕获的事件引用
-                ev = captured_event
-
-            # 用当前捕获的 CommandFilter 实例做参数转换，避免跨插件同名指令串用
-            tokens = [t for t in str(args or "").split() if t]
             try:
-                params: dict[str, Any] = cf.validate_and_convert_params(
-                    tokens, cf.handler_params
-                )
-            except ValueError as exc:
-                return f"指令 {cmd_name} 参数格式不正确: {exc}"
-            except Exception as exc:
-                return f"解析指令 {cmd_name} 参数失败: {exc}"
+                if event.is_stopped():
+                    return "当前消息已停止，取消执行指令。"
+                if (
+                    not self._allowed_target(event, target)
+                    or self._public_command(event, handler) is not cf
+                ):
+                    return f"当前无法执行指令 {cmd_name}。"
+                # stop_event 会原地修改已有结果。只共享适配器等运行时资源，
+                # 不在 finally 回写主事件，否则会覆盖并发捂嘴/取消信号。
+                ev = copy(event)
+                if ev is event:
+                    return "无法隔离消息事件，取消执行指令。"
+                ev._extras = dict(event.get_extra())
+                ev.clear_result()
+                ev.role = "member"
+                if ev.is_admin():
+                    return "无法隔离管理员身份，取消执行指令。"
+                try:
+                    params = cf.validate_and_convert_params(
+                        str(args or "").split(), cf.handler_params
+                    )
+                except ValueError as exc:
+                    return f"指令 {cmd_name} 参数格式不正确: {exc}"
 
-            try:
+                outputs: list[str] = []
+                size = 0
                 res = raw_handler(ev, **params)
-            except Exception as exc:
-                return f"工具 {cmd_name} 调用失败: {exc}"
-
-            import inspect
-
-            outputs: list[str] = []
-            try:
                 if inspect.isasyncgen(res):
-                    async for item in res:
-                        txt = self._extract_text(item)
-                        if txt:
-                            outputs.append(txt)
-                elif inspect.isawaitable(res):
-                    val = await res
-                    txt = self._extract_text(val)
-                    if txt:
-                        outputs.append(txt)
+                    try:
+                        async for item in res:
+                            if event.is_stopped():
+                                return "当前消息已停止，取消执行指令。"
+                            if size > _TOOL_TEXT_MAX_CHARS:
+                                continue
+                            text = self._extract_text(item)
+                            if text:
+                                # 继续耗尽生成器以保留清理逻辑，但只缓存截断所需的前缀。
+                                outputs.append(text[: _TOOL_TEXT_MAX_CHARS + 1 - size])
+                                size += len(text) + (len(outputs) > 1)
+                    finally:
+                        await res.aclose()
                 else:
-                    txt = self._extract_text(res)
-                    if txt:
-                        outputs.append(txt)
-            except Exception as exc:
-                return f"执行 {cmd_name} 时出错: {exc}"
-            return (
-                "\n".join(outputs)
-                if outputs
-                else f"指令 {cmd_name} 已执行（无文本返回）。"
-            )
-
-        captured_event = self._current_event_for_tool()
+                    text = self._extract_text(
+                        await res if inspect.isawaitable(res) else res
+                    )
+                    if text:
+                        outputs.append(text)
+                return (
+                    "\n".join(outputs)
+                    or self._extract_text(ev.get_result())
+                    or f"指令 {cmd_name} 已执行（无文本返回）。"
+                )
+            except Exception:
+                self.logger.exception("第三方指令工具 %s 执行异常", cmd_name)
+                return f"执行指令 {cmd_name} 时出错。"
 
         return _BoundMemoryTool(
             name=tool_name,
@@ -337,19 +409,6 @@ class ToolBridge:
             callback=_run_command,
             timeout=30.0,
         )
-
-    def _current_event_for_tool(self) -> Any:
-        """从 guards 的 _CURRENT_EVENT 或上下文读取当前事件。"""
-        try:
-            from .. import guards
-
-            ev = guards._CURRENT_EVENT.get(None)
-            if ev is not None:
-                return ev
-        except Exception:
-            pass
-        ctx = getattr(self.master, "context", None)
-        return getattr(ctx, "_current_event", None) if ctx is not None else None
 
     @staticmethod
     def _extract_text(item: Any) -> str:

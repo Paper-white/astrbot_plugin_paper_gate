@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -61,6 +62,7 @@ class MarketAPIClient:
         self._cache: dict[str, tuple[float, Any]] = {}
         self._inflight: dict[str, asyncio.Task[Any]] = {}
         self._closed = False
+        self._close_task: asyncio.Task[None] | None = None
 
     def _ttl_for(self, path: str) -> int:
         for key, ttl in self.ttl_overrides.items():
@@ -75,8 +77,8 @@ class MarketAPIClient:
         self, method: str, path: str, params: dict | None, json_body: dict | None
     ) -> dict[str, Any]:
         """受并发与最小间隔节流约束的单次请求（带最多 2 次瞬时错误重试）。"""
-        last_exc: Exception | None = None
         for attempt in range(3):
+            delay = float(2**attempt)
             async with self._sem:
                 async with self._pace_lock:
                     now = time.monotonic()
@@ -88,32 +90,45 @@ class MarketAPIClient:
                     resp = await self._client.request(
                         method, path, params=params, json=json_body
                     )
-                    if resp.status_code == 429 or resp.status_code >= 500:
-                        raise MarketAPIError(f"上游 HTTP {resp.status_code}")
-                    payload = resp.json()
-                except (httpx.TimeoutException, httpx.TransportError) as exc:
-                    last_exc = exc
-                    if attempt < 2:
-                        await asyncio.sleep(1.0 * (attempt + 1))
-                        continue
-                    raise MarketAPIError(f"网络超时或连接失败: {exc}") from exc
-                except ValueError as exc:
-                    raise MarketAPIError("上游返回非 JSON 数据") from exc
-                except MarketAPIError as exc:
-                    last_exc = exc
-                    if attempt < 2:
-                        await asyncio.sleep(1.0 * (attempt + 1))
-                        continue
-                    raise
+                except httpx.TransportError as exc:
+                    if attempt == 2:
+                        raise MarketAPIError(f"网络超时或连接失败: {exc}") from exc
+                else:
+                    status = resp.status_code
+                    if status < 400:
+                        break
+                    if attempt == 2 or (status < 500 and status != 429):
+                        raise MarketAPIError(f"上游 HTTP {status}")
+                    if status == 429 and (retry := resp.headers.get("Retry-After")):
+                        try:
+                            seconds = float(retry)
+                        except ValueError:
+                            try:
+                                seconds = (
+                                    parsedate_to_datetime(retry).timestamp()
+                                    - time.time()
+                                )
+                            except (TypeError, ValueError, OverflowError, OSError):
+                                seconds = delay
+                        # 等待过长时直接返回限流错误，不提前重试。
+                        if seconds > 30:
+                            raise MarketAPIError("上游 HTTP 429，请稍后再试")
+                        delay = max(delay, seconds)
+            await asyncio.sleep(delay)
 
-            code = payload.get("code")
-            if code != 0:
-                raise MarketAPIError(
-                    f"接口返回错误 code={code} message={payload.get('message')}"
-                )
-            data = payload.get("data")
-            return data if isinstance(data, dict) else {}
-        raise MarketAPIError(f"请求失败: {last_exc}")
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise MarketAPIError("上游返回非 JSON 数据") from exc
+        if not isinstance(payload, dict):
+            raise MarketAPIError("上游返回数据格式异常")
+        code = payload.get("code")
+        if code != 0:
+            raise MarketAPIError(
+                f"接口返回错误 code={code} message={payload.get('message')}"
+            )
+        data = payload.get("data")
+        return data if isinstance(data, dict) else {}
 
     async def request(
         self,
@@ -135,25 +150,46 @@ class MarketAPIClient:
             if expire_at > now:
                 return cached
 
-        inflight = self._inflight.get(key)
-        if inflight is not None:
-            return await asyncio.shield(inflight)
+        async def _fetch_and_cache() -> Any:
+            """把「请求 + 写缓存」放进同一个原子 task：
+            即使发起方被取消，其他 single-flight 等待者仍能拿到结果且缓存必写入。"""
+            result = await self._paced_request(
+                method.upper(), path, clean_params, json_body
+            )
+            if self._closed:
+                raise MarketAPIError("行情客户端已关闭")
+            self._cache[key] = (time.monotonic() + self._ttl_for(path), result)
+            # 上限保护：优先清过期项，仍超 1500 条则按过期时间淘汰最旧一半
+            if len(self._cache) > 1500:
+                now_m = time.monotonic()
+                self._cache = {k: v for k, v in self._cache.items() if v[0] > now_m}
+                if len(self._cache) > 1000:
+                    for old_k in list(self._cache.keys())[: len(self._cache) - 1000]:
+                        self._cache.pop(old_k, None)
+            return result
 
-        task = asyncio.create_task(
-            self._paced_request(method.upper(), path, clean_params, json_body)
-        )
-        self._inflight[key] = task
+        def _finished(done: asyncio.Task[Any]) -> None:
+            if self._inflight.get(key) is done:
+                self._inflight.pop(key)
+            if not done.cancelled():
+                done.exception()  # 即使所有等待者都已离开，也要回收异常。
+
+        task = self._inflight.get(key)
+        if task is None:
+            task = asyncio.create_task(_fetch_and_cache())
+            self._inflight[key] = task
+            task.add_done_callback(_finished)
         try:
-            result = await task
-        finally:
-            self._inflight.pop(key, None)
-
-        self._cache[key] = (time.monotonic() + self._ttl_for(path), result)
-        # 简单上限保护，防止长期运行缓存无限膨胀
-        if len(self._cache) > 1000:
-            cutoff = time.monotonic()
-            self._cache = {k: v for k, v in self._cache.items() if v[0] > cutoff}
-        return result
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            caller = asyncio.current_task()
+            if (
+                task.cancelled()
+                and self._closed
+                and not (caller and caller.cancelling())
+            ):
+                raise MarketAPIError("行情客户端已关闭") from None
+            raise
 
     async def get(self, path: str, params: dict | None = None) -> dict[str, Any]:
         """GET 请求快捷方法。"""
@@ -164,14 +200,18 @@ class MarketAPIClient:
         return await self.request("POST", path, json_body=body)
 
     async def close(self) -> None:
-        """关闭底层连接并取消未完成的后台请求引用。"""
-        if self._closed:
-            return
-        self._closed = True
-        for task in list(self._inflight.values()):
-            if not task.done():
+        """取消并等待所有在途请求退出，再关闭自有连接。"""
+        if self._close_task is None:
+            self._closed = True
+            tasks = list(self._inflight.values())
+            for task in tasks:
                 task.cancel()
-        self._inflight.clear()
-        self._cache.clear()
-        if self._owns_client:
-            await self._client.aclose()
+            self._cache.clear()
+
+            async def _drain() -> None:
+                await asyncio.gather(*tasks, return_exceptions=True)
+                if self._owns_client:
+                    await self._client.aclose()
+
+            self._close_task = asyncio.create_task(_drain())
+        await asyncio.shield(self._close_task)

@@ -17,7 +17,7 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from pathlib import Path
 from typing import Any
 
-from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 from astrbot.core.provider.entities import ProviderRequest
 
@@ -88,9 +88,8 @@ class PaperGate(Star):
         )
         self.brain = BrainService(self, logger=self.logger)
         self.web_api = GateWebAPI(self)
-        # 读空气等后台任务投递合成事件时按 UMO 排队的插话指令：
-        # {umo: [(prompt, extra_system_prompt, done_callback), ...]}
-        self.air_wakeup_queue: dict[str, list[tuple[str, str, Any]]] = {}
+        # 每个 UMO 只允许一个未领取的读空气合成事件，任务对象由热加载模块持有。
+        self.air_wakeup_queue: dict[str, Any] = {}
         # 捂嘴词禁言截止时间（按 UMO 精确隔离，重启插件后自然清空）：{umo: monotonic_deadline}
         self._mute_until: dict[str, float] = {}
         # 捂嘴触发时刻（墙钟时间戳 time.time()），用于判定迟到 LLM 结果是否产生于捂嘴之前
@@ -244,10 +243,17 @@ class PaperGate(Star):
     ) -> None:
         await self.brain.on_llm_request(event, req)
 
-    @filter.on_llm_response(priority=0)
+    @filter.on_llm_response(priority=-1000)
     async def brain_llm_response_hook(
         self, event: AstrMessageEvent, response: Any
     ) -> None:
+        air = event.get_extra("_paper_gate_air_task")
+        if air is not None and air.cancelled:
+            # 普通对话抢先发言或模块已卸载：在框架发送前拦住迟到的插话。
+            response.completion_text = ""
+            response.result_chain = MessageChain(chain=[])
+            event.set_extra("_paper_gate_discard_llm_result", True)
+            return
         self.brain.on_llm_response(event, response)
 
     async def fetch_group_names(self, force: bool = False) -> dict[str, str]:
@@ -324,180 +330,129 @@ class PaperGate(Star):
         """总控消息路由。"""
         text = str(getattr(event, "message_str", "") or "").strip()
 
-        # 1. /gate 管理指令让路给原生 command_group 子命令处理
-        if self._is_gate_admin_text(text):
-            return
-
-        # 1.5 捂嘴词「咕咕闭嘴」：立即中断当前 LLM 输出，并令当前 UMO 10 分钟内禁止 LLM 发言
-        #     （放这里优先于所有模块/大脑处理，群内任何人均可让机器人安静，无安全风险）
-        if self._is_mute_keyword(text):
-            self._activate_mute(event)
-            yield event.plain_result("唔……收到，咕咕安静 10 分钟 (´･_･`)")
-            event.stop_event()
-            return
-
-        # 记录活跃群（节流落盘，避免每条群消息都写 KV）
-        if not event.is_private_chat():
-            gid = str(event.get_group_id() or "").strip()
-            if gid:
-                msg_obj = getattr(event, "message_obj", None)
-                grp = getattr(msg_obj, "group", None)
-                gname = str(getattr(grp, "group_name", "") or "").strip()
-                self.engine.note_group_seen(
-                    gid, str(event.get_platform_name() or ""), label=gname
-                )
-                now = asyncio.get_running_loop().time()
-                last_save = getattr(self, "_last_known_groups_save", 0.0)
-                if not last_save or now - last_save >= 60.0:
-                    self._last_known_groups_save = now
-                    await self.save_rules()
-
-        # 2. 用户黑名单且开启阻断默认 LLM 时早期静默终止（白名单模式留给末尾守卫兜底，以放行白名单内第三方插件）
-        if (
-            self.config.get("block_llm_when_blocked", False)
-            and not (event.is_admin() and self.config.get("admin_bypass", True))
-            and self.engine.is_user_blacklisted(event)
-        ):
-            event.should_call_llm(True)
-            event.stop_event()
-            return
-
-        # 3. 附属模块指令匹配
-        parts = text.split()
-        if parts:
-            raw_token = parts[0]
-            cmd_token = raw_token.split("@", 1)[0].lower()
-            hit = self.loader.find_command(cmd_token)
-            if hit is not None:
-                consumed = False
-                async for out in self._dispatch_module_command(
-                    event, hit[0], hit[1], parts[1:]
-                ):
-                    consumed = True
-                    yield out
-                    if event.is_stopped():
-                        break
-                if consumed and event.is_stopped():
-                    return
-
-        # 4. 若尚未被终止，运行当前作用域允许模块的被动监听器
-        if not event.is_stopped():
-            stopped_by_listener = False
-            async for out in self._dispatch_listeners(event):
-                stopped_by_listener = True
-                yield out
-                if event.is_stopped():
-                    break
-            if stopped_by_listener and event.is_stopped():
-                return
-
-        # 5. 自研大脑接管：
-        # a) 读空气等后台模块通过 StarTools.create_event 投递的带专属标记合成事件；
-        # b) 用户普通消息（被 @ 或唤醒前缀触发且未被其他处理器消费）
         umo = str(getattr(event, "unified_msg_origin", "") or "")
-        msg_obj = getattr(event, "message_obj", None)
-        is_air_event = bool(
-            getattr(msg_obj, "_paper_gate_air_wakeup", False)
-            or getattr(event, "_paper_gate_air_wakeup", False)
-        )
-        pending_air = self.air_wakeup_queue.get(umo)
-        # 只有带插话标记的合成事件才允许消费插话队列；
-        # 普通用户消息即使 UMO 相同也不抢走插话任务（防止插话事件随后空跑触发默认 LLM）。
-        is_air_wakeup = bool(pending_air) and (
-            is_air_event
-            or (not text and getattr(event, "is_at_or_wake_command", False))
-        )
-        if self._is_muted(umo):
-            # 捂嘴禁言期：读空气插话静默丢弃；普通唤醒闲聊不交给大脑；
-            # 后续第三方功能指令照常执行，由 priority=-10000 的 whitelist_last_guard 兜底阻断默认 LLM。
-            if is_air_wakeup and pending_air:
-                air_item = pending_air.pop(0)
-                if not pending_air:
-                    self.air_wakeup_queue.pop(umo, None)
-                cb = air_item[2]
-                if callable(cb):
-                    try:
-                        res = cb("")
-                        if inspect.isawaitable(res):
-                            await res
-                    except Exception as exc:
-                        self.logger.warning("捂嘴期清理空气插话回调异常: %s", exc)
+        token = getattr(
+            getattr(event, "message_obj", None), "_paper_gate_air_wakeup", None
+        ) or getattr(event, "_paper_gate_air_wakeup", None)
+        air = None
+        if token:
+            # 标记只在本进程内按身份匹配，旧事件不得消费同 UMO 的新任务，也不走普通唤醒。
+            air = self.air_wakeup_queue.get(umo)
+            if air is None or air.token is not token or not air.claim():
                 event.should_call_llm(True)
                 event.stop_event()
                 return
-            if getattr(event, "is_at_or_wake_command", False):
+        else:
+            # 1. /gate 管理指令让路给原生 command_group 子命令处理
+            if self._is_gate_admin_text(text):
                 return
-        if is_air_wakeup and (
-            not self.engine.is_brain_enabled_for(event, self.brain.is_enabled())
-            or event.is_stopped()
-        ):
-            # 大脑未开启时收到空气插话唤醒事件，直接消费终止防止原生 LLM 随意插话
-            air_item = pending_air.pop(0)  # type: ignore[union-attr]
-            if not pending_air:
-                self.air_wakeup_queue.pop(umo, None)
-            cb = air_item[2]
-            if callable(cb):
-                try:
-                    res = cb("")
-                    if inspect.isawaitable(res):
-                        await res
-                except Exception:
-                    pass
-            event.should_call_llm(True)
-            event.stop_event()
-            return
 
-        admin_bypass = bool(self.config.get("admin_bypass", True))
-        protect_builtin = bool(self.config.get("protect_builtin_commands", True))
-        brain_rule_allowed = self.engine.is_brain_allowed_by_rule(
-            event,
-            admin_bypass=admin_bypass,
-            protect_builtin_commands=protect_builtin,
-        )
-        brain_allowed_here = (
-            self.engine.is_brain_enabled_for(event, self.brain.is_enabled())
-            and brain_rule_allowed
-        )
-        if is_air_wakeup and not brain_allowed_here:
-            # 若该群大脑被单独关闭，清理并跳过本次空气插话
-            air_item = pending_air.pop(0) if pending_air else None
-            if pending_air is not None and not pending_air:
-                self.air_wakeup_queue.pop(umo, None)
-            if air_item and callable(air_item[2]):
-                cb_res = air_item[2]("")
-                if inspect.isawaitable(cb_res):
-                    await cb_res
-            event.should_call_llm(True)
-            event.stop_event()
-            return
+            # 1.5 捂嘴词「咕咕闭嘴」：立即中断当前 LLM 输出，并令当前 UMO 10 分钟内禁止 LLM 发言
+            #     （放这里优先于所有模块/大脑处理，群内任何人均可让机器人安静，无安全风险）
+            if self._is_mute_keyword(text):
+                self._activate_mute(event)
+                yield event.plain_result("唔……收到，咕咕安静 10 分钟 (´･_･`)")
+                event.stop_event()
+                return
 
-        if (
-            brain_allowed_here
-            and not event.is_stopped()
-            and (is_air_wakeup or getattr(event, "is_at_or_wake_command", False))
-            and self.engine.is_plugin_allowed(event, PLUGIN_NAME)
-        ):
-            images = await self._extract_images(event)
-            air_done_cb = None
-            if is_air_wakeup:
-                prompt, extra_sys, air_done_cb = pending_air.pop(0)  # type: ignore[union-attr]
-                if not pending_air:
-                    self.air_wakeup_queue.pop(umo, None)
-            else:
-                prompt = text
-                extra_sys = ""
+            # 记录活跃群（节流落盘，避免每条群消息都写 KV）
+            if not event.is_private_chat():
+                gid = str(event.get_group_id() or "").strip()
+                if gid:
+                    msg_obj = getattr(event, "message_obj", None)
+                    grp = getattr(msg_obj, "group", None)
+                    gname = str(getattr(grp, "group_name", "") or "").strip()
+                    self.engine.note_group_seen(
+                        gid, str(event.get_platform_name() or ""), label=gname
+                    )
+                    now = asyncio.get_running_loop().time()
+                    last_save = getattr(self, "_last_known_groups_save", 0.0)
+                    if not last_save or now - last_save >= 60.0:
+                        self._last_known_groups_save = now
+                        await self.save_rules()
+
+        # 用户黑名单与模块门禁也要覆盖排队期间规则发生变化的合成事件。
+        blocked = (
+            self.config.get("block_llm_when_blocked", False)
+            and not (event.is_admin() and self.config.get("admin_bypass", True))
+            and self.engine.is_user_blacklisted(event)
+        )
+        if air is None:
+            if blocked:
+                event.should_call_llm(True)
+                event.stop_event()
+                return
+            # 3. 附属模块指令匹配
+            parts = text.split()
+            if parts:
+                raw_token = parts[0]
+                cmd_token = raw_token.split("@", 1)[0].lower()
+                hit = self.loader.find_command(cmd_token)
+                if hit is not None:
+                    consumed = False
+                    async for out in self._dispatch_module_command(
+                        event, hit[0], hit[1], parts[1:]
+                    ):
+                        consumed = True
+                        yield out
+                        if event.is_stopped():
+                            break
+                    if consumed and event.is_stopped():
+                        return
+
+            # 4. 若尚未被终止，运行当前作用域允许模块的被动监听器
+            if not event.is_stopped():
+                stopped_by_listener = False
+                async for out in self._dispatch_listeners(event):
+                    stopped_by_listener = True
+                    yield out
+                    if event.is_stopped():
+                        break
+                if stopped_by_listener and event.is_stopped():
+                    return
+
+            if not getattr(event, "is_at_or_wake_command", False):
+                return
+
+        reply = ""
+        handled = air is not None
+        try:
+            if (
+                blocked
+                or event.is_stopped()
+                or self._is_muted(umo)
+                or not self.engine.is_brain_enabled_for(event, self.brain.is_enabled())
+                or not self.engine.is_brain_allowed_by_rule(
+                    event,
+                    admin_bypass=bool(self.config.get("admin_bypass", True)),
+                    protect_builtin_commands=bool(
+                        self.config.get("protect_builtin_commands", True)
+                    ),
+                )
+                or not self.engine.is_plugin_allowed(event, PLUGIN_NAME)
+                or (
+                    air is not None
+                    and not self.engine.is_plugin_allowed(
+                        event, "air_reader", admin_bypass=False
+                    )
+                )
+            ):
+                # 普通唤醒仍让路第三方指令；合成事件由 finally 静默终止。
+                return
+            if air is not None:
+                event.set_extra("_paper_gate_air_task", air)
             req = self.brain.build_request(
                 event,
-                prompt=prompt,
-                extra_system_prompt=extra_sys,
-                image_urls=images,
+                prompt=air.prompt if air is not None else text,
+                extra_system_prompt=air.extra_system_prompt if air is not None else "",
+                image_urls=[] if air is not None else await self._extract_images(event),
             )
+            handled = True
             fallback = ""
             turn_started_ts = time.time()
             timeout_sec = float(
                 (self.config.get("brain", {}) or {}).get("turn_timeout", 120) or 120
             )
-            aborted_by_mute = False
             timed_out = False
             try:
                 # 给大脑回合设置超时硬顶（防止模型/网络卡死无限占用回合）
@@ -515,48 +470,36 @@ class PaperGate(Star):
                     "大脑回合超时（%s 秒），丢弃迟到回复 (umo=%s)", timeout_sec, umo
                 )
             finally:
-                # 三重保险封堵「模型思考 30 秒后才返回、但期间用户已发咕咕闭嘴」的迟到消息：
-                # 1) 触发过捂嘴且时间晚于本回合开始 -> 丢弃本回合回复与短期历史入库；
-                # 2) 当前仍处于捂嘴禁言期 -> 同样丢弃；
-                # 3) 超时未完成 -> 丢弃迟到回复。
                 mute_ts = getattr(self, "_last_mute_ts", {}).get(umo, 0.0)
-                if self._is_muted(umo) or mute_ts >= turn_started_ts or timed_out:
-                    aborted_by_mute = True
-
-                if aborted_by_mute:
+                if (
+                    self._is_muted(umo)
+                    or mute_ts >= turn_started_ts
+                    or timed_out
+                    or (air is not None and air.cancelled)
+                ):
                     discard = getattr(self.brain, "discard_pending_turn", None)
                     if callable(discard):
                         discard(event)
                     self._clear_discarded_llm_result(event)
-                    if air_done_cb is not None and callable(air_done_cb):
-                        try:
-                            cb_res = air_done_cb("")
-                            if inspect.isawaitable(cb_res):
-                                await cb_res
-                        except Exception as cb_exc:
-                            self.logger.warning("读空气超时/捂嘴回调异常: %s", cb_exc)
-                    event.should_call_llm(True)
                 else:
-                    reply = await self.brain.finalize_turn(
-                        event, fallback_text=fallback
-                    )
-                    # 任何自研大脑回合结束后都禁止框架默认 LLM 再跑一遍
-                    # （尤其是 [不回] 静默标记清空 result 后 _has_send_oper 仍为 False 时）
-                    event.should_call_llm(True)
-                    # 普通对话 Bot 发言后同步读空气冷却，避免读空气紧接着把同一话题再插话一遍
-                    if not is_air_wakeup and reply:
+                    try:
+                        reply = await self.brain.finalize_turn(
+                            event, fallback_text=fallback
+                        )
+                    except Exception as fin_exc:
+                        self.logger.warning(
+                            "finalize_turn 收尾异常（已忽略并继续收尾）: %s",
+                            fin_exc,
+                            exc_info=True,
+                        )
+                    if air is None and reply:
                         self._sync_air_reader_bot_sent(event, reply)
-                    if callable(air_done_cb):
-                        try:
-                            cb_res = air_done_cb(reply)
-                            if inspect.isawaitable(cb_res):
-                                await cb_res
-                        except Exception as cb_exc:
-                            self.logger.warning("读空气完成回调执行异常: %s", cb_exc)
-                    if not reply:
-                        event.should_call_llm(True)
-            event.stop_event()
-            return
+        finally:
+            if handled:
+                event.should_call_llm(True)
+                event.stop_event()
+            if air is not None:
+                air.finish(reply)
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=-10000)
     async def whitelist_last_guard(

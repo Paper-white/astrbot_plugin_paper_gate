@@ -8,9 +8,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
@@ -21,6 +23,21 @@ STOP = "paper_gate_stop"  # 不发送额外回复，直接终止整条事件传�
 
 _COMMAND_ATTR = "_gate_command"
 _LISTENER_ATTR = "_gate_listener"
+
+
+def _write_module_config(path: Path, data: dict[str, Any]) -> None:
+    """SDK 和 Web 共用同目录的独占临时文件，关闭后再替换以兼容 Windows。"""
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    tmp = NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False
+    )
+    try:
+        with tmp:
+            tmp.write(text)
+        os.replace(tmp.name, path)
+    except Exception:
+        Path(tmp.name).unlink(missing_ok=True)
+        raise
 
 
 class ModuleContext:
@@ -71,15 +88,17 @@ class ModuleContext:
             return {}
 
     def save_config(self, data: dict[str, Any]) -> None:
-        """将模块配置以 UTF-8 JSON 写入 module_config.json。
+        """将模块配置以 UTF-8 JSON 原子写入 module_config.json。
 
         Args:
             data: 要保存的配置字典。
+
+        Raises:
+            ValueError: data 不是 dict。
         """
-        self._config_path.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        if not isinstance(data, dict):
+            raise ValueError("模块配置必须是 dict 类型")
+        _write_module_config(self._config_path, data)
 
     @property
     def module_config(self) -> dict[str, Any]:

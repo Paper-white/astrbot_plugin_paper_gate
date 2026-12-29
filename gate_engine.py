@@ -817,7 +817,10 @@ class GateEngine:
         """在作用域白名单桶中单独开关一个模块/第三方插件/brain 名单项。
 
         单一事实源：直接读写作用域黑白名单桶，不再依赖 group_capabilities 短路。
-        item 为 brain 时同步调用 set_brain_enabled_for 维护单群/单会话大脑关闭名单。
+        不存在的桶建空白名单，黑名单桶按 candidates 等价迁移成白名单；
+        item 为 brain 且非全局作用域时同步调用 set_brain_enabled_for 维护关闭名单，
+        非 brain 项迁移建桶时若大脑在 brain_disabled_scopes 中已关闭，则同步从白名单
+        移除被候选集带入的 brain 项，避免桶显示允许 brain 但关闭名单又禁用的漂移。
 
         Args:
             scope_type: "group" / "umo" / "global"。
@@ -857,6 +860,11 @@ class GateEngine:
 
         if name == "brain" and st != "global":
             self.set_brain_enabled_for(st, sid, enabled)
+        elif st != "global":
+            scope_key = f"{st}:{sid}"
+            if scope_key in self._state.get("brain_disabled_scopes", []):
+                if "brain" in plugins:
+                    plugins.remove("brain")
         return copy.deepcopy(rule)
 
     def set_group_capability(
@@ -864,13 +872,6 @@ class GateEngine:
     ) -> dict[str, Any]:
         """兼容旧调用：按群开关单个名单项（等价于 set_scope_item_allowed('group', ...)）。"""
         return self.set_scope_item_allowed("group", group_id, capability, enabled)
-
-    @staticmethod
-    def _bucket_allows_third_party(rule: dict[str, Any]) -> bool:
-        """推导某规则桶是否整体放行第三方插件（不含 brain/paper_gate）。"""
-        plugins = rule.get("plugins", [])
-        matched = "*" in plugins
-        return (not matched) if rule.get("mode") == "blacklist" else matched
 
     def is_whitelist_mode(self, event: Any) -> bool:
         """返回当前事件生效的作用域是否为白名单模式。"""

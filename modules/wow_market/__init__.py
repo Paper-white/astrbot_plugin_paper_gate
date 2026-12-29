@@ -71,6 +71,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
 # 模块级服务单例：on_load 创建，on_unload 关闭，供指令与 get_llm_tools 共用缓存
 _service: WowMarketService | None = None
 _client: MarketAPIClient | None = None
+_unloaded = False
 
 
 def _merged_config(ctx: ModuleContext) -> dict[str, Any]:
@@ -86,6 +87,8 @@ def _merged_config(ctx: ModuleContext) -> dict[str, Any]:
 def _get_or_init_service(ctx: ModuleContext) -> WowMarketService:
     """惰性获取或初始化模块行情服务（兼容直接调用指令而未经 on_load 的测试场景）。"""
     global _service, _client
+    if _unloaded:
+        raise MarketAPIError("拍卖行模块已卸载")
     if _service is not None and _client is not None and not _client._closed:
         return _service
     cfg = _merged_config(ctx)
@@ -106,13 +109,16 @@ def _get_or_init_service(ctx: ModuleContext) -> WowMarketService:
 
 async def on_load(ctx: ModuleContext) -> None:
     """模块加载钩子：初始化共享行情客户端。"""
+    global _unloaded
+    _unloaded = False
     _get_or_init_service(ctx)
     logger.info("魔兽世界拍卖行模块已加载（默认市场：%s）", _service.default_market)
 
 
 async def on_unload(ctx: ModuleContext) -> None:
     """模块卸载钩子：关闭底层 HTTP 连接并清空单例，保证热重载干净。"""
-    global _service, _client
+    global _service, _client, _unloaded
+    _unloaded = True
     client = _client
     _service = None
     _client = None
@@ -126,6 +132,8 @@ def get_llm_tools(ctx: ModuleContext, event: Any) -> list[Any]:
 
     ToolBridge 在调用前已按 `wow_market` 模块名做过门禁过滤；返回的实例每次新建。
     """
+    if _unloaded:
+        return []
     from .tools import build_market_tools
 
     service = _get_or_init_service(ctx)
@@ -214,9 +222,8 @@ async def ah_command(ctx: ModuleContext, event: Any, args: list[str]):
 
     sub = raw_args[0].strip().lower()
     rest = raw_args[1:]
-    service = _get_or_init_service(ctx)
-
     try:
+        service = _get_or_init_service(ctx)
         if sub in ("help", "帮助", "-h"):
             yield event.plain_result(_AH_HELP_TEXT)
         elif sub == "markets":
@@ -313,9 +320,12 @@ async def ah_price_command(ctx: ModuleContext, event: Any, args: list[str]):
             "用法：/ah_price 物品名 [市场]，例如 /ah_price 珍珠披风 联盟"
         )
         return
-    service = _get_or_init_service(ctx)
-    data = await service.get_price(name, market)
-    yield event.plain_result(render_price_text(data))
+    try:
+        service = _get_or_init_service(ctx)
+        data = await service.get_price(name, market)
+        yield event.plain_result(render_price_text(data))
+    except MarketAPIError as exc:
+        yield event.plain_result(f"❌ 行情接口暂时不可用：{exc}")
 
 
 @command(
@@ -331,9 +341,12 @@ async def ah_profit_command(ctx: ModuleContext, event: Any, args: list[str]):
             "用法：/ah_profit 物品或配方名 [批次] [市场]，例如 /ah_profit 月布 10 联盟"
         )
         return
-    service = _get_or_init_service(ctx)
-    data = await service.get_craft_calc(name, market, batch)
-    yield event.plain_result(render_craft_text(data))
+    try:
+        service = _get_or_init_service(ctx)
+        data = await service.get_craft_calc(name, market, batch)
+        yield event.plain_result(render_craft_text(data))
+    except MarketAPIError as exc:
+        yield event.plain_result(f"❌ 行情接口暂时不可用：{exc}")
 
 
 @command(
@@ -349,9 +362,12 @@ async def ah_now_command(ctx: ModuleContext, event: Any, args: list[str]):
             "用法：/ah_now 物品名 [批次] [市场]，例如 /ah_now 珍珠披风"
         )
         return
-    service = _get_or_init_service(ctx)
-    data = await service.get_overview(name, market, batch)
-    yield event.plain_result(_render_overview(data))
+    try:
+        service = _get_or_init_service(ctx)
+        data = await service.get_overview(name, market, batch)
+        yield event.plain_result(_render_overview(data))
+    except MarketAPIError as exc:
+        yield event.plain_result(f"❌ 行情接口暂时不可用：{exc}")
 
 
 @command(
@@ -370,6 +386,9 @@ async def ah_cmp_command(ctx: ModuleContext, event: Any, args: list[str]):
         except ValueError:
             pass
     names = _split_item_names(" ".join(parts))
-    service = _get_or_init_service(ctx)
-    data = await service.get_multi_price(names, market)
-    yield event.plain_result(_render_multi(data))
+    try:
+        service = _get_or_init_service(ctx)
+        data = await service.get_multi_price(names, market)
+        yield event.plain_result(_render_multi(data))
+    except MarketAPIError as exc:
+        yield event.plain_result(f"❌ 行情接口暂时不可用：{exc}")

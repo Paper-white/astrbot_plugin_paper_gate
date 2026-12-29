@@ -7,8 +7,8 @@
 1. **第三方插件硬门禁（源头拦截）**
    - 在 AstrBot 查询 handler 时按会话/用户规则直接裁剪（被禁插件的 `CustomFilter` 和 handler 不会执行）。
    - 双层工具过滤：同时覆盖 AstrBot 4.30 主 Agent 工具构建入口 `agent_capabilities.filter_tools` 与旧接口 `get_full_tool_set`（不修改全局工具的激活状态，只影响当前会话）。
-   - 拦截被禁插件的 `SessionWaiter` 多轮对话等待器（关闭并清理等待器，同时不阻断消息流向其他允许的插件）。
-   - 卸载或重载插件时，`terminate()` 会把所有运行时包装 100% 还原为原始函数引用。
+   - 被禁插件的 `SessionWaiter` 会被关闭，不执行原回调。AstrBot 4.30 匹配等待器后仍会结束该条消息的分发；若指令没响应，请再发一次。
+   - 卸载时只还原仍由 Paper Gate 持有的包装，不覆盖其他插件后来安装的包装。
 2. **附属模块统一总控（方案 A）**
    - `modules/` 下放置你的自研 Python 附属模块子包（`modules/<模块名>/__init__.py`）。它们**不会**出现在 AstrBot 的独立插件列表里，也不会向 `star_handlers_registry` 注册 handler。
    - 由总控统一加载、按分群黑白名单和用户黑名单裁决后分发；支持热加载、卸载、重载、故障隔离与生命周期钩子（`on_load` / `on_unload`）。
@@ -177,6 +177,8 @@ Paper Gate 大脑可直接桥接 AstrBot 原生知识库（`context.kb_manager`�
 - **底层调用**：直接调用 `kb_manager.retrieve(query=..., kb_names=..., top_k_fusion=20, top_m_final=...)`（15 秒超时保护），未使用框架内置 `KnowledgeBaseQueryTool`。
 
 ## 六、附属模块开发指南
+
+`/gate reload <模块名>` 会先检查并初始化新版本，成功后才释放旧实例。加载失败时沿用原实例，不会覆写磁盘源码；修正文件后再重试。模块应在卸载时只释放本实例的资源，避免覆盖新版配置。
 
 本仓库正式附属模块统一采用「一模块一目录」子包结构：在 `modules/` 下新建 `modules/<模块名>/__init__.py`（例如 `modules/my_tool/__init__.py`），不再在 `modules/` 根下直接堆模块 `.py` 文件；需要拆分的客户端、规则、工具等放在同目录的 `.py` 文件中。`modules/__init__.py` 仅作包说明，不写业务代码。
 

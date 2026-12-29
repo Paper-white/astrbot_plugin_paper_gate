@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextvars
 import inspect
 import logging
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -54,16 +55,9 @@ _PATCHED = False
 _ENGINE: GateEngine | None = None
 _FLAGS_GETTER: Callable[[], dict[str, Any]] = dict
 
-# 原始引用缓存（统一通过解包标记保证只指向最原始未包装函数）
-_ORIG_EXECUTE: Any = None
-_ORIG_GET_HANDLERS: Any = None
-_GET_HANDLERS_HAD_INSTANCE_ATTR = False
-_ORIG_AGENT_FILTER_TOOLS: Any = None
-_ORIG_GET_FULL_TOOL_SET: Any = None
-_ORIG_SESSION_TRIGGER: Any = None
-_ORIG_WAKING_PROCESS: Any = None
-_ORIG_RESPOND_PROCESS: Any = None
-_ORIG_DECORATE_PROCESS: Any = None
+# 保存实际安装的对象，不能依赖 functools.wraps 也会复制的函数标记判断归属。
+_MISSING = object()
+_PATCHES: list[tuple[Any, str, Any, Any]] = []
 
 
 def _should_drop_llm_result(event: Any) -> bool:
@@ -83,19 +77,11 @@ def _should_drop_llm_result(event: Any) -> bool:
     return False
 
 
-def _unwrap_original(fn: Any) -> Any:
-    """若函数带 __paper_gate_original__ 标记则递归解包，防止嵌套包装。"""
-    cur = fn
-    seen: set[int] = set()
-    while hasattr(cur, "__paper_gate_original__") and id(cur) not in seen:
-        seen.add(id(cur))
-        cur = cur.__paper_gate_original__
-    return cur
-
-
-def _mark_wrapper(wrapper: Any, orig: Any) -> Any:
-    setattr(wrapper, "__paper_gate_original__", orig)
-    return wrapper
+def _install(owner: Any, name: str, wrapper: Any) -> None:
+    original = vars(owner).get(name, _MISSING)
+    wrapper.__paper_gate_original__ = getattr(owner, name)
+    setattr(owner, name, wrapper)
+    _PATCHES.append((owner, name, original, wrapper))
 
 
 def _flags() -> dict[str, Any]:
@@ -144,17 +130,35 @@ def _filter_handler_list(handlers: list[Any], event: Any) -> list[Any]:
 
 
 def _filter_tool_set(tools: ToolSet | None, event: Any) -> ToolSet:
-    """构建过滤后的新 ToolSet，不修改原 ToolSet 与工具 active 字段。"""
+    """构建过滤后的新 ToolSet，不修改原 ToolSet 与工具 active 字段。
+
+    使用 ``ToolSet.add_tool`` 保持同名工具去重/覆盖语义，避免重复 function name
+    导致上游 OpenAI/Gemini 报 400。白名单下默认闲聊的拦截不等于禁止已授权工具。
+    """
     if tools is None:
         return ToolSet()
     out = ToolSet()
+    flags = _flags()
+    restrict_mcp = (
+        _ENGINE is not None
+        and flags.get("enable_third_party_guard", True)
+        and (
+            _ENGINE.is_implicit_silent(event)
+            or (
+                flags.get("block_llm_when_blocked", False)
+                and _ENGINE.is_user_blacklisted(event)
+                and not (flags.get("admin_bypass", True) and event.is_admin())
+            )
+        )
+    )
     for tool in tools.tools:
         if isinstance(tool, MCPTool):
-            out.tools.append(tool)
+            if not restrict_mcp:
+                out.add_tool(tool)
             continue
         target = resolve_tool_target(tool)
         if target == PLUGIN_NAME or target is None or _allow_target(event, target):
-            out.tools.append(tool)
+            out.add_tool(tool)
     return out
 
 
@@ -222,9 +226,6 @@ def install_guards(
         flags_getter: 返回当前配置开关字典的回调。
     """
     global _PATCHED, _ENGINE, _FLAGS_GETTER
-    global _ORIG_EXECUTE, _ORIG_GET_HANDLERS, _GET_HANDLERS_HAD_INSTANCE_ATTR
-    global _ORIG_AGENT_FILTER_TOOLS, _ORIG_GET_FULL_TOOL_SET, _ORIG_SESSION_TRIGGER
-    global _ORIG_WAKING_PROCESS, _ORIG_RESPOND_PROCESS, _ORIG_DECORATE_PROCESS
 
     _ENGINE = engine
     _FLAGS_GETTER = flags_getter
@@ -234,8 +235,7 @@ def install_guards(
     from astrbot.core.star import agent_capabilities
 
     # 1) PipelineScheduler.execute：绑定 ContextVar
-    orig_exec = _unwrap_original(PipelineScheduler.execute)
-    _ORIG_EXECUTE = orig_exec
+    orig_exec = PipelineScheduler.execute
 
     async def _wrapped_execute(self: Any, event: Any, *args: Any, **kwargs: Any) -> Any:
         token = _CURRENT_EVENT.set(event)
@@ -244,16 +244,10 @@ def install_guards(
         finally:
             _CURRENT_EVENT.reset(token)
 
-    PipelineScheduler.execute = _mark_wrapper(_wrapped_execute, orig_exec)  # type: ignore[method-assign]
+    _install(PipelineScheduler, "execute", _wrapped_execute)
 
     # 2) get_handlers_by_event_type：在实例上赋包装函数，卸载删实例属性还原类方法
-    orig_get_handlers = _unwrap_original(
-        star_handlers_registry.get_handlers_by_event_type
-    )
-    _ORIG_GET_HANDLERS = orig_get_handlers
-    _GET_HANDLERS_HAD_INSTANCE_ATTR = (
-        "get_handlers_by_event_type" in star_handlers_registry.__dict__
-    )
+    orig_get_handlers = star_handlers_registry.get_handlers_by_event_type
 
     def _wrapped_get_handlers(
         event_type: Any,
@@ -274,13 +268,12 @@ def install_guards(
             return result
         return _filter_handler_list(list(result), event)
 
-    star_handlers_registry.get_handlers_by_event_type = (  # type: ignore[method-assign]
-        _mark_wrapper(_wrapped_get_handlers, orig_get_handlers)
+    _install(
+        star_handlers_registry, "get_handlers_by_event_type", _wrapped_get_handlers
     )
 
     # 3) agent_capabilities.filter_tools：4.30 主 Agent 工具构建主链路
-    orig_afilter = _unwrap_original(agent_capabilities.filter_tools)
-    _ORIG_AGENT_FILTER_TOOLS = orig_afilter
+    orig_afilter = agent_capabilities.filter_tools
 
     def _wrapped_agent_filter_tools(event: Any, tools: ToolSet) -> ToolSet:
         filtered = orig_afilter(event, tools)
@@ -289,13 +282,10 @@ def install_guards(
         ctx_event = _CURRENT_EVENT.get(None) or event
         return _filter_tool_set(filtered, ctx_event)
 
-    agent_capabilities.filter_tools = _mark_wrapper(  # type: ignore[assignment]
-        _wrapped_agent_filter_tools, orig_afilter
-    )
+    _install(agent_capabilities, "filter_tools", _wrapped_agent_filter_tools)
 
     # 4) FunctionToolManager.get_full_tool_set：兼容旧调用方
-    orig_get_full = _unwrap_original(FunctionToolManager.get_full_tool_set)
-    _ORIG_GET_FULL_TOOL_SET = orig_get_full
+    orig_get_full = FunctionToolManager.get_full_tool_set
 
     def _wrapped_get_full_tool_set(self: Any, *args: Any, **kwargs: Any) -> ToolSet:
         tool_set = orig_get_full(self, *args, **kwargs)
@@ -304,16 +294,10 @@ def install_guards(
             return tool_set
         return _filter_tool_set(tool_set, event)
 
-    FunctionToolManager.get_full_tool_set = (  # type: ignore[method-assign]
-        _mark_wrapper(_wrapped_get_full_tool_set, orig_get_full)
-    )
+    _install(FunctionToolManager, "get_full_tool_set", _wrapped_get_full_tool_set)
 
     # 5) SessionWaiter.trigger（classmethod）
-    orig_desc = SessionWaiter.__dict__["trigger"]
-    orig_trigger = _unwrap_original(SessionWaiter.__dict__["trigger"])
-    _ORIG_SESSION_TRIGGER = (
-        orig_desc  # 保存原始 classmethod descriptor，保证卸载后 is 完全相等
-    )
+    orig_trigger = vars(SessionWaiter)["trigger"].__func__
 
     async def _wrapped_trigger(cls: Any, session_id: str, event: Any) -> Any:
         if not _guard_enabled() or _ENGINE is None:
@@ -355,13 +339,12 @@ def install_guards(
 
         return await orig_trigger(cls, session_id, event)
 
-    SessionWaiter.trigger = _mark_wrapper(classmethod(_wrapped_trigger), orig_trigger)  # type: ignore[assignment]
+    _install(SessionWaiter, "trigger", classmethod(_wrapped_trigger))
 
     # 6) WakingCheckStage.process：默认全群静默群在管道最前阶段直接终止
     # 避免 event_message_type(ALL) 令 WakingCheckStage 误判 is_wake=True 后，
     # 刷屏群消息继续进入 RateLimitStage 触发限流 sleep 并占用调度队列。
-    orig_waking = _unwrap_original(WakingCheckStage.process)
-    _ORIG_WAKING_PROCESS = orig_waking
+    orig_waking = WakingCheckStage.process
 
     async def _wrapped_waking_process(self: Any, event: Any) -> Any:
         if (
@@ -370,8 +353,15 @@ def install_guards(
             and _ENGINE.is_implicit_silent(event)
         ):
             raw_text = str(getattr(event, "message_str", "") or "").strip()
-            first_token = (
-                raw_text.split()[0].split("@", 1)[0].lower() if raw_text else ""
+            # 真实适配器 message_str 通常保留前导 '/'（如 "/gate sid"），尚未经
+            # WakingCheckStage 剥离；也要兼容 "@Bot /gate" 等情况，防自锁指令不能被拦。
+            tokens = raw_text.split(maxsplit=2)
+            if len(tokens) > 1 and tokens[0].startswith("@"):
+                self_id = str(event.get_self_id() or "").removeprefix("@")
+                if self_id and tokens[0][1:].casefold() == self_id.casefold():
+                    tokens.pop(0)
+            is_gate_cmd = tokens and re.fullmatch(
+                r"/?gate(?:@[a-z0-9_]+)?", tokens[0], re.IGNORECASE | re.ASCII
             )
             msg_obj = getattr(event, "message_obj", None)
             raw_msg = getattr(msg_obj, "raw_message", None)
@@ -384,23 +374,16 @@ def install_guards(
                 has_file = isinstance(comps, list) and any(
                     type(c).__name__ == "File" for c in comps
                 )
-            if (
-                first_token != "gate"
-                and not raw_text.startswith("咕咕闭嘴")
-                and not has_file
-            ):
+            if not is_gate_cmd and not raw_text.startswith("咕咕闭嘴") and not has_file:
                 event.should_call_llm(True)
                 event.stop_event()
                 return None
         return await orig_waking(self, event)
 
-    WakingCheckStage.process = _mark_wrapper(  # type: ignore[method-assign]
-        _wrapped_waking_process, orig_waking
-    )
+    _install(WakingCheckStage, "process", _wrapped_waking_process)
 
     # 7) ResultDecorateStage / RespondStage：发送前最后一道防线，拦截被捂嘴/超时取消的迟到 LLM 结果
-    orig_respond = _unwrap_original(RespondStage.process)
-    _ORIG_RESPOND_PROCESS = orig_respond
+    orig_respond = RespondStage.process
 
     async def _wrapped_respond_process(self: Any, event: Any) -> Any:
         if _guard_enabled() and _should_drop_llm_result(event):
@@ -409,12 +392,9 @@ def install_guards(
             return None
         return await orig_respond(self, event)
 
-    RespondStage.process = _mark_wrapper(  # type: ignore[method-assign]
-        _wrapped_respond_process, orig_respond
-    )
+    _install(RespondStage, "process", _wrapped_respond_process)
 
-    orig_decorate = _unwrap_original(ResultDecorateStage.process)
-    _ORIG_DECORATE_PROCESS = orig_decorate
+    orig_decorate = ResultDecorateStage.process
 
     async def _wrapped_decorate_process(self: Any, event: Any):
         if _guard_enabled() and _should_drop_llm_result(event):
@@ -427,50 +407,23 @@ def install_guards(
         async for item in orig_decorate(self, event):
             yield item
 
-    ResultDecorateStage.process = _mark_wrapper(  # type: ignore[method-assign]
-        _wrapped_decorate_process, orig_decorate
-    )
+    _install(ResultDecorateStage, "process", _wrapped_decorate_process)
 
     _PATCHED = True
     logger.info("Paper Gate 第三方拦截包装已安装")
 
 
 def uninstall_guards() -> None:
-    """卸载并 100% 还原全部运行时包装（未安装时安全空操作）。"""
-    global _PATCHED, _ENGINE
-    if not _PATCHED:
-        _ENGINE = None
-        return
-
-    from astrbot.core.star import agent_capabilities
-
-    if _ORIG_EXECUTE is not None:
-        PipelineScheduler.execute = _ORIG_EXECUTE  # type: ignore[method-assign]
-
-    if _GET_HANDLERS_HAD_INSTANCE_ATTR:
-        star_handlers_registry.get_handlers_by_event_type = _ORIG_GET_HANDLERS  # type: ignore[method-assign]
-    else:
-        star_handlers_registry.__dict__.pop("get_handlers_by_event_type", None)
-
-    if _ORIG_AGENT_FILTER_TOOLS is not None:
-        agent_capabilities.filter_tools = _ORIG_AGENT_FILTER_TOOLS  # type: ignore[assignment]
-
-    if _ORIG_GET_FULL_TOOL_SET is not None:
-        FunctionToolManager.get_full_tool_set = _ORIG_GET_FULL_TOOL_SET  # type: ignore[method-assign]
-
-    if _ORIG_SESSION_TRIGGER is not None:
-        # 还原原始 descriptor 对象（__dict__ 中 is 相等）
-        setattr(SessionWaiter, "trigger", _ORIG_SESSION_TRIGGER)
-
-    if _ORIG_WAKING_PROCESS is not None:
-        WakingCheckStage.process = _ORIG_WAKING_PROCESS  # type: ignore[method-assign]
-
-    if _ORIG_RESPOND_PROCESS is not None:
-        RespondStage.process = _ORIG_RESPOND_PROCESS  # type: ignore[method-assign]
-
-    if _ORIG_DECORATE_PROCESS is not None:
-        ResultDecorateStage.process = _ORIG_DECORATE_PROCESS  # type: ignore[method-assign]
-
+    """按逆序还原仍由本插件持有的属性，不覆盖第三方后续包装。"""
+    global _PATCHED, _ENGINE, _FLAGS_GETTER
+    for owner, name, original, installed in reversed(_PATCHES):
+        if vars(owner).get(name) is not installed:
+            continue
+        if original is _MISSING:
+            delattr(owner, name)
+        else:
+            setattr(owner, name, original)
+    _PATCHES.clear()
     _PATCHED = False
     _ENGINE = None
-    logger.info("Paper Gate 第三方拦截包装已全部还原")
+    _FLAGS_GETTER = dict

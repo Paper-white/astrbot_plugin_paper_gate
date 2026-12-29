@@ -47,7 +47,6 @@ class WowMarketService:
     ) -> None:
         self.client = client
         self.default_market = resolve_market_key(default_market)
-        self._search_cache: dict[tuple[str, str], dict[str, Any]] = {}
         self._server_time_offset_ms: int | None = None
 
     def _normalize_market(self, raw: Any) -> str:
@@ -100,13 +99,10 @@ class WowMarketService:
         return max(0, now_ms - ts)
 
     async def _search(self, keyword: str, market_key: str) -> dict[str, Any]:
-        """搜索物品与配方（自带一层精确匹配缓存，减少重复请求）。"""
-        ck = (keyword.strip(), market_key)
-        if ck in self._search_cache:
-            return self._search_cache[ck]
-        data = await self.client.get("/search", params={"q": keyword, "m": market_key})
-        self._search_cache[ck] = data
-        return data
+        """搜索物品与配方（直接走 client 的 TTL 缓存与并发单飞，不额外维护永不过期的字典）。"""
+        return await self.client.get(
+            "/search", params={"q": keyword.strip(), "m": market_key}
+        )
 
     @staticmethod
     def _pick_unique_match(
@@ -184,6 +180,7 @@ class WowMarketService:
                 "ok": True,
                 "kind": "recipe",
                 "recipeId": picked.get("recipeId"),
+                "createdItemId": picked.get("createdItemId"),
                 "nameCn": picked.get("nameCn"),
             }
 
@@ -494,14 +491,15 @@ class WowMarketService:
 
         mat_cost = rec.get("materialCost")
         lowest = rec.get("productLowestPrice")
-        net_unit = rec.get("netPerUnit")
+        net_per_unit = parse_int(rec.get("netPerUnit"), None)
         profit_bp = rec.get("profitRateBp")
         expected_units = rec.get("expectedUnits")
-        try:
-            exp_u = float(expected_units or 1)
-        except (TypeError, ValueError):
-            exp_u = float(batch)
-        net_total = round(parse_int(net_unit) * exp_u) if net_unit is not None else None
+        net_total = parse_int(rec.get("netTotal"), None)
+        if net_total is None and net_per_unit is not None:
+            try:
+                net_total = round(net_per_unit * float(expected_units or batch))
+            except (TypeError, ValueError, OverflowError):
+                net_total = net_per_unit * batch
 
         warnings: list[str] = []
         if (
@@ -528,18 +526,25 @@ class WowMarketService:
             or rec.get("nameCn")
             or resolved.get("nameCn")
         )
-        net_per_unit = parse_int(net_unit) if net_unit is not None else None
         conclusion = (
-            "按当前最低挂价估算：制作有正收益"
-            if (net_per_unit or 0) > 0
+            "暂无净利数据，无法判断盈亏"
+            if net_total is None
+            else "按当前最低挂价估算：制作有正收益"
+            if net_total > 0
             else "按当前最低挂价估算：制作亏损，直接买成品更划算"
-            if (net_per_unit or 0) < 0
+            if net_total < 0
             else "按当前最低挂价估算：基本持平（利润为零）"
         )
 
         return {
             "ok": True,
             "recipeId": rec.get("recipeId", rid),
+            "createdItemId": parse_int(
+                (rec.get("createdItem") or {}).get("itemId")
+                or rec.get("createdItemId")
+                or resolved.get("createdItemId")
+            )
+            or None,
             "nameCn": name_cn,
             "professionLabel": _PROFESSION_NAMES.get(
                 parse_int(rec.get("profession")), str(rec.get("profession") or "")
@@ -563,7 +568,7 @@ class WowMarketService:
             "baseMaterials": flat_mats,
             "conclusion": conclusion,
             "warnings": warnings,
-            "calcRule": "净利直接取接口 netPerUnit（已扣拍卖行费用），请勿用售价减材料成本重算",
+            "calcRule": "批次净利优先取接口 netTotal，缺失时按单件净利与预计产出估算；已扣拍卖行费用，请勿用售价减材料成本重算",
             "freshness": fresh,
             "dataSource": DATA_SOURCE_LABEL,
         }
@@ -586,21 +591,31 @@ class WowMarketService:
         """
         try:
             mk = self._normalize_market(market_key)
-        except ValueError:
-            mk = str(market_key or self.default_market)
+        except ValueError as exc:
+            return {"ok": False, "errorType": "bad_market", "error": str(exc)}
         price_result, craft_result = await asyncio.gather(
-            self.get_price(item_name, market_key),
-            self.get_craft_calc(item_name, market_key, batch_count),
+            self.get_price(item_name, mk),
+            self.get_craft_calc(item_name, mk, batch_count),
         )
         if not price_result.get("ok") and not craft_result.get("ok"):
-            price_result["marketKey"] = mk
             return price_result
 
         price_ok = bool(price_result.get("ok"))
         craft_ok = bool(craft_result.get("ok"))
         craft: dict[str, Any] | None = craft_result if craft_ok else None
         craft_note = ""
-        if not craft_ok:
+        if (
+            price_ok
+            and craft
+            and craft.get("createdItemId")
+            and price_result.get("itemId")
+            and craft["createdItemId"] != parse_int(price_result["itemId"])
+        ):
+            craft = None
+            craft_note = (
+                "配方成品与报价物品 ID 不一致，未合并制作利润，请使用准确全名查询"
+            )
+        elif not craft_ok:
             if craft_result.get("ambiguous"):
                 craft_note = (
                     "找到多个候选配方，无法确定唯一配方计算利润，不影响上方价格展示："
@@ -1036,6 +1051,8 @@ def render_overview_text(d: dict[str, Any]) -> str:
             f"• 单件净利：{craft.get('netPerUnitText')}"
             f"（利润率 {craft.get('profitRateText')}，已扣拍卖行费用）"
         )
+        if craft.get("batchCount", 1) > 1:
+            lines.append(f"• 本批次合计净利：{craft.get('netTotalText')}")
         lines.append(f"• 结论：{craft.get('conclusion')}")
         if craft.get("baseMaterials"):
             base_str = "、".join(

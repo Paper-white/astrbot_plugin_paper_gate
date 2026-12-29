@@ -17,6 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from astrbot.api.event import MessageChain
 from astrbot.core.agent.message import TextPart
 from astrbot.core.provider.entities import LLMResponse, ProviderRequest
 
@@ -334,6 +335,9 @@ class BrainService:
             "umo": umo,
             "user_prompt": user_prompt,
             "last_text": "",
+            "allow_prefix_silent": bool(
+                is_air_prompt or str(raw_prompt or "").startswith("【群聊读空气")
+            ),
             "created_at": time.time(),
         }
         event.set_extra(_BRAIN_TURN_EXTRA_KEY, turn_id)
@@ -500,10 +504,12 @@ class BrainService:
                 text = ""
         # 静默标记（[不回] / <refuse/>）必须在框架 yield result 发送前拦截，
         # 否则 finalize_turn 阶段消息早已发出；清空结果并让 main 阻断默认 LLM 重跑。
-        if self.is_silent_reply(text):
+        allow_prefix = bool(
+            self._pending_turns[turn_id].get("allow_prefix_silent", False)
+        )
+        if self.is_silent_reply(text, strict=not allow_prefix):
             response.completion_text = ""
-            if getattr(response, "result_chain", None) is not None:
-                response.result_chain = None
+            response.result_chain = MessageChain(chain=[])
             event.set_extra("_paper_gate_discard_llm_result", True)
             event.should_call_llm(True)
             self._pending_turns[turn_id]["last_text"] = ""
@@ -511,12 +517,20 @@ class BrainService:
         self._pending_turns[turn_id]["last_text"] = text
 
     @staticmethod
-    def is_silent_reply(text: str) -> bool:
-        """判断文本是否为读空气主动放弃回复的静默标记。"""
+    def is_silent_reply(text: str, strict: bool = True) -> bool:
+        """判断文本是否为读空气主动放弃回复的静默标记。
+
+        Args:
+            text: 模型输出文本。
+            strict: True（默认）仅严格全等 ``[不回]`` / ``<refuse/>`` 才算静默；
+                False 时额外允许以静默标记开头的文本（仅限读空气插话回合使用）。
+        """
         s = (text or "").strip()
         if not s:
             return False
-        return any(s.startswith(m) or s == m for m in _SILENT_MARKERS)
+        if s in _SILENT_MARKERS:
+            return True
+        return not strict and any(s.startswith(m) for m in _SILENT_MARKERS)
 
     def peek_reply(self, event: Any) -> str:
         """读取当前回合已捕获的最终回复文本（不清理回合状态）。"""
@@ -542,30 +556,37 @@ class BrainService:
         Returns:
             本回合最终回复文本（若为静默标记则返回空字符串表示未发言）。
         """
-        turn_id = event.get_extra(_BRAIN_TURN_EXTRA_KEY)
-        rec = self._pending_turns.pop(turn_id, None) if turn_id else None
-        event.set_extra(_BRAIN_TURN_EXTRA_KEY, None)
-        if not rec:
-            return ""
-        reply = str(rec.get("last_text") or fallback_text or "").strip()
-        if self.is_silent_reply(reply) or not reply:
-            return ""
-        umo = str(rec["umo"])
-        await self.memory.append_turn(umo, str(rec["user_prompt"]), reply)
+        reply = ""
+        try:
+            turn_id = event.get_extra(_BRAIN_TURN_EXTRA_KEY)
+            rec = self._pending_turns.pop(turn_id, None) if turn_id else None
+            event.set_extra(_BRAIN_TURN_EXTRA_KEY, None)
+            if not rec:
+                return ""
+            reply = str(rec.get("last_text") or fallback_text or "").strip()
+            allow_prefix = bool(rec.get("allow_prefix_silent", False))
+            if self.is_silent_reply(reply, strict=not allow_prefix) or not reply:
+                return ""
+            umo = str(rec["umo"])
+            await self.memory.append_turn(umo, str(rec["user_prompt"]), reply)
 
-        # 检查是否需要后台滚动摘要压缩
-        trigger_turns = int(self._memory_cfg().get("summary_trigger_turns", 40))
-        if len(self.memory.get_short_entry(umo)["messages"]) // 2 > trigger_turns:
-            task = asyncio.create_task(self._compress_bg(umo))
-            self._track_task(task)
-        if self._memory_cfg().get("auto_reflect", False):
-            cnt = self._reflect_turn_counter.get(umo, 0) + 1
-            self._reflect_turn_counter[umo] = cnt
-            # 每积累 6 轮对话在后台异步反思提炼一次（有限并发、失败不影响对话）
-            if cnt >= 6:
-                self._reflect_turn_counter[umo] = 0
-                task = asyncio.create_task(self._auto_reflect_bg(umo))
+            # 检查是否需要后台滚动摘要压缩
+            trigger_turns = int(self._memory_cfg().get("summary_trigger_turns", 40))
+            if len(self.memory.get_short_entry(umo)["messages"]) // 2 > trigger_turns:
+                task = asyncio.create_task(self._compress_bg(umo))
                 self._track_task(task)
+            if self._memory_cfg().get("auto_reflect", False):
+                cnt = self._reflect_turn_counter.get(umo, 0) + 1
+                self._reflect_turn_counter[umo] = cnt
+                # 每积累 6 轮对话在后台异步反思提炼一次（有限并发、失败不影响对话）
+                if cnt >= 6:
+                    self._reflect_turn_counter[umo] = 0
+                    task = asyncio.create_task(self._auto_reflect_bg(umo))
+                    self._track_task(task)
+        except Exception as exc:
+            # 回写/后台触发失败绝不能影响已生成的回复正常发给用户
+            logger = self.logger or logging.getLogger("paper_gate.brain")
+            logger.warning("短期记忆回写失败: %s", exc, exc_info=True)
         return reply
 
     async def _auto_reflect_bg(self, umo: str) -> None:
@@ -622,6 +643,7 @@ class BrainService:
         extra_system_prompt: str = "",
         persist: bool = True,
         use_memory: bool = True,
+        include_short_contexts: bool = True,
     ) -> str:
         """不经过消息管道直接获取大脑模型的一次回复（不触发第三方工具循环）。
 
@@ -634,6 +656,7 @@ class BrainService:
             extra_system_prompt: 额外系统提示。
             persist: 是否把本轮追加进自研短期历史。
             use_memory: 是否注入召回的长期记忆。
+            include_short_contexts: 是否传入该会话的短期对话历史（读空气判定等无状态调用可传 False）。
 
         Returns:
             模型回复文本（失败时抛异常由调用方捕获）。
@@ -644,7 +667,7 @@ class BrainService:
                 "未找到可用的对话模型（请先在 WebUI 配置对话模型 Provider）"
             )
         umo = str(getattr(event, "unified_msg_origin", "") or "")
-        contexts = self.memory.get_short_contexts(umo)
+        contexts = self.memory.get_short_contexts(umo) if include_short_contexts else []
         sys_prompt = self.system_prompt(extra_system_prompt)
         if use_memory and self._memory_cfg().get("enable_long_term", True):
             try:
@@ -655,8 +678,8 @@ class BrainService:
                 if mem_block:
                     # 把记忆放在当前 prompt 尾部作为参考，不写入持久化库
                     prompt = f"{prompt}\n\n<paper_gate_memory>\n{mem_block}\n</paper_gate_memory>"
-            except Exception:
-                pass
+            except Exception as exc:
+                self.logger.debug("对话前长期记忆召回失败，跳过注入: %s", exc)
 
         timeout = float(self._brain_cfg().get("turn_timeout", 120))
         resp = await asyncio.wait_for(
