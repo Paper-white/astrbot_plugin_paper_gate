@@ -279,6 +279,11 @@ class WowMarketService:
         """查询物品最低价/在售量/涨跌与跨市场比价。"""
         try:
             mk = self._normalize_market(market_key)
+            targets = []
+            for raw_mk in (compare_market_keys or [])[:5]:
+                tmk = self._normalize_market(raw_mk)
+                if tmk != mk and tmk not in targets:
+                    targets.append(tmk)
         except ValueError as exc:
             return {"ok": False, "errorType": "bad_market", "error": str(exc)}
 
@@ -328,15 +333,6 @@ class WowMarketService:
             if isinstance(c, dict) and c.get("marketKey")
         }
         compare_list: list[dict[str, Any]] = []
-        targets: list[str] = []
-        if compare_market_keys:
-            for raw_mk in compare_market_keys[:5]:
-                try:
-                    tmk = self._normalize_market(raw_mk)
-                except ValueError:
-                    continue
-                if tmk != mk and tmk not in targets:
-                    targets.append(tmk)
 
         # 不在跨市场矩阵里的目标市场并发拉取详情，避免串行等待拉长响应时间
         missing_targets = [
@@ -686,7 +682,7 @@ class WowMarketService:
 
         truncated = len(cleaned) > 8
         names = cleaned[:8]
-        results = await asyncio.gather(*(self.get_price(n, market_key) for n in names))
+        results = await asyncio.gather(*(self.get_price(n, mk) for n in names))
         return {
             "ok": True,
             "marketKey": mk,

@@ -134,6 +134,7 @@
 ## 五、读空气模块 `air_reader` 使用指南
 
 - 前提：先开启自研大脑（`/gate brain on`）并配置好对话模型。
+- 插话判定与生成是两次不同的调用。进入生成阶段后，最近的群聊记录仅随用户提示传入一次，不再重复写入系统提示。
 - **默认安全行为**：模块加载后只记录群聊缓冲，**不会在群里主动说话**（`allowed_groups` 默认为空，且未建桶默认全群静默群一律不插话）。「咕咕闭嘴」禁言期内也会跳过模型判定、不消耗 token。
 - **开启某个群的读空气**：在目标群以管理员身份发送 `/air_on`（会**同时**开启门禁的 `air_reader` 模块开关并加入插话白名单 `allowed_groups`），关闭用 `/air_off`（同时关闭两者）。如果已经在 WebUI 面板给某群建桶并打开了「读空气」模块开关，无需再把群号加进 `allowed_groups` 即可插话；一旦门禁关闭该群的 `air_reader` 模块，任何配置都不会触发插话或后台判定。查看状态用 `/air_status`（展示门禁开关、白名单、综合插话状态、小时配额与冷却剩余）。
 - 可以在 `data/plugin_data/paper_gate/modules/air_reader/module_config.json` 中调整参数（修改后在 WebUI 或群内用 `/gate reload air_reader` 热重载模块生效）：
@@ -163,7 +164,7 @@
   - `/ah profit <名称> [批次] [市场]`（快捷 `/ah_profit`，别名 `/配方利润`）：详细材料树、底层材料汇总与净利精算。
   - `/ah mprice <物品1,物品2> [市场]`（快捷 `/ah_cmp 物品1,物品2`）：多物品并行批量比价（最多 8 个，支持逗号/顿号分隔）。
   - `/ah trend`（7 天走势）、`/ah deals`（捡漏参考）、`/ah markets`（12 个市场新鲜度）。
-  - 市场支持 `marketKey` 或别名（`联盟`/`部落`/`中立` 对应 PvP 市场，`普通联盟`/`普通部落` 对应普通服）；不填一律默认 PvP·联盟。
+  - 指令与大脑工具共用市场别名，支持 `marketKey`、`联盟`、`普通部落`、`RP中立`、`RP-PvP·联盟` 等。省略时使用配置的默认市场（初始为 PvP·联盟）。物品名含空格时可用 `/ah price 黑莲花 市场=部落` 明确分隔。显式指定的市场无效时会报错，不会改查默认市场；无法识别的普通尾词仍视为物品名的一部分。
 - **LLM 工具（6 个）**：`wow_ah_overview`（价格+利润并行综合查询）、`wow_ah_compare`（多物品并行比价）、`wow_ah_price`（价格与跨市场比价）、`wow_ah_craft_calc`（配方精算与材料树展开）、`wow_ah_history`（走势统计）、`wow_ah_opportunities`（捡漏/过滤异常后的涨幅榜/制造利润）。工具直接给模型预格式化的金银文本并要求引用接口 `netPerUnit`（含拍卖行扣税，禁止用售价减材料成本重算），对 `priceGuard=capped` 或暴涨暴跌给出风险提示。
 - **节流与缓存**：上游行情快照约 10~20 分钟一轮全扫，模块内置 5~10 分钟分级内存缓存、单飞并发去重、最大并发 2 与最小请求间隔 0.8s；默认直连不走环境代理（可在配置 `trust_env_proxy` 修改）。
 - **配置**：`data/plugin_data/paper_gate/modules/wow_market/module_config.json`（修改后执行 `/gate reload wow_market` 生效）：`default_market`（默认 `pvp-alliance`）、`timeout`（15.0 秒）、`min_interval_sec`（0.8）、`max_concurrency`（2）、`default_cache_ttl_sec`（300）、`trust_env_proxy`（`false`）。
@@ -187,6 +188,8 @@ Paper Gate 大脑可直接桥接 AstrBot 原生知识库（`context.kb_manager`�
 ## 六、附属模块开发指南
 
 `/gate reload <模块名>` 会先检查并初始化新版本，成功后才释放旧实例。加载失败时沿用原实例，不会覆写磁盘源码；修正文件后再重试。模块应在卸载时只释放本实例的资源，避免覆盖新版配置。
+
+重载已加载的子包时会清理本包内当前解释器的子模块字节码，避免同秒等长修改后仍用旧代码。若目录含链接、缓存无法清理或缓存重定向至包外，会拒绝切换。面板保存全局门禁开关失败时，会恢复本次修改前的运行值。
 
 本仓库正式附属模块统一采用「一模块一目录」子包结构：在 `modules/` 下新建 `modules/<模块名>/__init__.py`（例如 `modules/my_tool/__init__.py`），不再在 `modules/` 根下直接堆模块 `.py` 文件；需要拆分的客户端、规则、工具等放在同目录的 `.py` 文件中。`modules/__init__.py` 仅作包说明，不写业务代码。
 

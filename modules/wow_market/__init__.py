@@ -9,11 +9,12 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from ...sdk import ModuleContext, command
 from .client import MarketAPIClient, MarketAPIError
-from .domain import VALID_MARKET_KEYS, resolve_market_key
+from .domain import MARKET_DISPLAY_NAMES, resolve_market_key
 from .service import (
     WowMarketService,
     render_craft_text,
@@ -38,8 +39,6 @@ def _render_multi(d: dict[str, Any]) -> str:
 
 def _split_item_names(text: str) -> list[str]:
     """按中英文逗号、顿号、分号或斜杠拆分多物品名称。"""
-    import re
-
     parts = re.split(r"[,，、;/；|]+", str(text or ""))
     return [p.strip() for p in parts if p.strip()]
 
@@ -140,62 +139,60 @@ def get_llm_tools(ctx: ModuleContext, event: Any) -> list[Any]:
     return build_market_tools(service)
 
 
-def _parse_price_args(args: list[str]) -> tuple[str, str | None]:
-    """解析查价参数：`<物品名...> [市场]`，末尾若是已知市场/别名则拆为 market。"""
+_MARKET_OPTION = re.compile(r"(?:--)?(?:market(?:[-_]?key)?|市场)[=:：](.*)", re.I)
+_MARKET_LIKE = re.compile(
+    r"(?:pvp|normal|rp|普通)[·_-]|[a-z-]+-(?:alliance|horde|neutral|market)$", re.I
+)
+
+
+def _parse_price_args(
+    args: list[str], *, market_only: bool = False
+) -> tuple[str, str | None]:
+    """仅拆出可识别的市场后缀；捡漏没有物品名，整段必须是合法市场。"""
     parts = [str(a).strip() for a in args if str(a).strip()]
-    market: str | None = None
-    if len(parts) >= 2:
-        tail = parts[-1].lower().replace(" ", "")
-        if tail in VALID_MARKET_KEYS or tail in {
-            "联盟",
-            "部落",
-            "中立",
-            "pvp联盟",
-            "pvp部落",
-            "普通联盟",
-            "普通部落",
-            "普通中立",
-            "普通",
-            "rp联盟",
-            "rp部落",
-        }:
-            try:
-                market = resolve_market_key(parts[-1])
-                parts = parts[:-1]
-            except ValueError:
-                pass
-    return " ".join(parts), market
+    for index, token in enumerate(parts):
+        option = _MARKET_OPTION.fullmatch(token)
+        if option or token.lower() in (
+            "--market",
+            "--market-key",
+            "--market_key",
+            "--marketkey",
+        ):
+            value = " ".join([option[1] if option else "", *parts[index + 1 :]]).strip()
+            if not value or (market_only and index):
+                raise ValueError("请指定一个有效市场")
+            return " ".join(parts[:index]), resolve_market_key(value)
+    if market_only:
+        return "", resolve_market_key(" ".join(parts)) if parts else None
+
+    # 聊天框按空格分词，优先匹配完整显示名（如 RP-PvP · 联盟），再尝试单独的阵营。
+    for size in range(min(3, len(parts) - 1), 0, -1):
+        tail = " ".join(parts[-size:])
+        try:
+            market = resolve_market_key(tail)
+        except ValueError:
+            if (size == 1 or "·" in tail) and _MARKET_LIKE.match(tail.replace(" ", "")):
+                raise
+        else:
+            return " ".join(parts[:-size]), market
+    return " ".join(parts), None
 
 
 def _parse_profit_args(args: list[str]) -> tuple[str, int, str | None]:
     """解析配方参数：`<名称...> [批次] [市场]`（批次与市场顺序可互换）。"""
     parts = [str(a).strip() for a in args if str(a).strip()]
-    batch = 1
-    market: str | None = None
-    while len(parts) >= 2:
-        tail = parts[-1]
-        low = tail.lower().replace(" ", "")
-        is_market = False
-        try:
-            resolve_market_key(tail)
-            is_market = True
-        except ValueError:
-            pass
-        if is_market and low not in ("",):
-            # 若批次 token 也像数字但不在市场列表则走下面批次判断
-            market = resolve_market_key(tail)
-            parts = parts[:-1]
-            continue
-        if tail.isdigit() and 1 <= int(tail) <= 100:
-            batch = int(tail)
-            parts = parts[:-1]
-            continue
-        break
-    return " ".join(parts), batch, market
+    batch = None
+    if len(parts) > 1 and parts[-1].isdecimal() and 1 <= int(parts[-1]) <= 100:
+        batch = int(parts.pop())
+    name, market = _parse_price_args(parts)
+    prefix, _, tail = name.rpartition(" ")
+    if batch is None and prefix and tail.isdecimal() and 1 <= int(tail) <= 100:
+        name, batch = prefix, int(tail)
+    return name, batch or 1, market
 
 
 _AH_HELP_TEXT = (
-    "【魔兽世界拍卖行助手】默认市场：PvP·联盟（pvp-alliance）\n"
+    "【魔兽世界拍卖行助手】默认市场：{label}（{market}）\n"
     "• /ah 物品名 [批次] —— 一次查【现价 + 自己做利润】（最推荐）\n"
     "• /ah price 物品名 [市场] —— 只查现价/涨跌与跨市场参考\n"
     "• /ah profit 名称 [批次] [市场]（或 /ah_profit）—— 详细配方材料与净利精算\n"
@@ -203,7 +200,7 @@ _AH_HELP_TEXT = (
     "• /ah mprice 物品1,物品2 [市场]（或 /ah_cmp 物品1,物品2）—— 多物品并行比价（最多8个）\n"
     "• /ah trend 物品名 [市场] —— 近 7 天价格走势\n"
     "• /ah deals [市场] ｜ /ah markets —— 捡漏参考 / 12 个市场新鲜度\n"
-    "市场可填别名（部落、中立、普通联盟、普通部落等）或 marketKey；不填一律默认 PvP 联盟。\n"
+    "市场可填别名（部落、普通联盟、RP中立、RP-PvP·联盟等）或 marketKey，也可写 市场=部落。\n"
     "也可以直接 @ 机器人自然语言提问。数据来源：千岛拍卖行（快照约 10~20 分钟更新）。"
 )
 
@@ -216,16 +213,17 @@ _AH_HELP_TEXT = (
 async def ah_command(ctx: ModuleContext, event: Any, args: list[str]):
     """拍卖行主指令入口（默认市场 PvP 联盟，未指定时优先展示现价与制作利润）。"""
     raw_args = [str(a) for a in (args or [])]
-    if not raw_args:
-        yield event.plain_result(_AH_HELP_TEXT)
-        return
-
-    sub = raw_args[0].strip().lower()
+    sub = raw_args[0].strip().lower() if raw_args else "help"
     rest = raw_args[1:]
     try:
         service = _get_or_init_service(ctx)
         if sub in ("help", "帮助", "-h"):
-            yield event.plain_result(_AH_HELP_TEXT)
+            key = service.default_market
+            yield event.plain_result(
+                _AH_HELP_TEXT.format(
+                    label=MARKET_DISPLAY_NAMES[key].replace(" ", ""), market=key
+                )
+            )
         elif sub == "markets":
             data = await service.list_markets()
             yield event.plain_result(render_markets_text(data))
@@ -255,16 +253,7 @@ async def ah_command(ctx: ModuleContext, event: Any, args: list[str]):
             data = await service.get_overview(name, market, batch)
             yield event.plain_result(_render_overview(data))
         elif sub in ("mprice", "mp", "batch", "比价", "多物品"):
-            market: str | None = None
-            items_text = " ".join(rest)
-            # 末尾若是市场别名/键则拆出
-            tail_parts = [p.strip() for p in rest if p.strip()]
-            if tail_parts:
-                try:
-                    market = resolve_market_key(tail_parts[-1])
-                    items_text = " ".join(tail_parts[:-1])
-                except ValueError:
-                    pass
+            items_text, market = _parse_price_args(rest)
             names = _split_item_names(items_text)
             data = await service.get_multi_price(names, market)
             yield event.plain_result(_render_multi(data))
@@ -276,12 +265,7 @@ async def ah_command(ctx: ModuleContext, event: Any, args: list[str]):
             data = await service.get_history(name, market, "7d")
             yield event.plain_result(render_history_text(data))
         elif sub in ("deals", "捡漏"):
-            market: str | None = None
-            if rest:
-                try:
-                    market = resolve_market_key(rest[0], service.default_market)
-                except ValueError:
-                    market = None
+            _, market = _parse_price_args(rest, market_only=True)
             data = await service.get_opportunities("deals", market, 5)
             if not data.get("ok"):
                 yield event.plain_result(f"❌ 查询捡漏失败：{data.get('error')}")
@@ -298,7 +282,7 @@ async def ah_command(ctx: ModuleContext, event: Any, args: list[str]):
             # 未识别子命令时默认走「现价 + 制作利润」综合查询（支持 `/ah 珍珠披风`）
             name, batch, market = _parse_profit_args(raw_args)
             if not name:
-                yield event.plain_result(_AH_HELP_TEXT)
+                yield event.plain_result("请提供物品名称，例如：/ah 珍珠披风")
                 return
             data = await service.get_overview(name, market, batch)
             yield event.plain_result(_render_overview(data))
@@ -314,18 +298,8 @@ async def ah_command(ctx: ModuleContext, event: Any, args: list[str]):
 )
 async def ah_price_command(ctx: ModuleContext, event: Any, args: list[str]):
     """快捷查价指令。"""
-    name, market = _parse_price_args([str(a) for a in (args or [])])
-    if not name:
-        yield event.plain_result(
-            "用法：/ah_price 物品名 [市场]，例如 /ah_price 珍珠披风 联盟"
-        )
-        return
-    try:
-        service = _get_or_init_service(ctx)
-        data = await service.get_price(name, market)
-        yield event.plain_result(render_price_text(data))
-    except MarketAPIError as exc:
-        yield event.plain_result(f"❌ 行情接口暂时不可用：{exc}")
+    async for result in ah_command(ctx, event, ["price", *(args or [])]):
+        yield result
 
 
 @command(
@@ -335,18 +309,8 @@ async def ah_price_command(ctx: ModuleContext, event: Any, args: list[str]):
 )
 async def ah_profit_command(ctx: ModuleContext, event: Any, args: list[str]):
     """快捷利润精算指令。"""
-    name, batch, market = _parse_profit_args([str(a) for a in (args or [])])
-    if not name:
-        yield event.plain_result(
-            "用法：/ah_profit 物品或配方名 [批次] [市场]，例如 /ah_profit 月布 10 联盟"
-        )
-        return
-    try:
-        service = _get_or_init_service(ctx)
-        data = await service.get_craft_calc(name, market, batch)
-        yield event.plain_result(render_craft_text(data))
-    except MarketAPIError as exc:
-        yield event.plain_result(f"❌ 行情接口暂时不可用：{exc}")
+    async for result in ah_command(ctx, event, ["profit", *(args or [])]):
+        yield result
 
 
 @command(
@@ -356,18 +320,8 @@ async def ah_profit_command(ctx: ModuleContext, event: Any, args: list[str]):
 )
 async def ah_now_command(ctx: ModuleContext, event: Any, args: list[str]):
     """快捷综合查询指令（并行查价格与配方精算）。"""
-    name, batch, market = _parse_profit_args([str(a) for a in (args or [])])
-    if not name:
-        yield event.plain_result(
-            "用法：/ah_now 物品名 [批次] [市场]，例如 /ah_now 珍珠披风"
-        )
-        return
-    try:
-        service = _get_or_init_service(ctx)
-        data = await service.get_overview(name, market, batch)
-        yield event.plain_result(_render_overview(data))
-    except MarketAPIError as exc:
-        yield event.plain_result(f"❌ 行情接口暂时不可用：{exc}")
+    async for result in ah_command(ctx, event, ["now", *(args or [])]):
+        yield result
 
 
 @command(
@@ -377,18 +331,5 @@ async def ah_now_command(ctx: ModuleContext, event: Any, args: list[str]):
 )
 async def ah_cmp_command(ctx: ModuleContext, event: Any, args: list[str]):
     """快捷多物品并行比价指令。"""
-    parts = [str(a).strip() for a in (args or []) if str(a).strip()]
-    market: str | None = None
-    if parts:
-        try:
-            market = resolve_market_key(parts[-1])
-            parts = parts[:-1]
-        except ValueError:
-            pass
-    names = _split_item_names(" ".join(parts))
-    try:
-        service = _get_or_init_service(ctx)
-        data = await service.get_multi_price(names, market)
-        yield event.plain_result(_render_multi(data))
-    except MarketAPIError as exc:
-        yield event.plain_result(f"❌ 行情接口暂时不可用：{exc}")
+    async for result in ah_command(ctx, event, ["mprice", *(args or [])]):
+        yield result

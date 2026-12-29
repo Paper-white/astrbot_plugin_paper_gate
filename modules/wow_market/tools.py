@@ -59,8 +59,8 @@ def build_market_tools(service: WowMarketService) -> list[FunctionTool]:
     mk_prop = {
         "type": "string",
         "description": (
-            "市场标识（marketKey 如 pvp-alliance，或中文别名如 联盟/部落/普通联盟）；"
-            "用户未指定时可省略，默认 PvP·联盟（pvp-alliance）"
+            "市场标识（marketKey 如 pvp-alliance，或中文别名如 部落/普通联盟/RP中立/RP-PvP·联盟）；"
+            f"用户未指定时可省略，默认 {service.default_market}"
         ),
         "default": "",
     }
@@ -68,7 +68,9 @@ def build_market_tools(service: WowMarketService) -> list[FunctionTool]:
     async def _compare_callback(
         item_names: list[str], market_key: str = ""
     ) -> dict[str, Any]:
-        raw = await service.get_multi_price(item_names, market_key or None)
+        raw = await service.get_multi_price(item_names, market_key)
+        if not raw.get("ok"):
+            return raw
         keep_keys = (
             "ok",
             "nameCn",
@@ -122,7 +124,7 @@ def build_market_tools(service: WowMarketService) -> list[FunctionTool]:
                 "required": ["item_name"],
             },
             callback=lambda item_name, market_key="", compare_market_keys=None: (
-                service.get_price(item_name, market_key or None, compare_market_keys)
+                service.get_price(item_name, market_key, compare_market_keys)
             ),
         ),
         _WowMarketTool(
@@ -149,9 +151,7 @@ def build_market_tools(service: WowMarketService) -> list[FunctionTool]:
                 "required": ["recipe_or_item_name"],
             },
             callback=lambda recipe_or_item_name, market_key="", batch_count=1: (
-                service.get_craft_calc(
-                    recipe_or_item_name, market_key or None, batch_count
-                )
+                service.get_craft_calc(recipe_or_item_name, market_key, batch_count)
             ),
         ),
         _WowMarketTool(
@@ -173,7 +173,7 @@ def build_market_tools(service: WowMarketService) -> list[FunctionTool]:
                 "required": ["item_name"],
             },
             callback=lambda item_name, market_key="", range="7d": service.get_history(
-                item_name, market_key or None, range
+                item_name, market_key, range
             ),
         ),
         _WowMarketTool(
@@ -201,7 +201,7 @@ def build_market_tools(service: WowMarketService) -> list[FunctionTool]:
                 "required": [],
             },
             callback=lambda kind="deals", market_key="", limit=5: (
-                service.get_opportunities(kind, market_key or None, limit)
+                service.get_opportunities(kind, market_key, limit)
             ),
         ),
         _WowMarketTool(
@@ -228,7 +228,7 @@ def build_market_tools(service: WowMarketService) -> list[FunctionTool]:
                 "required": ["item_name"],
             },
             callback=lambda item_name, market_key="", batch_count=1: (
-                service.get_overview(item_name, market_key or None, batch_count)
+                service.get_overview(item_name, market_key, batch_count)
             ),
             timeout=40.0,
         ),

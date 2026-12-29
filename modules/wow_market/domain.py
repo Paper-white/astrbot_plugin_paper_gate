@@ -40,29 +40,14 @@ MARKET_DISPLAY_NAMES: dict[str, str] = {
     "rp-pvp-neutral": "RP-PvP · 中立",
 }
 
-_MARKET_ALIASES: dict[str, str] = {
-    "联盟": "pvp-alliance",
-    "pvp联盟": "pvp-alliance",
-    "pvp·联盟": "pvp-alliance",
-    "部落": "pvp-horde",
-    "pvp部落": "pvp-horde",
-    "pvp·部落": "pvp-horde",
-    "中立": "pvp-neutral",
-    "pvp中立": "pvp-neutral",
-    "pvp·中立": "pvp-neutral",
-    "普通联盟": "normal-alliance",
-    "普通·联盟": "normal-alliance",
-    "普通部落": "normal-horde",
-    "普通·部落": "normal-horde",
-    "普通中立": "normal-neutral",
-    "普通·中立": "normal-neutral",
-    "rp联盟": "rp-alliance",
-    "rp·联盟": "rp-alliance",
-    "rp部落": "rp-horde",
-    "rp·部落": "rp-horde",
-    "rp中立": "rp-neutral",
-    "rp·中立": "rp-neutral",
+_MARKET_ALIASES = {
+    alias: key
+    for key, label in MARKET_DISPLAY_NAMES.items()
+    for alias in (label.lower().replace(" ", ""), label.lower().replace(" · ", ""))
 }
+_MARKET_ALIASES.update(
+    {"联盟": "pvp-alliance", "部落": "pvp-horde", "中立": "pvp-neutral"}
+)
 
 
 def resolve_market_key(raw: Any, default: str = "pvp-alliance") -> str:
@@ -78,7 +63,7 @@ def resolve_market_key(raw: Any, default: str = "pvp-alliance") -> str:
     Raises:
         ValueError: 市场标识不在支持的 12 个市场之内。
     """
-    text = str(raw or "").strip().lower().replace(" ", "")
+    text = "" if raw is None else str(raw).strip().lower().replace(" ", "")
     if not text:
         text = str(default or "pvp-alliance").strip().lower().replace(" ", "")
     if text in VALID_MARKET_KEYS:

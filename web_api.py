@@ -612,15 +612,24 @@ class GateWebAPI:
             if key in _GATE_FLAG_KEYS and not self._is_bool(val):
                 return self._bad(f"{key} 必须为布尔值 true 或 false")
         try:
-            for key, val in flags.items():
-                if key in _GATE_FLAG_KEYS:
-                    self.gate.config[key] = val
-            save_fn = getattr(self.gate.config, "save_config", None)
-            if callable(save_fn):
-                save_fn()
-            current = {
-                key: bool(self.gate.config.get(key, True)) for key in _GATE_FLAG_KEYS
-            }
+            cfg = self.gate.config
+            changes = {k: v for k, v in flags.items() if k in _GATE_FLAG_KEYS}
+            missing = object()
+            previous = {key: cfg.get(key, missing) for key in changes}
+            try:
+                cfg.update(changes)
+                save_fn = getattr(cfg, "save_config", None)
+                if callable(save_fn):
+                    save_fn()
+            except Exception:
+                # 拦截层实时读取共享配置，只原地还原本次修改的开关。
+                for key, old in previous.items():
+                    if old is missing:
+                        cfg.pop(key, None)
+                    else:
+                        cfg[key] = old
+                raise
+            current = {key: bool(cfg.get(key, True)) for key in _GATE_FLAG_KEYS}
             return self._ok({"config": current}, "门禁开关已保存")
         except Exception as exc:
             logger.error("update_gate_config 失败: %s\n%s", exc, traceback.format_exc())

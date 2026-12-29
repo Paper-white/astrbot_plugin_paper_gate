@@ -153,9 +153,49 @@ class ModuleLoader:
             if key == full_name or key.startswith(full_name + ".")
         }
 
+    @staticmethod
+    def _clear_package_bytecode(package: Path) -> None:
+        """仅失效本包子模块当前解释器会读取的缓存；无法安全清理则拒绝重载。"""
+        pending = [package]
+        while pending:
+            directory = pending.pop()
+            cache_dir = directory / "__pycache__"
+            if cache_dir.is_symlink() or cache_dir.is_junction():
+                raise ImportError(f"不允许清理链接缓存目录: {cache_dir}")
+            for source in directory.iterdir():
+                if source == cache_dir:
+                    continue
+                if source.is_symlink() or source.is_junction():
+                    raise ImportError(f"不允许沿链接重载子包: {source}")
+                if source.is_dir():
+                    pending.append(source)
+                    continue
+                if source.suffix != ".py" or source == package / "__init__.py":
+                    continue
+                # -B 只禁止写缓存，并不禁止从时间戳和大小均匹配的缓存读取。
+                cache = Path(importlib.util.cache_from_source(str(source)))
+                if cache.parent != cache_dir:
+                    raise ImportError(f"拒绝清理包外字节码缓存: {cache}")
+                if cache.is_symlink() or cache.is_junction():
+                    raise ImportError(f"不允许清理链接缓存: {cache}")
+                cache.unlink(missing_ok=True)
+
     def _import_fresh(self, stem: str, full_name: str) -> Any:
         """在已腾空的包命名空间中导入候选模块。"""
+        package = self.modules_dir / stem
+        if (
+            package.parent != self.modules_dir
+            or self.modules_dir.is_symlink()
+            or self.modules_dir.is_junction()
+            or package.is_symlink()
+            or package.is_junction()
+        ):
+            raise ImportError(f"不允许沿链接导入附属模块: {package}")
         file_path, is_pkg = self._module_location(stem)
+        if file_path.is_symlink() or file_path.is_junction():
+            raise ImportError(f"不允许沿链接导入模块入口: {file_path}")
+        if is_pkg and stem.lower() in self.stem_to_name:
+            self._clear_package_bytecode(package)
 
         # 确保父包 data.plugins.<plugin>.modules 可导入（namespace package 或含 __init__.py）
         parent_pkg = f"{self.package_root}.modules"
