@@ -86,7 +86,7 @@ def _merged_config(ctx: ModuleContext) -> dict[str, Any]:
 def _get_or_init_service(ctx: ModuleContext) -> WowMarketService:
     """惰性获取或初始化模块行情服务（兼容直接调用指令而未经 on_load 的测试场景）。"""
     global _service, _client
-    if _service is not None:
+    if _service is not None and _client is not None and not _client._closed:
         return _service
     cfg = _merged_config(ctx)
     _client = MarketAPIClient(

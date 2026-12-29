@@ -15,7 +15,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from ..sdk import CONTINUE, ModuleContext, command, on_message
+from ...sdk import CONTINUE, ModuleContext, command, on_message
 
 META = {
     "name": "air_reader",

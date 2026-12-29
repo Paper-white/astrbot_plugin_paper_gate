@@ -20,7 +20,7 @@ import httpx
 from astrbot.api.message_components import File as CompFile
 from astrbot.api.message_components import Reply as CompReply
 
-from ..sdk import CONTINUE, STOP, ModuleContext, command, on_message
+from ...sdk import CONTINUE, STOP, ModuleContext, command, on_message
 
 logger = logging.getLogger("paper_gate.csl_log")
 

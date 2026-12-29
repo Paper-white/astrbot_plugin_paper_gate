@@ -10,7 +10,7 @@
    - 拦截被禁插件的 `SessionWaiter` 多轮对话等待器（关闭并清理等待器，同时不阻断消息流向其他允许的插件）。
    - 卸载或重载插件时，`terminate()` 会把所有运行时包装 100% 还原为原始函数引用。
 2. **附属模块统一总控（方案 A）**
-   - `modules/` 下放置你的自研 Python 模块（单文件或含 `__init__.py` 的子包）。它们**不会**出现在 AstrBot 的独立插件列表里，也不会向 `star_handlers_registry` 注册 handler。
+   - `modules/` 下放置你的自研 Python 附属模块子包（`modules/<模块名>/__init__.py`）。它们**不会**出现在 AstrBot 的独立插件列表里，也不会向 `star_handlers_registry` 注册 handler。
    - 由总控统一加载、按分群黑白名单和用户黑名单裁决后分发；支持热加载、卸载、重载、故障隔离与生命周期钩子（`on_load` / `on_unload`）。
 3. **自研 LLM 大脑（方案 C：复用原生 Agent 引擎，自持人设与记忆）**
    - **不使用 AstrBot 原生 persona 与会话历史库**：大脑请求显式携带自研 `system_prompt`、自维护的短期历史 `contexts`，并设置 `conversation=None`（框架因此跳过原生 persona 注入与原生会话库写入）。
@@ -33,7 +33,7 @@
 - `brain_api.py`：供外部自研 Star 插件获取大脑服务的公开入口 `get_brain_service()`。
 - `web_api.py`：REST Web API 处理类 `GateWebAPI`。
 - `views/dashboard/`：WebUI 可视化面板（AstrBot 4.30 `views` 规范：`index.html` + `style.css` + `app.js`）。
-- `modules/`：附属模块目录（`echo_demo.py` 示例、`air_reader.py` 读空气、`csl_log.py` CSL 皮肤日志解析）。
+- `modules/`：附属模块目录（`modules/echo_demo/` 示例、`modules/air_reader/` 读空气、`modules/csl_log/` CSL 皮肤日志解析、`modules/wow_market/` 魔兽世界拍卖行）。
 - `tests/`：自动化测试套件。
 
 ## 三、`/gate` 管理指令（管理员指令均需框架管理员身份）
@@ -178,10 +178,12 @@ Paper Gate 大脑可直接桥接 AstrBot 原生知识库（`context.kb_manager`�
 
 ## 六、附属模块开发指南
 
-在 `modules/` 下新建 `<模块名>.py`（例如 `modules/my_tool.py`），用**相对导入**引入 SDK（不要硬编码插件目录名）：
+本仓库正式附属模块统一采用「一模块一目录」子包结构：在 `modules/` 下新建 `modules/<模块名>/__init__.py`（例如 `modules/my_tool/__init__.py`），不再在 `modules/` 根下直接堆模块 `.py` 文件；需要拆分的客户端、规则、工具等放在同目录的 `.py` 文件中。`modules/__init__.py` 仅作包说明，不写业务代码。
+
+在包入口 `__init__.py` 中用**相对导入** `from ...sdk import ...`（三个点，往上两层回到插件根包；不要硬编码插件目录名）引入 SDK：
 
 ```python
-from ..sdk import CONTINUE, STOP, ModuleContext, command, on_message
+from ...sdk import CONTINUE, STOP, ModuleContext, command, on_message
 
 META = {
     "name": "my_tool",            # 必填：唯一标识（字母/数字/下划线/连字符），黑白名单里用这个名字控制
@@ -213,6 +215,10 @@ async def on_weather(ctx: ModuleContext, event):
     # 被动监听器：默认旁听性质。返回 None / CONTINUE 继续后续处理；返回文本/yield 结果会发送
     return CONTINUE
 ```
+
+模块内部子模块之间用 `from .client import ...` 等同级导入；子模块若需导入 SDK，同样使用 `from ...sdk import ...`。
+
+- **handler 与钩子必须暴露在入口顶层**：指令与监听器 handler 必须定义在或显式导入导出到包入口 `__init__.py` 的顶层命名空间，因为 `ModuleLoader` 通过扫描入口模块 `vars(mod)` 收集带 `_gate_command` / `_gate_listener` 标记的函数（子文件里未被导入的装饰函数不会被收集）；`on_load` / `on_unload` / `get_llm_tools` 同理放在入口顶层。
 
 ### 在附属模块中使用统一大脑与记忆（`ctx.brain`）
 
