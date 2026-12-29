@@ -24,6 +24,16 @@ META = {
     "description": "根据群聊话题与节奏自主判断是否插话，结合统一人设自然接话",
 }
 
+HELP = {
+    "aliases": ["air", "读空气"],
+    "summary": "根据群聊话题和节奏判断是否主动接话。",
+    "usage": {
+        "air_status": "/air_status —— 查看本群插话状态、冷却时间和最近判定原因。",
+        "air_on": "/air_on —— 在群内发送，放行本群读空气模块并开启插话。",
+        "air_off": "/air_off —— 在群内发送，关闭本群读空气模块和插话。",
+    },
+}
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "allowed_groups": [],  # 允许插话的群号列表；默认空 = 只记录不主动插话
     "quiet_seconds": 6.0,  # 群聊静默多少秒后触发一次判定（攒批防抖）

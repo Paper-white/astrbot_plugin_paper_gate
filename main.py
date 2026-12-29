@@ -35,7 +35,7 @@ from .guards import (
     install_guards,
     uninstall_guards,
 )
-from .module_loader import ModuleLoader
+from .module_loader import LoadedModule, ModuleLoader
 from .sdk import CONTINUE, STOP
 from .web_api import GateWebAPI
 
@@ -385,21 +385,36 @@ class PaperGate(Star):
                         await self.save_rules()
 
         # 用户黑名单与模块门禁也要覆盖排队期间规则发生变化的合成事件。
-        blocked = (
-            self.config.get("block_llm_when_blocked", False)
-            and not (event.is_admin() and self.config.get("admin_bypass", True))
-            and self.engine.is_user_blacklisted(event)
-        )
+        blacklisted = not (
+            event.is_admin() and self.config.get("admin_bypass", True)
+        ) and self.engine.is_user_blacklisted(event)
+        blocked = blacklisted and self.config.get("block_llm_when_blocked", False)
         if air is None:
             if blocked:
                 event.should_call_llm(True)
                 event.stop_event()
                 return
-            # 3. 附属模块指令匹配
+            # 3. 总控帮助优先于附属模块和原生 help。ALL 也会令普通群聊 is_wake，
+            #    只有 is_at_or_wake_command 才能区分剥前缀后的显式唤醒。
             parts = text.split()
             if parts:
                 raw_token = parts[0]
-                cmd_token = raw_token.split("@", 1)[0].lower()
+                command, _, bot = raw_token.partition("@")
+                cmd_token = command.lower()
+                if cmd_token.removeprefix("/") in {"help", "帮助"} and (
+                    cmd_token.startswith("/")
+                    or bot
+                    or getattr(event, "is_at_or_wake_command", False)
+                ):
+                    if blacklisted or self.engine.is_implicit_silent(event):
+                        event.should_call_llm(True)
+                        event.stop_event()
+                        return
+                    yield event.plain_result(self._module_help(event, parts[1:]))
+                    event.stop_event()
+                    event.should_call_llm(True)
+                    return
+
                 hit = self.loader.find_command(cmd_token)
                 if hit is not None:
                     consumed = False
@@ -664,7 +679,7 @@ class PaperGate(Star):
         if not text:
             return False
         first = text.split(None, 1)[0].split("@", 1)[0].lower()
-        return first == "gate"
+        return first in {"gate", "/gate"}
 
     @staticmethod
     def _is_mute_keyword(text: str) -> bool:
@@ -741,17 +756,68 @@ class PaperGate(Star):
             pass
         return urls
 
-    async def _dispatch_module_command(
-        self, event: Any, mod: Any, cmd: dict[str, Any], args: list[str]
-    ) -> AsyncGenerator[Any, None]:
-        """执行附属模块指令并按门禁/权限/返回值约定发送与终止。"""
-        mod_allowed = self.engine.is_plugin_allowed(
+    def _module_allowed(self, event: AstrMessageEvent, mod: LoadedModule) -> bool:
+        """帮助、指令和监听器共用同一套会话门禁。"""
+        return self.engine.is_plugin_allowed(
             event,
             mod.name,
             admin_bypass=self.config.get("admin_bypass", True),
             protect_builtin_commands=self.config.get("protect_builtin_commands", True),
         )
-        if not mod_allowed:
+
+    def _module_help(self, event: AstrMessageEvent, args: list[str]) -> str:
+        """只读取当前可见模块的帮助，不执行模块指令。"""
+        if len(args) > 1:
+            return "用法：/help 查看列表，/help <模块名> 查看单个模块的帮助。"
+        if not args:
+            lines = []
+            for name in sorted(self.loader.modules):
+                mod = self.loader.modules[name]
+                if not self._module_allowed(event, mod):
+                    continue
+                summary = " ".join(mod.help_summary.split())
+                if len(summary) > 36:
+                    summary = summary[:35] + "…"
+                lines.append(
+                    f"/help {self.loader.help_key(mod)}  {mod.display_name}：{summary}"
+                )
+            return (
+                "当前可用模块：\n" + "\n".join(lines)
+                if lines
+                else "当前会话暂无可用模块。"
+            )
+
+        mod = self.loader.find_help_module(args[0])
+        if mod is None or not self._module_allowed(event, mod):
+            return "当前会话未找到可用的模块，请用 /help 查看列表。"
+        lines = [mod.display_name, mod.help_summary]
+        for cmd in mod.commands:
+            if cmd["admin_only"] and not event.is_admin():
+                continue
+            name = cmd["name"]
+            hit = self.loader.find_command(name)
+            if not hit or hit[0] is not mod or hit[1] is not cmd:
+                continue
+            usage = mod.help_usage[name]
+            try:
+                text = usage() if callable(usage) else usage
+                if not isinstance(text, str) or not text.strip():
+                    raise ValueError("帮助用法必须为非空字符串")
+                lines.append(text.strip())
+            except Exception:
+                self.logger.exception(
+                    "附属模块 %s 指令 %s 帮助生成失败", mod.name, name
+                )
+                lines.append(f"/{name}  {cmd['desc']}".rstrip())
+        if len(lines) == 2:
+            lines.append("当前没有可用指令。")
+        return "\n".join(lines)
+
+    async def _dispatch_module_command(
+        self, event: Any, mod: Any, cmd: dict[str, Any], args: list[str]
+    ) -> AsyncGenerator[Any, None]:
+        """执行附属模块指令并按门禁/权限/返回值约定发送与终止。"""
+        if not self._module_allowed(event, mod):
             return
 
         if cmd.get("admin_only") and not event.is_admin():
@@ -801,19 +867,12 @@ class PaperGate(Star):
 
     async def _dispatch_listeners(self, event: Any) -> AsyncGenerator[Any, None]:
         """按优先级运行当前作用域启用的被动监听器（默认旁听不阻断）。"""
-        admin_bypass = self.config.get("admin_bypass", True)
-        protect_builtin = self.config.get("protect_builtin_commands", True)
         module_error_reply = bool(self.config.get("module_error_reply", False))
 
         # 汇总所有启用的监听器并按 priority 降序排列
         candidates: list[tuple[int, Any, dict[str, Any]]] = []
         for mod_name, mod in self.loader.modules.items():
-            if not self.engine.is_plugin_allowed(
-                event,
-                mod.name,
-                admin_bypass=admin_bypass,
-                protect_builtin_commands=protect_builtin,
-            ):
+            if not self._module_allowed(event, mod):
                 continue
             for lis in mod.listeners:
                 candidates.append((lis["priority"], mod, lis))

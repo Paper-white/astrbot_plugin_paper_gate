@@ -14,6 +14,15 @@ META = {
 }
 
 
+HELP = {
+    "aliases": ["echo", "回声"],
+    "summary": "回显消息，测试门禁和指令转发。",
+    "usage": {
+        "gate_echo": "/gate_echo 文本（或 /回声测试）—— 例如发送 /gate_echo 你好，收到 [gate_echo] 你好。",
+    },
+}
+
+
 @command("gate_echo", alias={"回声测试"}, desc="回复收到的事件文本")
 async def echo_cmd(ctx, event, args: list[str]):
     text = " ".join(args) if args else event.message_str

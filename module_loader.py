@@ -12,6 +12,7 @@ import logging
 import re
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,67 @@ class LoadedModule:
     commands: list[dict[str, Any]] = field(default_factory=list)
     listeners: list[dict[str, Any]] = field(default_factory=list)
     loaded_at: float = field(default_factory=time.time)
+    help_aliases: tuple[str, ...] = ()
+    help_summary: str = ""
+    help_usage: dict[str, str | Callable[[], str]] = field(default_factory=dict)
+
+    def register_help(self, declaration: object) -> None:
+        """校验入口 HELP，在候选实例上保存独立副本，不执行动态用法函数。
+
+        Raises:
+            ValueError: 声明不合法或未完整覆盖本模块的标准指令。
+        """
+        prefix = f"模块 {self.name} ({self.stem}) 的 HELP"
+        expected = {cmd["name"] for cmd in self.commands}
+        required = ", ".join(sorted(expected)) or "无指令，请提供 {}"
+        if not isinstance(declaration, dict):
+            raise ValueError(f"{prefix} 缺失或不是字典，usage 需覆盖: {required}")
+        summary = declaration.get("summary")
+        if not isinstance(summary, str) or not summary.strip():
+            raise ValueError(f"{prefix}.summary 必须是非空字符串")
+        aliases = declaration.get("aliases", ())
+        if not isinstance(aliases, (list, tuple)):
+            raise ValueError(f"{prefix}.aliases 必须是列表或元组")
+        normalized: list[str] = []
+        for alias in aliases:
+            if not isinstance(alias, str) or not re.fullmatch(r"[\w-]+", alias.strip()):
+                raise ValueError(f"{prefix}.aliases 含非法别名: {alias!r}")
+            normalized.append(alias.strip().lower())
+
+        usage = declaration.get("usage")
+        if not isinstance(usage, dict):
+            raise ValueError(f"{prefix}.usage 必须是字典，需覆盖: {required}")
+        entries: dict[str, str | Callable[[], str]] = {}
+        for key, value in usage.items():
+            name = key.strip().lower() if isinstance(key, str) else ""
+            if name not in expected:
+                raise ValueError(
+                    f"{prefix}.usage 含未知指令 {key!r}，需覆盖: {required}"
+                )
+            if name in entries:
+                raise ValueError(f"{prefix}.usage 重复声明指令 {name}")
+            if isinstance(value, str) and value.strip():
+                entries[name] = value.strip()
+                continue
+            error = f"{prefix}.usage[{name!r}] 必须是非空文本或无参同步函数"
+            if not callable(value) or any(
+                inspect.iscoroutinefunction(fn)
+                or inspect.isasyncgenfunction(fn)
+                or inspect.isgeneratorfunction(fn)
+                for fn in (value, value.__call__)
+            ):
+                raise ValueError(error)
+            try:
+                inspect.signature(value).bind()
+            except (TypeError, ValueError) as exc:
+                raise ValueError(error) from exc
+            entries[name] = value
+        missing = expected - entries.keys()
+        if missing:
+            raise ValueError(f"{prefix}.usage 缺少指令: {', '.join(sorted(missing))}")
+        self.help_aliases = tuple(dict.fromkeys(normalized))
+        self.help_summary = summary.strip()
+        self.help_usage = entries
 
 
 class ModuleLoader:
@@ -85,6 +147,7 @@ class ModuleLoader:
         self.failed_modules: dict[str, str] = {}
         # 指令名/别名（小写） -> (所属模块标准名, 指令字典)
         self.command_index: dict[str, tuple[str, dict[str, Any]]] = {}
+        self._help_aliases: dict[str, list[str]] = {}
 
     def _build_context(self, module_name: str) -> ModuleContext:
         data_dir = (self.data_base_dir / module_name).resolve()
@@ -233,7 +296,7 @@ class ModuleLoader:
         """候选模块通过校验和初始化后才替换同一 stem 的旧实例。
 
         Raises:
-            ValueError: 模块不存在、META 缺失或非法。
+            ValueError: 模块不存在、META 或 HELP 缺失或非法。
             Exception: 模块执行导入错误或 on_load 钩子失败（同时记入 failed_modules）。
         """
         stem = self._find_stem_for_identifier(name_or_stem)
@@ -315,6 +378,7 @@ class ModuleLoader:
                 commands=commands,
                 listeners=listeners,
             )
+            loaded.register_help(getattr(mod, "HELP", None))
             ctx = self._build_context(std_name)
             await self._run_hook(mod, "on_load", ctx)
         except BaseException as exc:
@@ -334,7 +398,7 @@ class ModuleLoader:
         self.modules[std_name] = loaded
         self.stem_to_name[stem.lower()] = std_name
         self.failed_modules.pop(stem, None)
-        self._rebuild_command_index()
+        self._rebuild_indexes()
         if previous is not None:
             # 同名 sys.modules 与索引现在属于新实例，仅释放旧实例的资源。
             await self._run_unload(previous)
@@ -368,7 +432,7 @@ class ModuleLoader:
         if self.modules.get(loaded.name) is loaded:
             self.modules.pop(loaded.name)
             self.stem_to_name.pop(loaded.stem.lower(), None)
-            self._rebuild_command_index()
+            self._rebuild_indexes()
         self.logger.info("附属模块已卸载: %s", loaded.name)
         return True
 
@@ -412,11 +476,27 @@ class ModuleLoader:
             await self.unload_module(name)
         self.command_index.clear()
 
-    def _rebuild_command_index(self) -> None:
-        """按模块标准名字典序构建指令/别名索引；同名冲突只保留第一个生效。"""
+    def _rebuild_indexes(self) -> None:
+        """按标准名字典序分别构建指令和帮助索引，帮助别名不参与分发或门禁。"""
         index: dict[str, tuple[str, dict[str, Any]]] = {}
+        aliases: dict[str, list[str]] = {}
         for mod_name in sorted(self.modules.keys()):
             mod = self.modules[mod_name]
+            for alias in mod.help_aliases:
+                owners = aliases.setdefault(alias, [])
+                owners.append(mod_name)
+                winner = (
+                    alias
+                    if alias in self.modules
+                    else self.stem_to_name.get(alias, owners[0])
+                )
+                if winner != mod_name:
+                    self.logger.warning(
+                        "附属模块帮助别名冲突: %s 声明的 '%s' 优先指向 %s",
+                        mod_name,
+                        alias,
+                        winner,
+                    )
             for cmd in mod.commands:
                 tokens = [cmd["name"], *sorted(cmd["alias"])]
                 for token in tokens:
@@ -435,6 +515,27 @@ class ModuleLoader:
                         continue
                     index[t] = (mod_name, cmd)
         self.command_index = index
+        self._help_aliases = aliases
+
+    def find_help_module(self, token: str) -> LoadedModule | None:
+        """仅在帮助菜单中依次按标准名、stem、帮助别名查找已加载模块。"""
+        key = token.strip().lower()
+        if key in self.modules:
+            return self.modules[key]
+        if key in self.stem_to_name:
+            return self.modules[self.stem_to_name[key]]
+        owners = self._help_aliases.get(key)
+        return self.modules[owners[0]] if owners else None
+
+    def help_key(self, mod: LoadedModule) -> str:
+        """返回菜单中首个无歧义且能定位此实例的别名，兜底使用标准名。"""
+        for alias in mod.help_aliases:
+            if (
+                self._help_aliases.get(alias) == [mod.name]
+                and self.find_help_module(alias) is mod
+            ):
+                return alias
+        return mod.name
 
     def resolve_module_target(self, raw_name: str) -> str:
         """把文件名 stem 或 META 名映射为标准 META 名（小写）。

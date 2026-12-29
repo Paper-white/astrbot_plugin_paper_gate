@@ -31,6 +31,14 @@ META = {
     "description": "解析 CustomSkinLoader 皮肤加载日志（版本/时间/玩家/皮肤与披风来源/兼容性提示）",
 }
 
+HELP = {
+    "aliases": ["csl", "皮肤日志"],
+    "summary": "解析 CustomSkinLoader 日志，查看皮肤和披风来源及兼容性提示。",
+    "usage": {
+        "csl": "/csl（或 /皮肤日志）—— 随指令附上日志文件，或回复含 CustomSkinLoader.log 的消息发送 /csl。",
+    },
+}
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "filename_pattern": r"CustomSkinLoader.*\.log$",
     "max_size_mb": 2,

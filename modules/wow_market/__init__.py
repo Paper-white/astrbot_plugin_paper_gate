@@ -191,18 +191,36 @@ def _parse_profit_args(args: list[str]) -> tuple[str, int, str | None]:
     return name, batch or 1, market
 
 
-_AH_HELP_TEXT = (
-    "【魔兽世界拍卖行助手】默认市场：{label}（{market}）\n"
-    "• /ah 物品名 [批次] —— 一次查【现价 + 自己做利润】（最推荐）\n"
-    "• /ah price 物品名 [市场] —— 只查现价/涨跌与跨市场参考\n"
-    "• /ah profit 名称 [批次] [市场]（或 /ah_profit）—— 详细配方材料与净利精算\n"
-    "• /ah now 物品名 [批次] [市场]（或 /ah_now / /ahq）—— 同默认综合查询\n"
-    "• /ah mprice 物品1,物品2 [市场]（或 /ah_cmp 物品1,物品2）—— 多物品并行比价（最多8个）\n"
-    "• /ah trend 物品名 [市场] —— 近 7 天价格走势\n"
-    "• /ah deals [市场] ｜ /ah markets —— 捡漏参考 / 12 个市场新鲜度\n"
-    "市场可填别名（部落、普通联盟、RP中立、RP-PvP·联盟等）或 marketKey，也可写 市场=部落。\n"
-    "也可以直接 @ 机器人自然语言提问。数据来源：千岛拍卖行（快照约 10~20 分钟更新）。"
-)
+def _ah_usage() -> str:
+    key = (
+        _service.default_market
+        if _service is not None
+        else DEFAULT_CONFIG["default_market"]
+    )
+    label = MARKET_DISPLAY_NAMES[key].replace(" ", "")
+    return (
+        f"【魔兽世界拍卖行助手】默认市场：{label}（{key}）\n"
+        "• /ah 物品名 [批次] [市场] —— 查现价和制作利润，例如 /ah 珍珠披风 2 部落\n"
+        "• /ah trend 物品名 [市场] —— 近 7 天价格走势\n"
+        "• /ah deals [市场] ｜ /ah markets —— 捡漏参考 / 12 个市场新鲜度\n"
+        "• /ah help —— 查看帮助；/ah 也可写作 /物价 或 /wowah。\n"
+        "市场可填别名（部落、普通联盟、RP中立、RP-PvP·联盟等）或 marketKey，也可写 市场=部落。\n"
+        "也可以直接 @ 机器人自然语言提问。数据来源：千岛拍卖行（快照约 10~20 分钟更新）。"
+    )
+
+
+_AH_SHORTCUTS = {
+    "ah_price": "• /ah price 物品名 [市场] —— 查现价、涨跌与跨市场参考，例如 /ah_price 黑莲花 联盟（或 /查物价）",
+    "ah_profit": "• /ah profit 名称 [批次] [市场] —— 查配方材料与净利，例如 /ah_profit 珍珠披风 2（或 /配方利润）",
+    "ah_now": "• /ah now 物品名 [批次] [市场] —— 同默认综合查询，例如 /ah_now 珍珠披风（或 /ahq、/物价利润）",
+    "ah_cmp": "• /ah mprice 物品1,物品2 [市场] —— 多物品并行比价（最多8个），例如 /ah_cmp 黑莲花,珍珠披风（或 /比价）",
+}
+
+HELP = {
+    "aliases": ["wow", "拍卖行", "交易行"],
+    "summary": "查询魔兽世界拍卖行物价、走势、跨市场比价和制作利润。",
+    "usage": {"ah": _ah_usage, **_AH_SHORTCUTS},
+}
 
 
 @command(
@@ -215,16 +233,12 @@ async def ah_command(ctx: ModuleContext, event: Any, args: list[str]):
     raw_args = [str(a) for a in (args or [])]
     sub = raw_args[0].strip().lower() if raw_args else "help"
     rest = raw_args[1:]
+    if sub in ("help", "帮助", "-h"):
+        yield event.plain_result("\n".join([_ah_usage(), *_AH_SHORTCUTS.values()]))
+        return
     try:
         service = _get_or_init_service(ctx)
-        if sub in ("help", "帮助", "-h"):
-            key = service.default_market
-            yield event.plain_result(
-                _AH_HELP_TEXT.format(
-                    label=MARKET_DISPLAY_NAMES[key].replace(" ", ""), market=key
-                )
-            )
-        elif sub == "markets":
+        if sub == "markets":
             data = await service.list_markets()
             yield event.plain_result(render_markets_text(data))
         elif sub in ("price", "p", "查价"):
