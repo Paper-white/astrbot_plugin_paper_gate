@@ -17,6 +17,8 @@ _TOOL_RULES = (
     "2. 配方净利必须使用返回的 netPerUnit（已扣拍卖行费用），严禁用成品价减材料成本重算。"
     "3. 回答必须说明市场名称、数据来源为千岛拍卖行，并参考 freshness 说明数据为几分钟前快照。"
     "4. 若 warnings 非空或返回 ok=false，必须如实告知用户风险或失败原因，禁止编造价格。"
+    "5. 同一个物品一旦查到 ok=true 的结果，严禁换近义词/改写名字重复调用工具（例如查恶魔布后不要再去查恶魔布料、魔布）；"
+    "多个物品问价优先用一次 wow_ah_compare 批量查询，拿到结果后直接整理回答，不要无意义地追加单物品查询。"
 )
 
 
@@ -53,15 +55,47 @@ class _WowMarketTool(FunctionTool):
 
 
 def build_market_tools(service: WowMarketService) -> list[FunctionTool]:
-    """构建拍卖行 4 个高层工具列表（每次调用返回新实例）。"""
+    """构建拍卖行 6 个高层工具列表（每次调用返回新实例）。"""
     mk_prop = {
         "type": "string",
         "description": (
-            f"市场标识（marketKey 如 {service.default_market}，或中文别名如 联盟/部落/普通联盟）；"
-            f"用户未指定时可省略，默认使用 {service.default_market}"
+            "市场标识（marketKey 如 pvp-alliance，或中文别名如 联盟/部落/普通联盟）；"
+            "用户未指定时可省略，默认 PvP·联盟（pvp-alliance）"
         ),
         "default": "",
     }
+
+    async def _compare_callback(
+        item_names: list[str], market_key: str = ""
+    ) -> dict[str, Any]:
+        raw = await service.get_multi_price(item_names, market_key or None)
+        keep_keys = (
+            "ok",
+            "nameCn",
+            "lowestPriceText",
+            "onsaleCount",
+            "change24hText",
+            "warnings",
+        )
+        results: list[dict[str, Any]] = []
+        for item in raw.get("results") or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("ok"):
+                results.append({k: item[k] for k in keep_keys if k in item})
+            else:
+                err_item: dict[str, Any] = {"ok": False}
+                if "nameCn" in item:
+                    err_item["nameCn"] = item["nameCn"]
+                if "error" in item:
+                    err_item["error"] = item["error"]
+                results.append(err_item)
+        return {
+            "ok": raw.get("ok", False),
+            "marketLabel": raw.get("marketLabel"),
+            "results": results,
+            "dataSource": raw.get("dataSource"),
+        }
 
     tools: list[FunctionTool] = [
         _WowMarketTool(
@@ -169,6 +203,55 @@ def build_market_tools(service: WowMarketService) -> list[FunctionTool]:
             callback=lambda kind="deals", market_key="", limit=5: (
                 service.get_opportunities(kind, market_key or None, limit)
             ),
+        ),
+        _WowMarketTool(
+            name="wow_ah_overview",
+            description=(
+                "一次并行查询某物品当前价格和制作利润/材料成本，适合回答『多少钱+自己做赚不赚』这类组合问题。"
+                "例如用户问「珍珠披风现在多少钱，自己做赚不赚」「某物品价格和批量制作利润」时优先调用，无需分两次查价和算利润。"
+                + _TOOL_RULES
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "item_name": {
+                        "type": "string",
+                        "description": "物品或配方中文名称，如 珍珠披风、黑莲花",
+                    },
+                    "market_key": mk_prop,
+                    "batch_count": {
+                        "type": "integer",
+                        "description": "制作批次数（1 表示做 1 次），范围 1~100，默认 1",
+                        "default": 1,
+                    },
+                },
+                "required": ["item_name"],
+            },
+            callback=lambda item_name, market_key="", batch_count=1: (
+                service.get_overview(item_name, market_key or None, batch_count)
+            ),
+            timeout=40.0,
+        ),
+        _WowMarketTool(
+            name="wow_ah_compare",
+            description=(
+                "并行批量查询多个物品在同一市场的当前价格对比。适合一次对比 2~8 个物品的价格、在售量与 24h 涨跌。"
+                + _TOOL_RULES
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "item_names": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "物品中文名列表，最多 8 个，如 ['黑莲花', '月布', '珍珠披风']",
+                    },
+                    "market_key": mk_prop,
+                },
+                "required": ["item_names"],
+            },
+            callback=_compare_callback,
+            timeout=40.0,
         ),
     ]
     return tools

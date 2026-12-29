@@ -146,14 +146,17 @@
 
 ### 魔兽世界拍卖行模块 `wow_market`
 
-基于千岛拍卖行公开行情 API（`https://qiandao.com/wow-auction-web/v1`，使用数据声明出处：千岛拍卖行）的附属子包模块，提供确定性查价指令和统一大脑的 LLM 工具问答。
+基于千岛拍卖行公开行情 API（`https://qiandao.com/wow-auction-web/v1`，使用数据声明出处：千岛拍卖行）的附属子包模块，提供确定性查价指令和统一大脑的 LLM 工具问答。**默认查询市场为 PvP·联盟（`pvp-alliance`）**，内部可并行的上游查询均并发执行（受客户端节流与缓存保护）。
 
 - **门禁放行**：需先在目标作用域放行 `wow_market`（如 WebUI 面板打开模块开关，或 `/gate allow wow_market [群号]`）。自然语言由大脑自动查价还需该作用域放行并开启 `brain`（以及模型支持工具调用）。
-- **确定性指令**（输出不消耗 LLM token，数据带快照年龄与出处）：
-  - `/ah` 或别名 `/物价`：`/ah price <物品名> [市场]` 查现价与跨市场对比、`/ah profit <物品或配方名> [批次] [市场]` 算材料清单与净利、`/ah trend <物品名> [市场]` 查 7 天走势、`/ah deals [市场]` 看捡漏参考、`/ah markets` 看 12 个市场新鲜度；省略子命令直接 `/ah 黑莲花` 等同于查价。
-  - 快捷指令：`/ah_price`（别名 `/查物价`）、`/ah_profit`（别名 `/配方利润`）。
-  - 市场支持 `marketKey`（如 `pvp-alliance`）或别名（`联盟`/`部落`/`中立` 默认对应 PvP 市场，`普通联盟`/`普通部落` 对应普通服）。
-- **LLM 工具（4 个）**：`wow_ah_price`（价格与比价）、`wow_ah_craft_calc`（配方精算与材料树展开）、`wow_ah_history`（走势统计）、`wow_ah_opportunities`（捡漏/过滤异常后的涨幅榜/制造利润）。工具直接给模型预格式化的金银文本并要求引用接口 `netPerUnit`（含拍卖行扣税，禁止用售价减材料成本重算），对 `priceGuard=capped` 或暴涨暴跌给出风险提示。
+- **确定性指令**（不消耗 LLM token，输出带快照年龄与出处）：
+  - `/ah 物品名 [批次]`（或 `/ah now` / `/ah_now` / `/ahq`）：**一次并行查出「现价 + 自己做利润/材料成本」**，日常直接问这个最方便。
+  - `/ah price <物品名> [市场]`（快捷 `/ah_price`）：只查现价、24h 涨跌与跨市场参考。
+  - `/ah profit <名称> [批次] [市场]`（快捷 `/ah_profit`，别名 `/配方利润`）：详细材料树、底层材料汇总与净利精算。
+  - `/ah mprice <物品1,物品2> [市场]`（快捷 `/ah_cmp 物品1,物品2`）：多物品并行批量比价（最多 8 个，支持逗号/顿号分隔）。
+  - `/ah trend`（7 天走势）、`/ah deals`（捡漏参考）、`/ah markets`（12 个市场新鲜度）。
+  - 市场支持 `marketKey` 或别名（`联盟`/`部落`/`中立` 对应 PvP 市场，`普通联盟`/`普通部落` 对应普通服）；不填一律默认 PvP·联盟。
+- **LLM 工具（6 个）**：`wow_ah_overview`（价格+利润并行综合查询）、`wow_ah_compare`（多物品并行比价）、`wow_ah_price`（价格与跨市场比价）、`wow_ah_craft_calc`（配方精算与材料树展开）、`wow_ah_history`（走势统计）、`wow_ah_opportunities`（捡漏/过滤异常后的涨幅榜/制造利润）。工具直接给模型预格式化的金银文本并要求引用接口 `netPerUnit`（含拍卖行扣税，禁止用售价减材料成本重算），对 `priceGuard=capped` 或暴涨暴跌给出风险提示。
 - **节流与缓存**：上游行情快照约 10~20 分钟一轮全扫，模块内置 5~10 分钟分级内存缓存、单飞并发去重、最大并发 2 与最小请求间隔 0.8s；默认直连不走环境代理（可在配置 `trust_env_proxy` 修改）。
 - **配置**：`data/plugin_data/paper_gate/modules/wow_market/module_config.json`（修改后执行 `/gate reload wow_market` 生效）：`default_market`（默认 `pvp-alliance`）、`timeout`（15.0 秒）、`min_interval_sec`（0.8）、`max_concurrency`（2）、`default_cache_ttl_sec`（300）、`trust_env_proxy`（`false`）。
 - **静默群提示**：群聊默认开启隐式静默，隐式静默群会在管道最前端拦截除 `/gate` 外的消息；需先通过 WebUI 面板或管理员执行 `/gate allow wow_market <群号>` 给该群建桶放行后，`/ah` 与大脑工具才会生效。

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import Any
@@ -201,12 +202,38 @@ class WowMarketService:
                     "candidates": item_cands[:6],
                 }
 
+        if not prefer_recipe:
+            # 上游有时只在 recipes[] 里返回精确同名（如「月布」的成品月布 createdItemId=14342），
+            # 而 items[] 全是「月布护腿」等模糊匹配。此时优先采用精确同名配方的产出物 ID。
+            exact_recipe_items = [
+                r
+                for r in recipes
+                if str(r.get("nameCn") or "").strip() == query.strip()
+                and r.get("createdItemId")
+            ]
+            if exact_recipe_items:
+                first_r = exact_recipe_items[0]
+                return {
+                    "ok": True,
+                    "kind": "item",
+                    "itemId": parse_int(first_r.get("createdItemId")),
+                    "nameCn": str(first_r.get("nameCn") or query.strip()),
+                    "exactNameMatch": True,
+                }
+
         if item_cands and not prefer_recipe:
+            # 优先返回与关键词完全同名的物品（上游搜索排序常把「恶魔布袍」等排在「恶魔布」前）
+            exact_item = next(
+                (i for i in item_cands if i.get("nameCn") == query.strip()),
+                item_cands[0],
+            )
+            is_exact = str(exact_item.get("nameCn")) == query.strip()
             return {
                 "ok": True,
                 "kind": "item",
-                "itemId": item_cands[0]["itemId"],
-                "nameCn": item_cands[0]["nameCn"],
+                "itemId": exact_item["itemId"],
+                "nameCn": exact_item["nameCn"],
+                "exactNameMatch": is_exact,
             }
 
         # prefer_recipe 但没搜到配方时，若搜到了同名物品则通过 relations 反查制作配方
@@ -314,18 +341,40 @@ class WowMarketService:
                 if tmk != mk and tmk not in targets:
                     targets.append(tmk)
 
+        # 不在跨市场矩阵里的目标市场并发拉取详情，避免串行等待拉长响应时间
+        missing_targets = [
+            tmk for tmk in targets if matrix.get(tmk) is None and tmk != mk
+        ]
+
+        async def _fetch_market_row(tmk: str) -> dict[str, Any]:
+            try:
+                tdet = await self.client.get(f"/items/{iid}", params={"m": tmk})
+            except MarketAPIError:
+                return {}
+            tem = tdet.get("exactMetrics") or {}
+            return {
+                "lowestPrice": tem.get("lowestPrice"),
+                "onsaleCount": tem.get("onsaleCount"),
+            }
+
+        fetched_rows = (
+            dict(
+                zip(
+                    missing_targets,
+                    await asyncio.gather(
+                        *(_fetch_market_row(tmk) for tmk in missing_targets)
+                    ),
+                    strict=True,
+                )
+            )
+            if missing_targets
+            else {}
+        )
+
         for tmk in targets:
             row = matrix.get(tmk)
             if row is None and tmk != mk:
-                try:
-                    tdet = await self.client.get(f"/items/{iid}", params={"m": tmk})
-                    tem = tdet.get("exactMetrics") or {}
-                    row = {
-                        "lowestPrice": tem.get("lowestPrice"),
-                        "onsaleCount": tem.get("onsaleCount"),
-                    }
-                except MarketAPIError:
-                    row = {}
+                row = fetched_rows.get(tmk, {})
             row = row or {}
             t_low = row.get("lowestPrice")
             diff = (
@@ -368,10 +417,17 @@ class WowMarketService:
             other_markets_brief = other_markets_brief[:6]
 
         warnings = build_price_warnings(em)
+        is_exact = resolved.get("exactNameMatch", name_cn == str(item_name).strip())
+        if not is_exact:
+            warnings.append(
+                f"关键词「{item_name}」未找到完全同名物品，当前展示的是最接近的匹配「{name_cn}」（若非你要的物品请用精确全名查询）"
+            )
         return {
             "ok": True,
             "itemId": iid,
             "nameCn": name_cn,
+            "queryKeyword": str(item_name),
+            "isExactNameMatch": is_exact,
             "marketKey": mk,
             "marketLabel": self._market_label(mk),
             "lowestPriceCopper": lowest,
@@ -512,6 +568,119 @@ class WowMarketService:
             "dataSource": DATA_SOURCE_LABEL,
         }
 
+    async def get_overview(
+        self,
+        item_name: str,
+        market_key: str | None = None,
+        batch_count: int = 1,
+    ) -> dict[str, Any]:
+        """并发聚合物品当前报价与制作利润，一次回答「多少钱 + 自己做赚不赚」。
+
+        Args:
+            item_name: 物品或配方名称。
+            market_key: 市场标识或别名，缺省用默认市场。
+            batch_count: 制作批次数量。
+
+        Returns:
+            聚合后的行情与制作精算字典；两者均失败时返回价格查询的失败结果。
+        """
+        try:
+            mk = self._normalize_market(market_key)
+        except ValueError:
+            mk = str(market_key or self.default_market)
+        price_result, craft_result = await asyncio.gather(
+            self.get_price(item_name, market_key),
+            self.get_craft_calc(item_name, market_key, batch_count),
+        )
+        if not price_result.get("ok") and not craft_result.get("ok"):
+            price_result["marketKey"] = mk
+            return price_result
+
+        price_ok = bool(price_result.get("ok"))
+        craft_ok = bool(craft_result.get("ok"))
+        craft: dict[str, Any] | None = craft_result if craft_ok else None
+        craft_note = ""
+        if not craft_ok:
+            if craft_result.get("ambiguous"):
+                craft_note = (
+                    "找到多个候选配方，无法确定唯一配方计算利润，不影响上方价格展示："
+                    + (craft_result.get("message") or "请补充更准确的配方名称")
+                )
+            else:
+                craft_note = (
+                    craft_result.get("error")
+                    or craft_result.get("message")
+                    or "该物品未找到可制作的配方或不可直接制作"
+                )
+
+        price_part = price_result if price_ok else None
+        warnings: list[str] = []
+        for src in (price_part, craft):
+            for w in (src or {}).get("warnings") or []:
+                if w and w not in warnings:
+                    warnings.append(w)
+
+        fresh = (price_part or {}).get("freshness") or (craft or {}).get("freshness")
+        return {
+            "ok": True,
+            "nameCn": (price_part or {}).get("nameCn")
+            or (craft or {}).get("nameCn")
+            or str(item_name),
+            "itemId": (price_part or {}).get("itemId"),
+            "recipeId": (craft or {}).get("recipeId"),
+            "marketKey": mk,
+            "marketLabel": self._market_label(mk),
+            "price": price_part,
+            "craft": craft,
+            "craftNote": craft_note,
+            "warnings": warnings,
+            "freshness": fresh,
+            "dataSource": DATA_SOURCE_LABEL,
+        }
+
+    async def get_multi_price(
+        self, item_names: list[str], market_key: str | None = None
+    ) -> dict[str, Any]:
+        """并发批量查询多个物品的当前价格。
+
+        Args:
+            item_names: 物品名称列表（自动去空白、去重并截断到最多 8 个）。
+            market_key: 市场标识或别名，缺省用默认市场。
+
+        Returns:
+            批量查价结果字典，单项失败原样保留在 results 中。
+        """
+        try:
+            mk = self._normalize_market(market_key)
+        except ValueError as exc:
+            return {"ok": False, "errorType": "bad_market", "error": str(exc)}
+
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in item_names or []:
+            name = str(raw or "").strip()
+            if name and name not in seen:
+                seen.add(name)
+                cleaned.append(name)
+        if not cleaned:
+            return {
+                "ok": False,
+                "error": "请至少提供一个物品名称",
+                "errorType": "bad_request",
+            }
+
+        truncated = len(cleaned) > 8
+        names = cleaned[:8]
+        results = await asyncio.gather(*(self.get_price(n, market_key) for n in names))
+        return {
+            "ok": True,
+            "marketKey": mk,
+            "marketLabel": self._market_label(mk),
+            "results": list(results),
+            "truncated": truncated,
+            "dataSource": DATA_SOURCE_LABEL,
+        }
+
     async def get_history(
         self,
         item_name: str,
@@ -549,10 +718,19 @@ class WowMarketService:
             }
 
         summary = summarize_series_points(sdata.get("points") or [])
+        name_cn = str(resolved.get("nameCn") or "")
+        is_exact = resolved.get("exactNameMatch", name_cn == str(item_name).strip())
         return {
             "ok": True,
             "itemId": iid,
-            "nameCn": resolved.get("nameCn"),
+            "nameCn": name_cn,
+            "queryKeyword": str(item_name),
+            "isExactNameMatch": is_exact,
+            "matchNote": (
+                ""
+                if is_exact
+                else f"注意：未找到完全同名「{item_name}」，当前走势对应的是物品「{name_cn}」"
+            ),
             "marketKey": mk,
             "marketLabel": self._market_label(mk),
             "range": rk,
@@ -829,6 +1007,77 @@ def render_markets_text(d: dict[str, Any]) -> str:
         )
     lines.append("用法示例：/ah price 黑莲花 联盟  ｜  /ah profit 珍珠披风 1 联盟")
     lines.append(f"来源：{DATA_SOURCE_LABEL}")
+    return "\n".join(lines)
+
+
+def render_overview_text(d: dict[str, Any]) -> str:
+    """把 get_overview 聚合结果渲染为紧凑的中文行情 + 制作利润文本。"""
+    if not d.get("ok"):
+        return render_price_text(d)
+
+    fresh = d.get("freshness") or {}
+    lines = [f"【{d['nameCn']}】综合行情（{d['marketLabel']}）"]
+    price = d.get("price")
+    if price:
+        onsale = price.get("onsaleCount")
+        lines.append(
+            f"• 当前最低挂价：{price.get('lowestPriceText')}"
+            f"（在售 {onsale if onsale is not None else '未知'} 件）"
+        )
+        lines.append(f"• 24h 涨跌：{price.get('change24hText')}")
+
+    craft = d.get("craft")
+    if craft:
+        lines.append(
+            f"• 制作材料成本：{craft.get('materialCostText')}"
+            f"（做 {craft.get('batchCount')} 次 / 预计产出 {craft.get('expectedUnits')}）"
+        )
+        lines.append(
+            f"• 单件净利：{craft.get('netPerUnitText')}"
+            f"（利润率 {craft.get('profitRateText')}，已扣拍卖行费用）"
+        )
+        lines.append(f"• 结论：{craft.get('conclusion')}")
+        if craft.get("baseMaterials"):
+            base_str = "、".join(
+                f"{b['nameCn']}×{b['quantity']}" for b in craft["baseMaterials"]
+            )
+            lines.append(f"• 底层原材料汇总：{base_str}")
+    else:
+        lines.append(f"• 制作利润：{d.get('craftNote') or '暂无可制作的配方数据'}")
+
+    for w in d.get("warnings") or []:
+        lines.append(f"⚠️ {w}")
+    lines.append(
+        f"⏱ {fresh.get('snapshotAgeText') or '扫描时间未知'}｜来源：{d.get('dataSource') or DATA_SOURCE_LABEL}"
+    )
+    return "\n".join(lines)
+
+
+def render_multi_price_text(d: dict[str, Any]) -> str:
+    """把 get_multi_price 批量查价结果渲染为紧凑列表文本。"""
+    if not d.get("ok"):
+        return f"❌ 批量查价失败：{d.get('error') or '未知错误'}"
+
+    label = d.get("marketLabel") or d.get("marketKey") or ""
+    lines = [f"🏷 批量行情（{label}）"]
+    for r in d.get("results") or []:
+        if r.get("ok"):
+            onsale = r.get("onsaleCount")
+            lines.append(
+                f"• {r.get('nameCn')}：{r.get('lowestPriceText')}"
+                f"（在售 {onsale if onsale is not None else '未知'} 件，"
+                f"24h {r.get('change24hText')}）"
+            )
+        else:
+            reason = r.get("error") or r.get("message") or "查询失败"
+            q = r.get("query")
+            prefix = f"{q}：" if q and str(q) not in str(reason) else ""
+            lines.append(f"• {prefix}{reason}")
+    if d.get("truncated"):
+        lines.append("（物品过多，仅展示前 8 个）")
+    lines.append(
+        f"来源：{d.get('dataSource') or DATA_SOURCE_LABEL}｜提示：以上为几分钟前的拍卖行快照数据，非实时成交价"
+    )
     return "\n".join(lines)
 
 
