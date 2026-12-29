@@ -20,13 +20,21 @@ from typing import Any
 
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
+from astrbot.core.message.components import Json
 from astrbot.core.provider.entities import ProviderRequest
 from astrbot.core.utils.active_event_registry import active_event_registry
 
 from . import brain_api
 from .brain import BrainService
+from .brain.service import BRAIN_ERROR_REPLY
 from .gate_engine import PLUGIN_NAME, GateEngine, normalize_plugin_name
-from .guards import _should_drop_llm_result, install_guards, uninstall_guards
+from .guards import (
+    _capture_brain_error,
+    _should_drop_llm_result,
+    guard_brain_errors,
+    install_guards,
+    uninstall_guards,
+)
 from .module_loader import ModuleLoader
 from .sdk import CONTINUE, STOP
 from .web_api import GateWebAPI
@@ -479,6 +487,31 @@ class PaperGate(Star):
         deadline = loop.time() + timeout
         if not hasattr(self, "_turn_aborts"):
             self._turn_aborts = set()
+        send = event.send
+        consumer = asyncio.current_task()
+
+        def muted() -> bool:
+            return (
+                self._is_muted(umo)
+                or getattr(self, "_last_mute_ts", {}).get(umo, 0.0) >= started
+            )
+
+        async def notify_failure() -> None:
+            if air is not None or muted() or (consumer and consumer.cancelling()):
+                return
+            try:
+                # 使用原始发送入口，超时后的丢弃标记仍须拦住所有迟到结果。
+                message = MessageChain().message(BRAIN_ERROR_REPLY)
+                if event.get_platform_name() == "webchat":
+                    message = MessageChain(
+                        type="chatui_error",
+                        chain=[
+                            Json({"code": "agent_error", "message": BRAIN_ERROR_REPLY})
+                        ],
+                    )
+                await send(message)
+            except Exception as exc:
+                self.logger.warning("大脑故障提示发送失败 (%s)", type(exc).__name__)
 
         def abort() -> None:
             if abort not in self._turn_aborts:
@@ -498,7 +531,21 @@ class PaperGate(Star):
 
         def expire() -> None:
             if abort in self._turn_aborts:
+                # abort 自身也会写入停止标记，必须先区分外部中断和真实超时。
+                notify = (
+                    air is None
+                    and not event.is_stopped()
+                    and not event.get_extra("agent_stop_requested")
+                    and not event.get_extra("agent_user_aborted")
+                    and not event.get_extra("_paper_gate_discard_llm_result")
+                )
                 abort()
+                if notify:
+                    task = loop.create_task(notify_failure())
+                    self._turn_aborts.add(task.cancel)
+                    task.add_done_callback(
+                        lambda done: self._turn_aborts.discard(done.cancel)
+                    )
                 self.logger.warning(
                     "大脑回合超时（%s 秒），丢弃迟到回复 (umo=%s)", timeout, umo
                 )
@@ -506,15 +553,16 @@ class PaperGate(Star):
         timer = loop.call_at(deadline, expire)
         self._turn_aborts.add(abort)
         event.set_extra("_paper_gate_turn_deadline", deadline)
+        event.set_extra("_paper_gate_expire_turn", expire)
         try:
-            yield
+            with guard_brain_errors(event):
+                yield
             # 只有消费方正常恢复生成器才可写历史；事件循环繁忙时可能先恢复再执行计时器。
             if loop.time() >= deadline:
                 expire()
             if (
                 abort not in self._turn_aborts
-                or self._is_muted(umo)
-                or getattr(self, "_last_mute_ts", {}).get(umo, 0.0) >= started
+                or muted()
                 or event.get_extra("agent_stop_requested")
                 or event.get_extra("agent_user_aborted")
                 or (air is not None and air.cancelled)
@@ -526,6 +574,14 @@ class PaperGate(Star):
             if event.get_extra("_paper_gate_discard_llm_result"):
                 # 正常静默不是取消，不给已完成回合设置原生中断信号。
                 self.brain.discard_pending_turn(event)
+            elif event.get_extra("_paper_gate_brain_failed") or _capture_brain_error(
+                event, event.get_result()
+            ):
+                self.logger.warning("大脑原生 Agent 请求失败 (umo=%s)", umo)
+                self.brain.discard_pending_turn(event)
+                if not event.is_stopped():
+                    await notify_failure()
+                self._clear_discarded_llm_result(event)
             else:
                 try:
                     reply = await self.brain.finalize_turn(
@@ -544,6 +600,7 @@ class PaperGate(Star):
         finally:
             abort()
             event.set_extra("_paper_gate_turn_deadline", None)
+            event.set_extra("_paper_gate_expire_turn", None)
             if event.get_extra("_paper_gate_discard_llm_result"):
                 self._clear_discarded_llm_result(event)
             event.should_call_llm(True)

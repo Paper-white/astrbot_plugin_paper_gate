@@ -25,6 +25,7 @@ from .memory import ChatFunc, MemoryStore
 from .tools import ToolBridge
 
 _BRAIN_TURN_EXTRA_KEY = "_paper_gate_brain_turn"
+BRAIN_ERROR_REPLY = "请联系白纸姐姐尝试修复，或稍后重试"
 _SILENT_MARKERS = ("[不回]", "<refuse/>")
 
 
@@ -494,6 +495,13 @@ class BrainService:
         turn_id = event.get_extra(_BRAIN_TURN_EXTRA_KEY)
         if not turn_id or turn_id not in self._pending_turns:
             return
+        # 4.30.5 原生失败通常绕过本钩子；兼容仍会把错误响应交给钩子的调用方。
+        if response.role == "err":
+            event.set_extra("_paper_gate_brain_failed", True)
+            response.completion_text = BRAIN_ERROR_REPLY
+            response.result_chain = MessageChain().message(BRAIN_ERROR_REPLY)
+            self._pending_turns[turn_id]["last_text"] = ""
+            return
         if response.tools_call_name or response.role == "tool":
             return  # 工具中间轮不算最终回复，不写短期历史
         text = str(getattr(response, "completion_text", "") or "")
@@ -561,9 +569,11 @@ class BrainService:
             turn_id = event.get_extra(_BRAIN_TURN_EXTRA_KEY)
             rec = self._pending_turns.pop(turn_id, None) if turn_id else None
             event.set_extra(_BRAIN_TURN_EXTRA_KEY, None)
-            if not rec:
+            if not rec or event.get_extra("_paper_gate_brain_failed"):
                 return ""
             reply = str(rec.get("last_text") or fallback_text or "").strip()
+            if reply == BRAIN_ERROR_REPLY:
+                return ""
             allow_prefix = bool(rec.get("allow_prefix_silent", False))
             if self.is_silent_reply(reply, strict=not allow_prefix) or not reply:
                 return ""

@@ -20,11 +20,17 @@ import contextvars
 import inspect
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from astrbot.core.agent.mcp_client import MCPTool
 from astrbot.core.agent.tool import ToolSet
+from astrbot.core.message.components import Json, Plain
+from astrbot.core.persona_error_reply import (
+    PERSONA_CUSTOM_ERROR_MESSAGE_EXTRA_KEY,
+    set_persona_custom_error_message_on_event,
+)
 from astrbot.core.pipeline.respond.stage import RespondStage
 from astrbot.core.pipeline.result_decorate.stage import ResultDecorateStage
 from astrbot.core.pipeline.scheduler import PipelineScheduler
@@ -33,6 +39,7 @@ from astrbot.core.provider.func_tool_manager import FunctionToolManager
 from astrbot.core.star.star_handler import star_handlers_registry
 from astrbot.core.utils.session_waiter import USER_SESSIONS, SessionWaiter
 
+from .brain.service import BRAIN_ERROR_REPLY
 from .gate_engine import (
     CONTEXT_ALIAS,
     PLUGIN_NAME,
@@ -61,6 +68,55 @@ _MISSING = object()
 _PATCHES: list[tuple[Any, str, Any, Any]] = []
 
 
+def _capture_brain_error(event: Any, message: Any) -> bool:
+    """只接收本回合的完整固定提示，绝不按模型名、异常名等关键词筛聊天文本。"""
+    chain = getattr(message, "chain", None)
+    if not chain or len(chain) != 1:
+        return False
+    part = chain[0]
+    if (isinstance(part, Plain) and part.text == BRAIN_ERROR_REPLY) or (
+        isinstance(part, Json)
+        and message.type == "chatui_error"
+        and part.data.get("message") == BRAIN_ERROR_REPLY
+    ):
+        event.set_extra("_paper_gate_brain_failed", True)
+        return True
+    return False
+
+
+@contextmanager
+def guard_brain_errors(event: Any) -> Iterator[None]:
+    """原生 FAILED 走装饰管道，InternalAgentSubStage 的异常则直接调实例 send。"""
+    key = PERSONA_CUSTOM_ERROR_MESSAGE_EXTRA_KEY
+    previous = event.get_extra(key, _MISSING)
+    original = event.send
+    prior_send = vars(event).get("send", _MISSING)
+
+    async def guarded_send(*args: Any, **kwargs: Any) -> Any:
+        message = args[0] if args else kwargs.get("message", kwargs.get("chain"))
+        if message is not None and (
+            _should_drop_llm_result(event) or _capture_brain_error(event, message)
+        ):
+            return None
+        return await original(*args, **kwargs)
+
+    set_persona_custom_error_message_on_event(event, BRAIN_ERROR_REPLY)
+    event.send = guarded_send
+    try:
+        yield
+    finally:
+        if event.send is guarded_send:
+            if prior_send is _MISSING:
+                del event.send
+            else:
+                event.send = prior_send
+        if event.get_extra(key) == BRAIN_ERROR_REPLY:
+            if previous is _MISSING:
+                event.get_extra().pop(key, None)
+            else:
+                event.set_extra(key, previous)
+
+
 def _should_drop_llm_result(event: Any) -> bool:
     """判断当前事件的模型结果是否因捂嘴/超时应被拦截丢弃（绝不影响普通功能指令回复）。"""
     if not isinstance(getattr(event, "get_extra", None), Callable):
@@ -71,6 +127,8 @@ def _should_drop_llm_result(event: Any) -> bool:
         # 事件循环阻塞后，发送阶段可能抢在计时器回调之前恢复。
         deadline = event.get_extra("_paper_gate_turn_deadline")
         if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+            if expire := event.get_extra("_paper_gate_expire_turn"):
+                expire()
             event.set_extra("_paper_gate_discard_llm_result", True)
             return True
         # 兜底：带大脑标记的事件若对应回合已被取消/超时取消，则不让其结果发出去
@@ -410,6 +468,12 @@ def install_guards(
                 event.stop_event()
             return
             yield None  # 保持异步生成器协议
+        # 在 TTS、分段和装饰插件改写之前收拢错误；不 stop，以便生成器正常收尾。
+        if event.get_extra("_paper_gate_brain_turn") and _capture_brain_error(
+            event, event.get_result()
+        ):
+            event.clear_result()
+            return
         async for item in orig_decorate(self, event):
             yield item
 
