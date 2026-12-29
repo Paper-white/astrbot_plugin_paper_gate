@@ -144,6 +144,20 @@
 - **自动解析**：默认 `auto_analyze=true`，收到匹配 `filename_pattern`（默认 `CustomSkinLoader.*\.log$`，忽略大小写，兼容 `CustomSkinLoader (1).log`）的群文件上传通知或文件消息段时自动解析；若内容并非 CSL 日志则静默跳过不刷屏。设为 `false` 可关闭自动解析、仅保留手动指令。
 - **配置**：位于 `data/plugin_data/paper_gate/modules/csl_log/module_config.json`（修改后执行 `/gate reload csl_log` 生效）：`filename_pattern`（文件名正则）、`max_size_mb`（最大下载大小 MB，默认 2，超限拒绝下载并建议清理旧日志重生成）、`show_loadlist`（是否展示加载站点列表）、`max_listed_sites`（站点最多展示数，默认 15）、`stale_days`（日志过旧阈值天数，默认 3）、`auto_analyze`（自动监听开关）。
 
+### 魔兽世界拍卖行模块 `wow_market`
+
+基于千岛拍卖行公开行情 API（`https://qiandao.com/wow-auction-web/v1`，使用数据声明出处：千岛拍卖行）的附属子包模块，提供确定性查价指令和统一大脑的 LLM 工具问答。
+
+- **门禁放行**：需先在目标作用域放行 `wow_market`（如 WebUI 面板打开模块开关，或 `/gate allow wow_market [群号]`）。自然语言由大脑自动查价还需该作用域放行并开启 `brain`（以及模型支持工具调用）。
+- **确定性指令**（输出不消耗 LLM token，数据带快照年龄与出处）：
+  - `/ah` 或别名 `/物价`：`/ah price <物品名> [市场]` 查现价与跨市场对比、`/ah profit <物品或配方名> [批次] [市场]` 算材料清单与净利、`/ah trend <物品名> [市场]` 查 7 天走势、`/ah deals [市场]` 看捡漏参考、`/ah markets` 看 12 个市场新鲜度；省略子命令直接 `/ah 黑莲花` 等同于查价。
+  - 快捷指令：`/ah_price`（别名 `/查物价`）、`/ah_profit`（别名 `/配方利润`）。
+  - 市场支持 `marketKey`（如 `pvp-alliance`）或别名（`联盟`/`部落`/`中立` 默认对应 PvP 市场，`普通联盟`/`普通部落` 对应普通服）。
+- **LLM 工具（4 个）**：`wow_ah_price`（价格与比价）、`wow_ah_craft_calc`（配方精算与材料树展开）、`wow_ah_history`（走势统计）、`wow_ah_opportunities`（捡漏/过滤异常后的涨幅榜/制造利润）。工具直接给模型预格式化的金银文本并要求引用接口 `netPerUnit`（含拍卖行扣税，禁止用售价减材料成本重算），对 `priceGuard=capped` 或暴涨暴跌给出风险提示。
+- **节流与缓存**：上游行情快照约 10~20 分钟一轮全扫，模块内置 5~10 分钟分级内存缓存、单飞并发去重、最大并发 2 与最小请求间隔 0.8s；默认直连不走环境代理（可在配置 `trust_env_proxy` 修改）。
+- **配置**：`data/plugin_data/paper_gate/modules/wow_market/module_config.json`（修改后执行 `/gate reload wow_market` 生效）：`default_market`（默认 `pvp-alliance`）、`timeout`（15.0 秒）、`min_interval_sec`（0.8）、`max_concurrency`（2）、`default_cache_ttl_sec`（300）、`trust_env_proxy`（`false`）。
+- **静默群提示**：群聊默认开启隐式静默，隐式静默群会在管道最前端拦截除 `/gate` 外的消息；需先通过 WebUI 面板或管理员执行 `/gate allow wow_market <群号>` 给该群建桶放行后，`/ah` 与大脑工具才会生效。
+
 ## 知识库绑定（桥接 AstrBot 原生知识库）
 
 Paper Gate 大脑可直接桥接 AstrBot 原生知识库（`context.kb_manager`）进行事实检索，**不依赖、也不修改 AstrBot 原生会话的 `kb_names` 配置**，同时支持全局默认绑定与按群覆盖：

@@ -136,6 +136,31 @@ class ToolBridge:
                 kb_tool = self._build_kb_tool(event, kb_names)
                 if not tool_set.get_tool(kb_tool.name):
                     tool_set.add_tool(kb_tool)
+
+        # 附属模块可选 LLM 工具：模块实现 get_llm_tools(ctx, event) 即参与收集。
+        # 工具归属门禁按模块名走 engine.is_plugin_allowed；模块被禁用时其工具一并剔除。
+        loader = getattr(self.master, "loader", None)
+        loaded_modules = getattr(loader, "modules", None)
+        if isinstance(loaded_modules, dict) and loaded_modules:
+            for mod_name, loaded in list(loaded_modules.items()):
+                provider = getattr(
+                    getattr(loaded, "module_obj", None), "get_llm_tools", None
+                )
+                if not callable(provider):
+                    continue
+                if not self._allowed_target(event, str(mod_name)):
+                    continue
+                try:
+                    ctx = loader._build_context(str(mod_name))
+                    extra_tools = provider(ctx, event)
+                    for tool in extra_tools or []:
+                        name = str(getattr(tool, "name", "") or "")
+                        if name and not tool_set.get_tool(name):
+                            tool_set.add_tool(tool)
+                except Exception as exc:
+                    self.logger.warning(
+                        "收集附属模块 %s 的 LLM 工具失败: %s", mod_name, exc
+                    )
         return tool_set
 
     def _build_kb_tool(self, event: Any, kb_names: list[str]) -> _BoundMemoryTool:
