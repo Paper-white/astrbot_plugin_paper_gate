@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 import time
 import traceback
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
@@ -41,6 +42,21 @@ from .module_loader import LoadedModule, ModuleLoader
 from .sdk import CONTINUE, STOP
 from .stats_commands import stats_reply
 from .web_api import GateWebAPI
+
+# 不能从模块索引派生：缺包、导入失败和卸载期间也不能把资料转给聊天管道。
+_LAYERED_COMMANDS = frozenset(
+    {
+        "我的记忆",
+        "记住我",
+        "忘记我",
+        "群记忆",
+        "记群事",
+        "改群事",
+        "忘记群事",
+        "记群档",
+        "忘记群档",
+    }
+)
 
 
 # /gate 管理指令组（模块级空类 + 类外注册子命令，避免 permission_type 装饰器顺序坑）
@@ -437,14 +453,15 @@ class PaperGate(Star):
             parts = text.split()
             if parts:
                 raw_token = parts[0]
-                command, _, bot = raw_token.partition("@")
+                command, at, bot = raw_token.partition("@")
                 cmd_token = command.lower()
                 builtin = cmd_token.removeprefix("/")
-                if builtin in {"help", "帮助", "stats"} and (
+                explicit = (
                     cmd_token.startswith("/")
                     or bot
                     or getattr(event, "is_at_or_wake_command", False)
-                ):
+                )
+                if builtin in {"help", "帮助", "stats"} and explicit:
                     if blacklisted or self.engine.is_implicit_silent(event):
                         event.should_call_llm(True)
                         event.stop_event()
@@ -464,7 +481,36 @@ class PaperGate(Star):
                     event.should_call_llm(True)
                     return
 
-                hit = self.loader.find_command(cmd_token)
+                if (
+                    builtin in _LAYERED_COMMANDS
+                    and explicit
+                    and (not at or re.fullmatch(r"[A-Za-z0-9_]+", bot))
+                ):
+                    # 不信任共享索引的同名指令或别名；只接受指定子包的标准指令。
+                    event.should_call_llm(True)
+                    try:
+                        mod = self.loader.modules.get("layered_memory")
+                        if blacklisted or mod is None or mod.stem != "layered_memory":
+                            return
+                        for cmd in mod.commands:
+                            if cmd["name"] == builtin:
+                                async for out in self._dispatch_module_command(
+                                    event, mod, cmd, parts[1:]
+                                ):
+                                    if not isinstance(out, ProviderRequest):
+                                        yield out
+                                    return
+                                break
+                    finally:
+                        event.stop_event()
+                    return
+
+                # 未显式唤醒的群聊讨论仍走旁听，不得执行同名指令。
+                hit = (
+                    None
+                    if builtin in _LAYERED_COMMANDS
+                    else self.loader.find_command(cmd_token)
+                )
                 if hit is not None:
                     consumed = False
                     async for out in self._dispatch_module_command(
@@ -859,9 +905,25 @@ class PaperGate(Star):
             if cmd["admin_only"] and not event.is_admin():
                 continue
             name = cmd["name"]
-            hit = self.loader.find_command(name)
-            if not hit or hit[0] is not mod or hit[1] is not cmd:
-                continue
+            if name in _LAYERED_COMMANDS:
+                # 与独占分发一致，不以共享索引的冲突赢家决定帮助归属。
+                if mod.name != "layered_memory" or mod.stem != "layered_memory":
+                    continue
+                handler = cmd["handler"]
+                if (
+                    getattr(handler, "_layer_group_only", False)
+                    and event.is_private_chat()
+                ):
+                    continue
+                if getattr(handler, "_layer_group_manage", False) and not (
+                    event.is_admin()
+                    or self.engine.is_group_admin(event, event.get_group_id())
+                ):
+                    continue
+            else:
+                hit = self.loader.find_command(name)
+                if not hit or hit[0] is not mod or hit[1] is not cmd:
+                    continue
             usage = mod.help_usage[name]
             try:
                 text = usage() if callable(usage) else usage
@@ -918,6 +980,10 @@ class PaperGate(Star):
                 # 指令未显式返回 CONTINUE 且执行完未停止 -> 消费该指令，避免流入 LLM 闲聊
                 event.stop_event()
         except Exception as exc:
+            if mod.name == "layered_memory":
+                # 异常可能含用户输入，不能照常回显或记录异常正文。
+                self.logger.error("分层记忆指令执行失败 (%s)", type(exc).__name__)
+                return
             self.logger.error(
                 "附属模块 %s 指令 %s 执行异常: %s\n%s",
                 mod.name,
