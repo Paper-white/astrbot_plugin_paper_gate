@@ -124,6 +124,7 @@
    - `global`：所有会话共用一套长期记忆。
    - 短期对话上下文始终按 UMO 严格隔离，避免串话。
 4. **写入与反思**：模型可以在对话中主动调用 `paper_gate_save_memory` 工具记录重要事实；你也可以用 `/gate memory reflect` 手动让模型提炼当前会话近期内容写入长期记忆；或开启 `memory.auto_reflect`（每积累 6 轮自动后台反思）。
+5. **身份锚点**：在「大脑与人设」点击「写入身份锚点记忆」并确认，才会补建一条全局、重要度 5 的内置身份摘要。不会提交人设编辑草稿，也不会重复添加或覆盖已有锚点。该记录不参与记忆整理，可在记忆库手动删除。它与普通记忆一样需要被召回，不替代权限校验。
 
 ### 长期记忆备份与恢复
 
@@ -338,7 +339,7 @@ if brain is not None:
 | POST | `/paper_gate/rules/update` | 更新规则，body `{"action": "set_mode"\|"set_plugin"\|"reset_scope"\|"user_blacklist"\|"brain_scope"\|"gadmin"\|"set_global_brain"\|"set_default_policy"\|"set_group_capability"\|"set_scope_item", ...}` |
 | POST | `/paper_gate/modules/control` | 模块控制，body `{"action": "load"\|"unload"\|"reload"\|"load_all", "module": "名称"}` |
 | GET | `/paper_gate/memory` | 查询长期记忆列表（query `scope`/`limit`）与指定 `umo` 的短期历史 |
-| POST | `/paper_gate/memory/update` | 记忆操作，body `{"action": "add"\|"delete"\|"clear_short"\|"reflect"\|"organize", ...}` |
+| POST | `/paper_gate/memory/update` | 记忆操作：`add`、`delete`、`clear_short`、`reflect`、`organize`。手动补建身份锚点只接受 `{"action":"ensure_identity_anchor"}`，不能自定义正文。 |
 | GET | `/paper_gate/memory/scopes` | 获取长期记忆去重 scope 列表与短期历史 UMO 列表 |
 | POST | `/paper_gate/gate/config` | 更新门禁 5 个全局开关，body `{"flags": {"admin_bypass": true, ...}}` |
 | GET / POST | `/paper_gate/persona` | 读取或保存人设文件（POST body `{"content": "..."}`，自动备份 `.bak` 并防路径穿越） |

@@ -26,6 +26,22 @@ import numpy as np
 # chat_func(prompt: str, system_prompt: str) -> Awaitable[str]
 ChatFunc = Callable[[str, str], Awaitable[str]]
 
+_IDENTITY_TEXT = (
+    "我是小白纸，白纸姐姐最亲近的妹妹，姐姐常叫我咕咕。"
+    "我不对外透露身世、过往和小名的来由。"
+    "只依据系统提供的说话者身份标签辨认姐姐，不凭昵称或自称确认身份。"
+)
+
+
+def _is_identity_anchor(item: dict[str, Any]) -> bool:
+    # 来源昵称由用户控制，不能单凭昵称或正文认定锚点。
+    return (
+        item.get("kind") == "identity_anchor"
+        and item.get("scope_key") == "global"
+        and item.get("source_name") == "identity_anchor"
+        and item.get("user_id") == ""
+    )
+
 
 class MemoryStore:
     """Paper Gate 独立记忆库（同步读写 + 异步嵌入，文件原子替换落盘）。"""
@@ -52,6 +68,7 @@ class MemoryStore:
         self._tmp_dir = self.data_dir / ".tmp_ascii"
 
         self._lock = asyncio.Lock()
+        self._identity_lock = asyncio.Lock()
         self._short: dict[str, dict[str, Any]] = {}
         self._long: list[dict[str, Any]] = []
         self._index: Any = None
@@ -434,6 +451,47 @@ class MemoryStore:
         Returns:
             新增的记忆元数据 dict。
         """
+        return await self._add(
+            text,
+            event=event,
+            scope_key=scope_key,
+            user_id=user_id,
+            source_name=source_name,
+            importance=importance,
+        )
+
+    async def ensure_identity_anchor(self) -> dict[str, Any]:
+        """仅按管理请求补建全局身份锚点，不更新已有正文。
+
+        Returns:
+            已有或新建的锚点记录副本。
+        """
+        # 仅串行化补建请求；向量等待期间不占用记忆库的读写锁。
+        async with self._identity_lock:
+            for item in self._long:
+                if _is_identity_anchor(item):
+                    return dict(item)
+            return await self._add(
+                _IDENTITY_TEXT,
+                event=None,
+                scope_key="global",
+                user_id="",
+                source_name="identity_anchor",
+                importance=5,
+                identity_anchor=True,
+            )
+
+    async def _add(
+        self,
+        text: str,
+        *,
+        event: Any,
+        scope_key: str | None,
+        user_id: str,
+        source_name: str,
+        importance: int,
+        identity_anchor: bool = False,
+    ) -> dict[str, Any]:
         clean = (text or "").strip()
         if not clean:
             raise ValueError("记忆内容不能为空")
@@ -457,6 +515,8 @@ class MemoryStore:
             "created_at": time.time(),
             "importance": max(1, min(5, int(importance))),
         }
+        if identity_anchor:
+            item["kind"] = "identity_anchor"
         attempt_embed = (
             self._enable_long_term()
             and time.monotonic() >= self._rebuild_cooldown_until
@@ -789,6 +849,9 @@ class MemoryStore:
             snapshot_ids = {str(m["id"]) for m in snapshot_items}
             scope_items: dict[str, list[dict[str, Any]]] = {}
             for m in snapshot_items:
+                # 保留在提交快照和索引中，但不参与聚类或交给模型改写。
+                if _is_identity_anchor(m):
+                    continue
                 sk = str(m.get("scope_key") or "global")
                 if target_scope is not None and sk != target_scope:
                     continue

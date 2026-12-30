@@ -80,6 +80,7 @@
       persona: null,
       personaLoading: false,
       personaLoaded: false,
+      anchorBusy: false,
       disableGroupInput: '',
     },
     memory: {
@@ -2141,6 +2142,16 @@
       </div>
 
       <div class="card">
+        <div class="card-header" style="margin-bottom:0">
+          <div>
+            <h3 class="card-title">${icon('shield')} 身份锚点记忆</h3>
+            <p class="card-desc" id="anchor-desc">将内置身份摘要写入全局长期记忆（重要度 5），所有会话均可召回。不会提交人设草稿，也不会覆盖已有锚点。</p>
+          </div>
+          <button type="button" class="btn btn-sm btn-soft" data-action="identity-anchor" aria-describedby="anchor-desc" ${state.brain.anchorBusy ? 'disabled' : ''}>写入身份锚点记忆</button>
+        </div>
+      </div>
+
+      <div class="card">
         <div class="card-header">
           <div>
             <h3 class="card-title">${icon('brain')} 在线人设编辑器</h3>
@@ -3649,6 +3660,29 @@
           renderBrainStaticSections();
         } catch (err) {
           showToast(errText(err), 'error');
+        }
+        return;
+      }
+      case 'identity-anchor': {
+        if (state.brain.anchorBusy) return;
+        state.brain.anchorBusy = true;
+        btn.disabled = true;
+        try {
+          const ok = await confirmDialog({
+            title: '写入身份锚点记忆？',
+            message: $('#anchor-desc').textContent,
+            confirmText: '确认写入',
+          });
+          if (!ok) return;
+          const anchor = await withBtnLoading(btn, apiPost('memory/update', { action: 'ensure_identity_anchor' }));
+          showToast(`全局身份锚点已就绪（重要度 ${anchor.importance}），已有锚点会保留原样。`);
+        } catch (err) {
+          showToast(`身份锚点写入失败：${errText(err)}`, 'error');
+        } finally {
+          state.brain.anchorBusy = false;
+          const current = $('[data-action="identity-anchor"]');
+          if (current) current.disabled = false;
+          if (current === btn && document.activeElement === document.body) btn.focus();
         }
         return;
       }

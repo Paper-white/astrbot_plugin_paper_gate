@@ -6,6 +6,7 @@ from typing import Any
 
 from astrbot.api.event import AstrMessageEvent
 
+from .brain.service import usage_scope
 from .brain.usage_stats import UsageStats
 
 _WINDOWS = {"1d": 1, "7d": 7, "30d": 30}
@@ -29,9 +30,8 @@ def stats_reply(stats: UsageStats, event: AstrMessageEvent, args: list[str]) -> 
 
     filters = {}
     if mode == "group":
-        platform = str(event.get_platform_name() or "").strip()
-        group_id = str(event.get_group_id() or "").strip()
-        if event.is_private_chat() or not platform or not group_id:
+        platform, group_id = usage_scope(event)
+        if not platform or not group_id:
             return "请在目标群中使用 /stats group，仅支持查询当前群。"
         filters = {"platform": platform, "group_id": group_id}
 

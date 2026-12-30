@@ -547,11 +547,34 @@ class GateWebAPI:
             return self._bad("内部错误", status_code=500)
 
     async def update_memory(self) -> Any:
-        """操作长期/短期记忆（action: add / delete / clear_short / reflect）。"""
+        """操作长期/短期记忆，包括手动确认全局身份锚点。"""
         body = await self._json_body()
         if body is None:
             return self._bad("请求体必须是合法的 JSON 对象")
         action = body.get("action")
+        if action == "ensure_identity_anchor":
+            if body.keys() != {"action"}:
+                return self._bad("确认身份锚点只接受 action 字段")
+            try:
+                item = await self.gate.brain.memory.ensure_identity_anchor()
+                return self._ok(
+                    {
+                        k: item[k]
+                        for k in ("id", "scope_key", "importance", "source_name")
+                    },
+                    "身份锚点已就绪，重复确认不会新增记忆",
+                )
+            except Exception as exc:
+                # 异常正文和路径可能含私密信息，只记录调用位置。
+                logger.error(
+                    "确认身份锚点失败（%s）：%s",
+                    type(exc).__name__,
+                    " -> ".join(
+                        f"{frame.f_code.co_name}:{line}"
+                        for frame, line in traceback.walk_tb(exc.__traceback__)
+                    ),
+                )
+                return self._bad("确认身份锚点失败，请稍后重试", status_code=500)
         memory = self.gate.brain.memory
         try:
             if action == "add":

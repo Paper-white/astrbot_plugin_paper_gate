@@ -31,6 +31,7 @@ from .brain.usage_stats import UsageStats
 from .gate_engine import PLUGIN_NAME, GateEngine, normalize_plugin_name
 from .guards import (
     _capture_brain_error,
+    _is_silent_reply,
     _should_drop_llm_result,
     guard_brain_errors,
     install_guards,
@@ -596,13 +597,16 @@ class PaperGate(Star):
         def expire() -> None:
             if abort in self._turn_aborts:
                 # abort 自身也会写入停止标记，必须先区分外部中断和真实超时。
+                silent = _is_silent_reply(event)
                 interrupted = (
                     event.is_stopped()
                     or event.get_extra("agent_stop_requested")
                     or event.get_extra("agent_user_aborted")
-                    or event.get_extra("_paper_gate_discard_llm_result")
+                    or (
+                        event.get_extra("_paper_gate_discard_llm_result") and not silent
+                    )
                 )
-                notify = air is None and not interrupted
+                notify = air is None and not interrupted and not silent
                 abort(
                     "cancelled"
                     if interrupted or muted() or (air is not None and air.cancelled)
@@ -640,7 +644,9 @@ class PaperGate(Star):
             event.set_extra("_paper_gate_turn_deadline", None)
             reply = ""
             if event.get_extra("_paper_gate_discard_llm_result"):
-                # 正常静默不是取消，不给已完成回合设置原生中断信号。
+                # 只有正常恢复才结算静默成功，aclose 仍由 finally 按取消处理。
+                if _is_silent_reply(event):
+                    event.set_extra("_paper_gate_usage_status", "ok")
                 self.brain.discard_pending_turn(event)
             elif event.get_extra("_paper_gate_brain_failed") or _capture_brain_error(
                 event, event.get_result()

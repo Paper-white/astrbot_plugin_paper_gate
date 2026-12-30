@@ -523,24 +523,11 @@ class BrainService:
             store = getattr(self.master, "usage_stats", None)
             if store is None:
                 return
-            platform = group_id = ""
-            if event is not None:
-                platform = getattr(event, "get_platform_name", lambda: "")() or ""
-                if isinstance(event, _UMOEvent):
-                    parts = event.unified_msg_origin.split(":")
-                    if len(parts) != 3 or parts[1] not in (
-                        "GroupMessage",
-                        "FriendMessage",
-                    ):
-                        platform = ""
-                    elif parts[1] == "GroupMessage":
-                        group_id = parts[2]
-                elif not getattr(event, "is_private_chat", lambda: True)():
-                    group_id = getattr(event, "get_group_id", lambda: "")() or ""
+            platform, group_id = usage_scope(event)
             store.record(
                 source=source,
                 platform=platform,
-                group_id=str(group_id),
+                group_id=group_id,
                 status=status,
                 duration_ms=int((time.monotonic() - started) * 1000),
                 **metrics,
@@ -623,6 +610,14 @@ class BrainService:
         if self.is_silent_reply(text, strict=not allow_prefix):
             response.completion_text = ""
             response.result_chain = MessageChain(chain=[])
+            if not (
+                event.get_extra("_paper_gate_brain_failed")
+                or event.get_extra("agent_user_aborted")
+                or event.get_extra("agent_stop_requested")
+                or event.get_extra("_paper_gate_usage_status")
+                in ("error", "cancelled", "timeout")
+            ):
+                event.set_extra("_paper_gate_silent_reply", True)
             event.set_extra("_paper_gate_discard_llm_result", True)
             event.should_call_llm(True)
             self._pending_turns[turn_id]["last_text"] = ""
@@ -1006,3 +1001,27 @@ class _UMOEvent:
 
     def get_platform_name(self) -> str:
         return self._platform
+
+
+def usage_scope(event: Any) -> tuple[str, str]:
+    """统计读写共用实例 ID 和群号；私聊只保留实例 ID。"""
+    umo = getattr(event, "unified_msg_origin", None)
+    parts = umo.split(":", 3) if isinstance(umo, str) else []
+    if (
+        len(parts) == 3
+        and parts[1] in ("GroupMessage", "FriendMessage")
+        and parts[0].strip()
+        and parts[2].strip()
+    ):
+        # AstrBot 的 UMO 首段是实例 ID，get_platform_name() 只是适配器类型。
+        platform = parts[0].strip()
+        if parts[1] == "FriendMessage":
+            return platform, ""
+    elif isinstance(event, _UMOEvent):
+        # 纯 UMO 事件没有独立的回退来源，不能把未知会话标识当作群号。
+        return "", ""
+    else:
+        platform = str(getattr(event, "get_platform_name", lambda: "")() or "").strip()
+    if getattr(event, "is_private_chat", lambda: True)():
+        return platform, ""
+    return platform, str(getattr(event, "get_group_id", lambda: "")() or "").strip()

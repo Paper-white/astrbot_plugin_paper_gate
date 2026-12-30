@@ -117,6 +117,20 @@ def guard_brain_errors(event: Any) -> Iterator[None]:
                 event.set_extra(key, previous)
 
 
+def _is_silent_reply(event: Any) -> bool:
+    """只有仍在正常执行的受控回合才能把丢弃结果视作模型主动静默。"""
+    air = event.get_extra("_paper_gate_air_task")
+    return bool(
+        event.get_extra("_paper_gate_silent_reply") is True
+        and event.get_extra("_paper_gate_brain_turn")
+        and not event.get_extra("_paper_gate_brain_failed")
+        and not event.get_extra("agent_stop_requested")
+        and not event.get_extra("agent_user_aborted")
+        and not (air is not None and air.cancelled)
+        and not event.is_stopped()
+    )
+
+
 def _should_drop_llm_result(event: Any) -> bool:
     """判断当前事件的模型结果是否因捂嘴/超时应被拦截丢弃（绝不影响普通功能指令回复）。"""
     if not isinstance(getattr(event, "get_extra", None), Callable):
@@ -462,12 +476,13 @@ def install_guards(
 
     async def _wrapped_decorate_process(self: Any, event: Any):
         if _should_drop_llm_result(event):
+            # 正常静默只清结果；此处 stop 会让调度器提前 aclose，误结算为取消。
+            silent = _is_silent_reply(event)
             if hasattr(event, "clear_result"):
                 event.clear_result()
-            if hasattr(event, "stop_event"):
+            if not silent and hasattr(event, "stop_event"):
                 event.stop_event()
             return
-            yield None  # 保持异步生成器协议
         # 在 TTS、分段和装饰插件改写之前收拢错误；不 stop，以便生成器正常收尾。
         if event.get_extra("_paper_gate_brain_turn") and _capture_brain_error(
             event, event.get_result()
