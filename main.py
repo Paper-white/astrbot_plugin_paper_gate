@@ -39,7 +39,8 @@ from .guards import (
     uninstall_guards,
 )
 from .module_loader import LoadedModule, ModuleLoader
-from .sdk import CONTINUE, STOP
+from .render_service import RenderService
+from .sdk import CONTINUE, STOP, MarkdownResult, ModuleContext
 from .stats_commands import stats_reply
 from .web_api import GateWebAPI
 
@@ -96,6 +97,7 @@ class PaperGate(Star):
         super().__init__(context)
         self.config: Any = config if config is not None else {}
         self.engine = GateEngine()
+        self._renderer = RenderService()
         self._rule_lock = asyncio.Lock()
         self._last_known_groups_save = 0.0
         self._group_names_cache: tuple[float, dict[str, str]] | None = None
@@ -225,6 +227,12 @@ class PaperGate(Star):
             ["POST"],
             "更新知识库绑定与检索模式配置",
         )
+        self.context.register_web_api(
+            "/paper_gate/kb/debug",
+            self.web_api.debug_kb,
+            ["POST"],
+            "调试知识库检索",
+        )
 
     def _guard_flags(self) -> dict[str, Any]:
         """提供给 guards 层的动态开关读取回调。"""
@@ -271,6 +279,7 @@ class PaperGate(Star):
         # 先还原外部包装，即便后续模块卸载报错也绝不残留框架 patch
         uninstall_guards()
         brain_api._set_brain_service(None)
+        await self._renderer.close()
         try:
             await self.loader.unload_all()
         except Exception as exc:
@@ -473,7 +482,15 @@ class PaperGate(Star):
                             reply = "暂时无法读取用量统计。"
                     else:
                         reply = self._module_help(event, parts[1:])
-                    yield event.plain_result(reply)
+                    key = "render_stats" if builtin == "stats" else "render_help"
+                    if self.config.get(key, False) is True:
+                        yield await self._markdown_result(
+                            event,
+                            MarkdownResult(reply),
+                            directory=builtin != "stats" and len(parts) == 1,
+                        )
+                    else:
+                        yield event.plain_result(reply)
                     event.stop_event()
                     event.should_call_llm(True)
                     return
@@ -964,7 +981,7 @@ class PaperGate(Star):
                     return
                 if item is None:
                     continue
-                res = self._coerce_result(event, item)
+                res = await self._coerce_result(event, item, ctx)
                 if res is not None:
                     produced_reply = True
                     yield res
@@ -1030,7 +1047,7 @@ class PaperGate(Star):
                         async with self._brain_turn(event):
                             yield req
                         return
-                    res = self._coerce_result(event, item)
+                    res = await self._coerce_result(event, item, ctx)
                     if res is not None:
                         yield res
                         if event.is_stopped():
@@ -1064,9 +1081,33 @@ class PaperGate(Star):
         self.logger.debug("附属模块 %s 触发了大脑回合", module_name)
         return built
 
-    @staticmethod
-    def _coerce_result(event: Any, item: Any) -> Any | None:
-        """把模块返回的 str 转为 MessageEventResult，其余原样返回。"""
+    async def _markdown_result(
+        self,
+        event: AstrMessageEvent,
+        item: MarkdownResult,
+        ctx: ModuleContext | None = None,
+        *,
+        directory: bool = False,
+    ) -> MessageChain:
+        """只在交给框架之前二选一，不在投递结果未知时重发。"""
+        try:
+            if ctx is None or ctx.load_config().get("render_markdown", False) is True:
+                image = await self._renderer.render(item.text, directory=directory)
+                return event.chain_result([image])
+        except Exception as exc:
+            self.logger.warning(
+                "Markdown 图片回退原文：%s (%s)",
+                ctx.module_name if ctx else PLUGIN_NAME,
+                type(exc).__name__,
+            )
+        return event.plain_result(item.text if item.fallback is None else item.fallback)
+
+    async def _coerce_result(
+        self, event: AstrMessageEvent, item: Any, ctx: ModuleContext
+    ) -> Any | None:
+        """只转换显式 Markdown 与普通字符串，不拆解已有消息链。"""
+        if isinstance(item, MarkdownResult):
+            return await self._markdown_result(event, item, ctx)
         if isinstance(item, str):
             return event.plain_result(item) if item.strip() else None
         return item

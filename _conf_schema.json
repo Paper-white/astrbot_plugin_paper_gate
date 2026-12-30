@@ -24,6 +24,16 @@
     "type": "bool",
     "default": false
   },
+  "render_help": {
+    "description": "将 /help、/帮助 目录及详情渲染为单张图片，失败时发送原文",
+    "type": "bool",
+    "default": false
+  },
+  "render_stats": {
+    "description": "将 /stats 用量统计渲染为单张图片，失败时发送原文",
+    "type": "bool",
+    "default": false
+  },
   "brain": {
     "description": "自研 LLM 大脑（复用内置 Agent 引擎执行工具，但人设与上下文由插件维护，不写 AstrBot 原生会话历史库）",
     "type": "object",

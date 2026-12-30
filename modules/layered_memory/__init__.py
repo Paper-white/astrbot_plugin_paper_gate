@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 
@@ -12,8 +13,8 @@ from astrbot.core.agent.tool import FunctionTool
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 
 from ...module_config import validate_values
-from ...sdk import ModuleContext, command
-from . import actions, retrieval
+from ...sdk import MarkdownResult, ModuleContext, command
+from . import actions, dynamic, retrieval
 from .providers import Providers
 from .scope import resolve_scope
 from .store import LayeredStore
@@ -26,7 +27,7 @@ META = {
     "description": "分会话保存本人印象和群公共事件，支持查看本人当前档案。",
 }
 _USAGE = {
-    "档案": "/档案 印象 —— 查看本人当前会话的称呼、偏好和印象。群内回复公开，仅显示本群档案。",
+    "档案": "/档案 印象 —— 查看本人当前会话的称呼、偏好和印象。群内回复公开，仅显示本群档案。启用动态印象时，模型只归纳本范围本人已确认的非敏感资料。",
     "记忆诊断": "【框架管理员】/记忆诊断 查看状态；/记忆诊断 测试 仅向模型发送固定合成样本。",
 }
 HELP = {
@@ -36,6 +37,31 @@ HELP = {
 }
 
 CONFIG_SCHEMA = {
+    "render_markdown": {
+        "type": "boolean",
+        "label": "档案使用 Markdown 图片",
+        "default": False,
+    },
+    "dynamic_enabled": {
+        "type": "boolean",
+        "label": "启用动态印象",
+        "default": False,
+        "description": "请先向用户说明并取得同意。仅将本范围本人已确认、可见的非敏感档案交给对话模型归纳，可能产生费用；不发送聊天记录，不自动扩展隐私。",
+    },
+    "dynamic_min_turns": {
+        "type": "integer",
+        "label": "动态印象最少成功对话轮数",
+        "default": 12,
+        "min": 1,
+        "max": 10000,
+    },
+    "dynamic_cooldown_hours": {
+        "type": "integer",
+        "label": "动态印象冷却小时数",
+        "default": 24,
+        "min": 1,
+        "max": 8760,
+    },
     "tools_enabled": {
         "type": "boolean",
         "label": "分层记忆工具",
@@ -156,13 +182,18 @@ def apply_config(ctx: ModuleContext, config: dict) -> Awaitable[object] | None:
     validate_config(config)
     _config = _defaults | config
     retrieval.clear_cache()
+    cancelled = dynamic.cancel_all()
     if _maintenance_task is not None and not _maintenance_task.done():
         if _config["retention_enabled"]:
-            return None
+            return (
+                asyncio.gather(*cancelled, return_exceptions=True)
+                if cancelled
+                else None
+            )
         task, _maintenance_task = _maintenance_task, None
         task.cancel()
         # 加载器可等待取消完成；同步调用者即使忽略返回值也不会遗留裸协程。
-        return asyncio.gather(task, return_exceptions=True)
+        return asyncio.gather(task, *cancelled, return_exceptions=True)
     _maintenance_task = None
     if _config["retention_enabled"] and not _unloaded:
         try:
@@ -172,7 +203,7 @@ def apply_config(ctx: ModuleContext, config: dict) -> Awaitable[object] | None:
         _maintenance_task = loop.create_task(
             _maintain(ctx), name="layered_memory.maintenance"
         )
-    return None
+    return asyncio.gather(*cancelled, return_exceptions=True) if cancelled else None
 
 
 def on_load(ctx: ModuleContext) -> Awaitable[object] | None:
@@ -225,10 +256,25 @@ def get_llm_tools(ctx: ModuleContext, event: AstrMessageEvent) -> list[FunctionT
     return actions.get_llm_tools(ctx, event) if _tools_allowed(ctx, event) else []
 
 
+def schedule_impression(
+    ctx: ModuleContext, event: AstrMessageEvent
+) -> asyncio.Task[None] | None:
+    """成功普通回合收尾后调度，不在前台执行数据库或模型调用。"""
+    config = _config
+    if _unloaded or not config["dynamic_enabled"]:
+        return None
+    return dynamic.schedule(
+        ctx,
+        event,
+        config,
+        lambda: not _unloaded and config is _config and _allowed(ctx, event),
+    )
+
+
 @command("档案", desc=_USAGE["档案"])
 async def profile_impression(
     ctx: ModuleContext, event: AstrMessageEvent, args: list[str]
-) -> str:
+) -> str | MarkdownResult:
     """仅展示本人当前范围的档案，群内绝不回退到私聊。"""
     if args != ["印象"]:
         return _USAGE["档案"]
@@ -252,11 +298,26 @@ async def profile_impression(
         logger.error("分层记忆档案读取失败：%s", type(exc).__name__)
         return "记忆服务暂不可用，请稍后查询。"
     title = "群内回复公开，仅展示你在本群的档案。" if scope.group_id else "本人私聊档案"
-    return (
-        f"{title}\n称呼：{profile['name'] or '未设置'}"
-        f"\n偏好：{'、'.join(profile['likes']) or '未设置'}"
-        f"\n印象：{profile.get('impression') or '暂无'}"
-    )
+    rows = [
+        ("称呼", profile["name"] or "未设置"),
+        ("偏好", "、".join(profile["likes"]) or "未设置"),
+        (
+            "本人自述" if config["dynamic_enabled"] else "印象",
+            profile.get("impression") or "暂无",
+        ),
+    ]
+    if config["dynamic_enabled"]:
+        rows.append(
+            ("咕咕的印象（模型归纳）", profile.get("dynamic_impression") or "暂无")
+        )
+    plain = "\n".join([title, *(f"{key}：{value}" for key, value in rows)])
+    if not config["render_markdown"]:
+        return plain
+    lines = [f"## {title}"]
+    for key, value in rows:
+        escaped = re.sub(r"([!-/:-@\[-`{-~])", r"\\\1", " ".join(value.splitlines()))
+        lines.append(f"- **{key}**：{escaped}")
+    return ctx.markdown("\n".join(lines), fallback=plain)
 
 
 async def layered_admin(ctx: ModuleContext, body: dict) -> dict:
@@ -333,8 +394,12 @@ async def recall_context(
             data["当前发言者本群补充" if scope.group_id else "本人私聊档案"] = {
                 "称呼": profile["name"],
                 "喜欢": profile["likes"],
-                "印象": profile.get("impression", ""),
+                "本人自述" if config["dynamic_enabled"] else "印象": profile.get(
+                    "impression", ""
+                ),
             }
+            if config["dynamic_enabled"] and profile.get("dynamic_impression"):
+                data["咕咕的印象（模型归纳）"] = profile["dynamic_impression"]
     if scope.group_id and query.strip():
         docs = [
             f"群档 · {item['topic']}：{item['text']}"

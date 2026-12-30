@@ -25,12 +25,12 @@ _KINDS = {
     "users": (
         "user_profiles",
         ("platform", "user_id"),
-        ("name", "likes", "impression"),
+        ("name", "likes", "impression", "dynamic_impression"),
     ),
     "members": (
         "group_members",
         ("platform", "group_id", "user_id"),
-        ("name", "likes", "impression"),
+        ("name", "likes", "impression", "dynamic_impression"),
     ),
     "facts": ("group_profiles", ("platform", "group_id", "topic"), ("text",)),
     "events": (
@@ -117,8 +117,8 @@ async def dispatch(ctx: ModuleContext, body: dict, config: dict) -> dict:
             raise ValueError("关键词无效。")
         if keyword:
             if "likes" in fields:
-                search = "instr(name, ?) OR instr(impression, ?) OR EXISTS (SELECT 1 FROM json_each(likes) WHERE instr(value, ?))"
-                params.append(keyword)
+                search = "instr(name, ?) OR instr(impression, ?) OR instr(dynamic_impression, ?) OR EXISTS (SELECT 1 FROM json_each(likes) WHERE instr(value, ?))"
+                params.extend((keyword, keyword))
             elif kind == "facts":
                 search = "instr(topic, ?) OR instr(text, ?)"
             else:
@@ -159,7 +159,7 @@ async def dispatch(ctx: ModuleContext, body: dict, config: dict) -> dict:
         or body.keys() != {"action", "kind", "row", "confirm"}
         or body.get("confirm") is not True
         or not isinstance(row, dict)
-        or row.keys() != expected
+        or row.keys() not in (expected, expected - {"dynamic_impression"})
     ):
         raise ValueError("请提供完整记录并明确确认操作。")
     if not creating and (
@@ -213,7 +213,10 @@ async def dispatch(ctx: ModuleContext, body: dict, config: dict) -> dict:
         elif old is None or old["updated_at"] != row["updated_at"]:
             raise VersionConflict("记录不存在、已过期或已变更，请刷新。")
         if action == "delete":
-            if _public(old) != row:
+            snapshot = _public(old)
+            if "dynamic_impression" not in row:
+                snapshot.pop("dynamic_impression", None)
+            if snapshot != row:
                 raise VersionConflict("删除内容与当前记录不符，请刷新。")
             db.execute(f"DELETE FROM {table} WHERE {where}", target)
             _revision(db)
@@ -231,6 +234,17 @@ async def dispatch(ctx: ModuleContext, body: dict, config: dict) -> dict:
                 raise ValueError("偏好不能重复，清空档案请使用删除。")
             _check_profile(name, likes, impression, group=kind == "members")
             values = (name, json.dumps(likes, ensure_ascii=False), impression)
+            # 旧客户端只提交自述；更正自述时不得把随表单带回的旧归纳继续保留。
+            previous = "" if creating else old["dynamic_impression"]
+            dynamic = row.get("dynamic_impression", previous)
+            if dynamic != "":
+                dynamic = _text(dynamic, 160)
+            if not creating:
+                if values == (old["name"], old["likes"], old["impression"]):
+                    now = old["updated_at"]
+                elif dynamic == previous:
+                    dynamic = ""
+            values += (dynamic,)
             before = "" if creating else "".join(old[field] for field in fields)
             after = "".join(values)
         else:
@@ -260,6 +274,8 @@ async def dispatch(ctx: ModuleContext, body: dict, config: dict) -> dict:
             )
         else:
             assignments = ", ".join(f"{field}=?" for field in fields)
+            if "likes" in fields:
+                assignments += ", dynamic_turns=0"
             db.execute(
                 f"UPDATE {table} SET {assignments}, updated_at=?, version=?, source='admin' WHERE {where}",
                 (*values, now, _revision(db), *target),

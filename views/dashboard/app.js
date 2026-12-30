@@ -679,7 +679,10 @@
         else await loadShortMemory(state.memory.shortUmo || state.memory.shortInput);
       } else if (tab === 'kb') {
         await Promise.all([loadKnowledgeBase(false), loadOverview(false)]);
-        renderKbContent();
+        // 群名可能晚于知识库返回，避免重绘已开始输入的调试表单。
+        refreshKbGroupSubviews();
+        const bindings = $('#kb-group-bindings-table');
+        if (bindings) bindings.innerHTML = renderKbGroupBindingsTableHTML();
       } else if (tab === 'air') {
         await loadAirReader(false);
         if (!state.overview.data) {
@@ -2438,7 +2441,8 @@
         for (const row of rows) {
           const identity = [row.platform, row.group_id && `群 ${row.group_id}`, row.user_id && `用户 ${row.user_id}`,
             row.topic && `主题 ${row.topic}`, row.id && `事件 ${row.id}`].filter(Boolean).join(' · ');
-          const body = row.likes ? `印象：${row.impression || '未设置'}\n称呼：${row.name || '未设置'}\n偏好：${row.likes.join('、') || '未设置'}` : row.text;
+          const profile = kind === 'users' || kind === 'members';
+          const body = profile ? `本人自述：${row.impression || '未设置'}\n称呼：${row.name || '未设置'}\n偏好：${row.likes.join('、') || '未设置'}` : row.text;
           const card = document.createElement('article');
           card.className = 'memory-item';
           card.innerHTML = `
@@ -2446,6 +2450,8 @@
               ${row.pinned ? '<span class="badge badge-primary">置顶</span>' : ''}
               ${row.minor ? '<span class="badge badge-neutral">小事</span>' : ''}</div>
             <div class="memory-text">${esc(body)}</div>
+            ${profile ? `<div class="layered-dynamic"><div class="small muted">动态印象 · 模型归纳，非事实</div>
+              <div class="memory-text">${esc(row.dynamic_impression || '未设置')}</div></div>` : ''}
             <div class="memory-meta"><span class="small muted">更新于 ${esc(fmtTime(row.updated_at))}</span>
               <div class="card-actions">
                 <button class="btn btn-secondary btn-sm">编辑</button>
@@ -2484,10 +2490,16 @@
       }
       if (editing) {
         inputs += profile ? `
-          <label>印象（最多 160 字）<textarea class="textarea" name="impression" rows="3">${esc(row.impression)}</textarea></label>
+          <label>本人自述（最多 160 字）<textarea class="textarea" name="impression" rows="3">${esc(row.impression)}</textarea></label>
           <label>称呼<input class="input" name="nickname" value="${esc(row.name)}"></label>
           <label>偏好（每行一项，最多 20 项）<textarea class="textarea" name="likes" rows="3">${esc(row.likes?.join('\n'))}</textarea></label>
-          <div class="small muted">称呼与每项偏好最多 32 字，档案内容共限 ${kind === 'users' ? 2048 : 512} 字节。</div>` : `
+          <div class="small muted">称呼与每项偏好最多 32 字，以上三项合计限 ${kind === 'users' ? 2048 : 512} 字节。</div>
+          <div class="layered-dynamic">
+            <div class="memory-meta"><label for="layered-dynamic">动态印象（选填，最多 160 字）</label>
+              <button type="button" class="btn btn-ghost btn-sm" id="layered-clear-dynamic">清空动态印象</button></div>
+            <textarea class="textarea" id="layered-dynamic" name="dynamic_impression" rows="3" aria-describedby="layered-dynamic-hint">${esc(row.dynamic_impression)}</textarea>
+            <div class="small muted" id="layered-dynamic-hint">模型归纳，非事实。可直接纠正或清空后保存。修改本人自述、称呼或偏好时，未纠正的旧印象会自动清空。</div>
+          </div>` : `
           <label>正文（最多 200 字）<textarea class="textarea" name="text" rows="5" required>${esc(row.text)}</textarea></label>`;
         if (kind === 'events') inputs += `<div class="memory-tags">
           <label><input type="checkbox" name="pinned" ${row.pinned ? 'checked' : ''}> 置顶</label>
@@ -2515,6 +2527,11 @@
         error.textContent = '有未保存的修改，确定放弃吗？';
       }
       dialog.oncancel = cancel;
+      if (editing && profile) $('#layered-clear-dynamic').onclick = () => {
+        f.dynamic_impression.value = '';
+        f.dynamic_impression.dispatchEvent(new Event('input', { bubbles: true }));
+        f.dynamic_impression.focus();
+      };
       form.querySelector('.btn-secondary').onclick = cancel;
       discard.onclick = closeDialog;
       form.oninput = () => {
@@ -2541,12 +2558,15 @@
         if (editing && profile) {
           const name = f.nickname.value.trim(), likes = f.likes.value.split('\n').map(v => v.trim()).filter(Boolean);
           const impression = f.impression.value.trim();
-          if (!name && !likes.length && !impression) return invalid('请填写印象、称呼或偏好。');
-          if ([...impression].length > 160) return invalid('印象最多 160 字。');
+          const dynamic = f.dynamic_impression.value.trim();
+          if (!name && !likes.length && !impression) return invalid('请填写本人自述、称呼或偏好，不能仅保留动态印象。');
+          if ([...impression].length > 160) return invalid('本人自述最多 160 字。');
+          if ([...dynamic].length > 160) return invalid('动态印象最多 160 字。');
           if (new Set(likes).size !== likes.length) return invalid('偏好有重复项，请合并后再保存。');
           if (likes.length > 20 || [name, ...likes].some(v => [...v].length > 32)) return invalid('称呼与每项偏好最多 32 字，偏好最多 20 项。');
           if (new Blob([name, ...likes, impression]).size > (kind === 'users' ? 2048 : 512)) return invalid('档案超出字节限制，请精简印象、称呼或偏好。');
           Object.assign(body.row, { name, likes, impression });
+          if (dynamic || 'dynamic_impression' in row) body.row.dynamic_impression = dynamic;
         } else if (editing) {
           const text = f.text.value.trim();
           if (!text || [...text].length > 200) return invalid('请输入 1 至 200 字正文。');
@@ -3539,6 +3559,22 @@
         </div>
       </div>
 
+      <form class="card" id="kb-debug" autocomplete="off">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">${icon('search')} 检索调试</h3>
+            <p class="card-desc">按已保存的绑定检索，不调用对话模型。可能调用 Embedding / Rerank 服务并产生费用，请勿输入敏感信息。</p>
+          </div>
+          <button class="btn btn-secondary btn-sm" type="reset">清空</button>
+        </div>
+        <div class="form-row">
+          <label class="field-label">测试问题（最多 300 字）<input class="input" name="query" placeholder="输入要在知识库中查找的内容" required></label>
+          <label class="field-label">群号（留空使用全局绑定）<input class="input" name="group_id" list="kb-group-datalist" placeholder="输入或选择群号"></label>
+          <button class="btn btn-primary" type="submit">开始检索</button>
+        </div>
+        <div id="kb-debug-results" aria-live="polite"></div>
+      </form>
+
       <div class="card" id="kb-global-card">
         <div class="card-header">
           <div>
@@ -3584,6 +3620,63 @@
       </div>
     `;
     refreshKbGlobalFooterUI();
+
+    // 输入与结果只保留在当前表单；切页、重绘或编辑条件后丢弃在途响应。
+    const form = $('#kb-debug'), output = $('#kb-debug-results');
+    const submit = form.querySelector('[type="submit"]');
+    let seq = 0;
+    form.oninput = form.onreset = () => {
+      seq++;
+      submit.disabled = false;
+      output.replaceChildren();
+    };
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      if (submit.disabled || !form.isConnected) return;
+      const query = form.elements.query.value.trim(), group_id = form.elements.group_id.value.trim();
+      if (!query || [...query].length > 300) {
+        output.textContent = '请输入 1 至 300 字的测试问题。';
+        return;
+      }
+      if ([...group_id].length > 128 || /[\s\p{C}]/u.test(group_id)) {
+        output.textContent = '群号最多 128 字，不能包含空白或不可打印字符。';
+        return;
+      }
+      const token = ++seq;
+      submit.disabled = true;
+      output.innerHTML = loadingBlock('正在检索…');
+      try {
+        const data = await apiPost('kb/debug', { query, group_id });
+        if (token !== seq || !form.isConnected) return;
+        const { status, message, mode, kb_names, top_k, elapsed_ms, context_chars, results } = data;
+        const states = {
+          hit: ['success', '命中'], empty: ['neutral', '未命中'], unbound: ['warn', '未绑定知识库'],
+          disabled: ['warn', '检索未启用'], timeout: ['danger', '检索超时'],
+          error: ['danger', '检索失败'], unavailable: ['danger', '检索服务不可用'],
+        };
+        if (!Object.hasOwn(states, status)) throw Error();
+        const [tone, label] = states[status];
+        const summary = [group_id ? `群 ${group_id}` : '全局',
+          mode === 'agentic' ? '模型按需查询' : mode === 'auto_inject' ? '自动注入' : '',
+          kb_names?.length && `知识库：${kb_names.join('、')}`, Number.isFinite(top_k) && `Top K：${top_k}`,
+          Number.isFinite(elapsed_ms) && `${elapsed_ms} ms`, Number.isFinite(context_chars) && `上下文 ${context_chars} 字`,
+        ].filter(Boolean).join(' · ');
+        const hits = status === 'hit' ? results : [];
+        if (status === 'hit' && (!hits.length || hits.some(r => !r.text?.trim()))) throw Error();
+        output.innerHTML = `<div class="memory-tags"><span class="badge badge-${tone}">${label}</span>${esc(message)}</div>
+          <div class="small muted">${esc(summary)}</div>${hits.map((r, i) => {
+            const meta = [r.kb_name, r.source && `来源：${r.source}`,
+              (r.chunk_id || r.chunk_id === 0) && `编号：${r.chunk_id}`, Number.isFinite(r.score) && `分数：${r.score}`,
+            ].filter(Boolean).join(' · ');
+            return `<details ${i === 0 ? 'open' : ''}><summary>结果 ${i + 1}${meta ? ` · ${esc(meta)}` : ''}</summary>
+              <div class="memory-text">${esc(r.text)}</div></details>`;
+          }).join('')}`;
+      } catch {
+        if (token === seq && form.isConnected) output.textContent = '检索失败，请检查服务状态后重试。';
+      } finally {
+        if (token === seq) submit.disabled = false;
+      }
+    };
   }
 
   function refreshKbGlobalFooterUI() {

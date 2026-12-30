@@ -18,6 +18,7 @@ from astrbot.api.web import error_response, json_response, request
 from astrbot.core.star.star_tools import StarTools
 
 from .gate_engine import PLUGIN_NAME
+from .kb_debug import retrieve_preview
 from .sdk import _write_module_config
 
 logger = logging.getLogger("paper_gate.web_api")
@@ -1217,6 +1218,38 @@ class GateWebAPI:
         except Exception as exc:
             logger.error("get_kb_info 失败: %s\n%s", exc, traceback.format_exc())
             return self._bad("内部错误", status_code=500)
+
+    async def debug_kb(self) -> Any:
+        """由 Dashboard 插件管理路由鉴权，只读检索当前绑定，不发起聊天。"""
+        media_type = (request.content_type or "").partition(";")[0].strip().lower()
+        body = await self._json_body() if media_type == "application/json" else None
+        query = body.get("query") if body else None
+        group = body.get("group_id", "") if body else ""
+        if body is None or body.keys() - {"query", "group_id"}:
+            response = self._bad("请提交仅含 query 和可选 group_id 的 JSON 对象")
+        elif not isinstance(query, str) or not query.strip() or len(query) > 300:
+            response = self._bad("query 必须是 1~300 字符的非空文本")
+        elif (
+            not isinstance(group, str)
+            or len(group) > 128
+            or not group.strip().isprintable()
+            or any(c.isspace() for c in group.strip())
+        ):
+            response = self._bad(
+                "group_id 必须是最多 128 字符的群号字符串，留空表示全局"
+            )
+        else:
+            try:
+                response = self._ok(
+                    await retrieve_preview(
+                        self.gate, self._kb_config_view, query.strip(), group.strip()
+                    )
+                )
+            except Exception:
+                logger.error("知识库调试服务异常")
+                response = self._bad("知识库调试服务异常", 500)
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     async def update_kb(self) -> Any:
         """更新知识库绑定（set_bindings）与检索模式配置（set_config）。"""

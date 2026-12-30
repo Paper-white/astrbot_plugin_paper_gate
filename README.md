@@ -138,6 +138,12 @@
 
 独立数据库位于 `data/plugin_data/paper_gate/modules/layered_memory/layered_memory.db`。删除档案不会撤回已发消息，也不会抹除已有会话历史。备份 SQLite 时请用一致性备份，不要只备份旧记忆 JSON。
 
+### 动态印象（默认关闭）
+
+「附属模块 → 分层记忆 → 配置」中可启用动态印象。请先向用户说明并取得同意。它根据当前范围内已有的称呼、偏好和本人自述作一句话归纳，不抓取群聊原文或其他成员档案。归纳单独保存在 `dynamic_impression`，不是用户确认过的事实。`/档案 印象` 将其与本人自述分开显示；管理员可在分层记忆页面纠正或清空。关闭不删除数据。
+
+默认累计 12 轮有效对话，冷却 24 小时。资料不变且已有摘要时不重复请求；资料更新后旧归纳失效。仅在启用且满足条件时使用后台对话模型，可能产生费用，统计来源为 `impression`。首次访问会将分层库升级到 v3，升级前请做 SQLite 一致性备份；若需回退代码，也应恢复对应备份。
+
 ### 分层召回与模型诊断
 
 在「附属模块 → 分层记忆 → 配置」管理召回。使用时需要开启长期记忆并在目标会话放行模块。普通聊天按当前发送者匹配称呼与偏好，群聊只用本群成员补充，不回退到私聊档案。读空气不读取成员档案。召回的内容会随本轮请求发给对话模型；不希望这样使用时关闭分层召回。
@@ -172,6 +178,13 @@
 - `/help mem`（或 `/help 记忆`）：个人档案和群事件簿。
 
 隐式静默群不回应 `/help`。管理员请用 `/gate help` 查看门禁管理指令。帮助别名不改变模块名，例如放行交易行仍用 `/gate allow wow_market`。
+
+### Markdown 单图输出（默认关闭）
+
+- 插件配置 `render_help` 控制 `/help`、`/帮助` 和模块详情，`render_stats` 控制 `/stats`。图片与文本沿用同一套门禁和权限过滤。
+- 在「附属模块」中分别打开拍卖行或分层记忆的 `render_markdown`，可将成功的 `/ah` 系列报告或 `/档案 印象` 转为一张 PNG。普通对话、LLM 工具返回值和已有图文消息链不会被全局转换。
+- 本地使用 Pillow 与 markdown-it-py，需安装可用中文字体。关闭时不绘图；缺依赖、队列满、文档超限或渲染失败时退回原文。已经交给平台的图片不会因为送达状态不明再补发一次。
+- 模块作者在 `CONFIG_SCHEMA` 声明 `render_markdown` 布尔项，并用 `yield ctx.markdown(markdown_text, fallback=plain_text)` 返回完整报告。普通 `str` 保持文本。不要将用户提供的路径、URL 当作图片资源读取。
 
 ## 五、读空气模块 `air_reader` 使用指南
 
@@ -213,6 +226,8 @@
 - **静默群提示**：群聊默认开启隐式静默，隐式静默群会在管道最前端拦截除 `/gate` 外的消息；需先通过 WebUI 面板或管理员执行 `/gate allow wow_market <群号>` 给该群建桶放行后，`/ah` 与大脑工具才会生效。
 
 ## 知识库绑定（桥接 AstrBot 原生知识库）
+
+**检索调试**：在「知识库」页面输入问题，群号留空按全局绑定检索，指定群号时使用该群的有效绑定。返回的是原生检索片段，不是模型回答。可以检查来源、分块编号、耗时及服务返回的相关度分数；缺少分数不代表零分。不会向群里发消息，也不请求聊天模型，但知识库配置的嵌入和重排可能产生费用。请勿将带私密内容的检索结果公开转发。
 
 **建库与绑定是两步。** 上传文档并确认有分块后，还要在 Paper Gate 的「知识库」页面选择全局或目标群。全局绑定会面向私聊及继承全局的群，含私密资料的库不要设为全局。`agentic` 由模型决定是否调用 `paper_gate_kb_search`；从工具记录核实是否实际查库。本次没检索到某个链接不代表全库没有，超时或服务异常也不算未命中。工具执行前和返回前都会复查授权。
 
@@ -372,6 +387,7 @@ if brain is not None:
 | GET | `/paper_gate/air_reader` | 获取读空气配置、群缓冲状态及增强群状态 `group_states` / 策略说明 `policy_note` |
 | POST | `/paper_gate/air_reader/update` | 读空气控制，`action` 为 `set_group`（`group_id` + `enabled`）、`toggle_group`（门禁+白名单联动开关）或 `save_config`（`config`） |
 | GET | `/paper_gate/kb` | 获取知识库列表与全局/按群绑定配置，返回 `{kbs: [{kb_id, name, description, doc_count, chunk_count}], bindings: {global, groups}, config: {kb_enabled, kb_mode, kb_top_k}}` |
+| POST | `/paper_gate/kb/debug` | 管理端只读预览，提交 `query`（1–300 字）和可选 `group_id`。查看 `data.status` 区分命中、无结果、未绑定、已关闭、超时及服务异常。每条片段最多预览 2000 字。 |
 | POST | `/paper_gate/kb/update` | 更新知识库绑定与检索模式配置：`action="set_bindings"`（`scope_type` 为 `global`/`group`，群传 `group_id`，`inherit=true` 恢复继承全局，`inherit=false` 传 `kb_names` 字符串数组）或 `action="set_config"`（可选 `kb_enabled`/`kb_mode`/`kb_top_k`，至少传一个） |
 
 **响应信封：**

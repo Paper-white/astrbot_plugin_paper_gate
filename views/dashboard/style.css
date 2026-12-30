@@ -970,6 +970,14 @@ table.pg-table { width: 100%; border-collapse: collapse; font-size: 12.5px; min-
   background: linear-gradient(135deg, var(--pg-warn-bg), color-mix(in srgb, var(--pg-surface) 80%, var(--pg-warn-bg)));
 }
 .kb-group-picker { max-width: 340px; }
+#kb-debug .form-row { align-items: end; }
+#kb-debug label { flex: 1 1 180px; min-width: 0; margin: 0; }
+#kb-debug label:first-child { flex: 3 1 260px; }
+#kb-debug .input { margin-top: 5px; }
+#kb-debug-results:not(:empty) { display: grid; gap: 9px; margin-top: 14px; font-size: 13px; overflow-wrap: anywhere; }
+#kb-debug-results details, .layered-dynamic { background: var(--pg-surface-2); border-radius: 9px; padding: 10px 12px; }
+#kb-debug-results summary { cursor: pointer; color: var(--pg-primary); font-weight: 600; }
+#kb-debug-results .memory-text { margin-top: 8px; max-height: 22rem; overflow: auto; }
 .kb-badge-wrap { white-space: normal; border-radius: 8px; line-height: 1.5; text-align: left; }
 
 @media (max-width: 900px) {

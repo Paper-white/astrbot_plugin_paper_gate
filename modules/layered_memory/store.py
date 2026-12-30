@@ -16,7 +16,7 @@ from uuid import uuid4
 from .scope import Scope
 
 _APP_ID = 0x50474C4D  # PGLM
-_VERSION = 2
+_VERSION = 3
 _SCHEMA_V1 = (
     "CREATE TABLE revision (value INTEGER NOT NULL)",
     "INSERT INTO revision VALUES (0)",
@@ -46,6 +46,15 @@ _UPGRADE_V2 = (
     "ALTER TABLE group_events ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE group_events ADD COLUMN minor INTEGER NOT NULL DEFAULT 0",
     "CREATE INDEX event_expiry ON group_events(updated_at) WHERE pinned=0",
+)
+_UPGRADE_V3 = tuple(
+    f"ALTER TABLE {table} ADD COLUMN {column}"
+    for table in ("user_profiles", "group_members")
+    for column in (
+        "dynamic_impression TEXT NOT NULL DEFAULT ''",
+        "dynamic_turns INTEGER NOT NULL DEFAULT 0",
+        "dynamic_at REAL",
+    )
 )
 
 
@@ -96,6 +105,16 @@ def _validate(scope: Scope) -> None:
             raise ValueError("会话标识无效。")
     if not scope.platform or not scope.user_id:
         raise ValueError("缺少平台实例或用户标识。")
+
+
+def _profile_target(scope: Scope) -> tuple[str, tuple[str, ...], tuple[str, ...], str]:
+    _validate(scope)
+    if scope.group_id:
+        table, columns = "group_members", ("platform", "group_id", "user_id")
+    else:
+        table, columns = "user_profiles", ("platform", "user_id")
+    key = tuple(getattr(scope, column) for column in columns)
+    return table, columns, key, " AND ".join(f"{column}=?" for column in columns)
 
 
 def _group(scope: Scope, *, write: bool = False) -> tuple[str, str]:
@@ -212,6 +231,10 @@ class LayeredStore:
             if (app, version) == (_APP_ID, 1):
                 for statement in _UPGRADE_V2:
                     db.execute(statement)
+                version = 2
+            if (app, version) == (_APP_ID, 2):
+                for statement in _UPGRADE_V3:
+                    db.execute(statement)
                 db.execute(f"PRAGMA user_version={_VERSION}")
             elif (app, version) != (_APP_ID, _VERSION):
                 raise ValueError("分层记忆数据库标识或版本不兼容，已停止操作。")
@@ -308,6 +331,108 @@ class LayeredStore:
         profile, _ = await self._profile(scope)
         return profile
 
+    async def note_interaction(
+        self, scope: Scope, *, min_turns: int, cooldown_seconds: int
+    ) -> dict | None:
+        """为已放行的本人回合计数，满足门槛时在写锁内预占归纳机会。
+
+        Returns:
+            仅含当前本人资料和预占版本的快照；无资料、已有摘要或未到期返回 None。
+        """
+        table, _, key, where = _profile_target(scope)
+        if (
+            type(min_turns) is not int
+            or min_turns < 1
+            or type(cooldown_seconds) is not int
+            or cooldown_seconds < 0
+        ):
+            raise ValueError("归纳门槛应为正整数，冷却秒数应为非负整数。")
+
+        def note(db: sqlite3.Connection) -> dict | None:
+            row = db.execute(
+                f"SELECT name, likes, impression, dynamic_turns, dynamic_at FROM {table} "
+                f"WHERE {where} AND dynamic_impression=''",
+                key,
+            ).fetchone()
+            if not row:
+                return None
+            likes = json.loads(row["likes"])
+            if (
+                not (row["name"] or likes or row["impression"])
+                or _used_bytes(db) >= self.hard_bytes
+            ):
+                return None
+            now, last = time(), row["dynamic_at"]
+            turns = row["dynamic_turns"] + 1
+            if turns < min_turns or (
+                last is not None and now - last < cooldown_seconds
+            ):
+                db.execute(
+                    f"UPDATE {table} SET dynamic_turns=? WHERE {where}", (turns, *key)
+                )
+                self._check_hard_limit(db)
+                return None
+            # 慢请求跨过下次冷却期时，旧结果不得覆盖新的归纳任务。
+            version = _revision(db)
+            db.execute(
+                f"UPDATE {table} SET dynamic_turns=0, dynamic_at=?, version=? WHERE {where}",
+                (now, version, *key),
+            )
+            self._check_hard_limit(db)
+            return {
+                "name": row["name"],
+                "likes": likes,
+                "impression": row["impression"],
+                "dynamic_impression": "",
+                "version": version,
+            }
+
+        return await asyncio.to_thread(self._run, note)
+
+    async def save_dynamic(
+        self,
+        scope: Scope,
+        text: str,
+        *,
+        expected_version: int,
+        guard: Callable[[], bool],
+    ) -> bool:
+        """仅回写当前本人资料的独立摘要，不刷新自述和偏好确认时间。
+
+        Returns:
+            本人档案不存在、版本变化或授权失效时丢弃结果并返回 False。
+        """
+        table, _, key, where = _profile_target(scope)
+        if (
+            not callable(guard)
+            or type(expected_version) is not int
+            or not 0 < expected_version < 2**63
+        ):
+            return False
+        text = _text(text, 160)
+
+        def save(db: sqlite3.Connection) -> bool:
+            row = db.execute(
+                f"SELECT dynamic_impression FROM {table} WHERE {where} AND version=? "
+                "AND (name<>'' OR likes<>'[]' OR impression<>'')",
+                (*key, expected_version),
+            ).fetchone()
+            if not row:
+                return False
+            growth = self._check_growth(db, row[0], text)
+            db.execute(
+                f"UPDATE {table} SET dynamic_impression=?, dynamic_turns=0, version=? WHERE {where}",
+                (text, _revision(db), *key),
+            )
+            if growth:
+                self._check_hard_limit(db)
+            return True
+
+        try:
+            return await asyncio.to_thread(self._run, save, guard=guard)
+        except PermissionError:
+            return False
+
     async def remember(
         self,
         scope: Scope,
@@ -359,18 +484,11 @@ class LayeredStore:
         expected: int | None = None,
         guard: Callable[[], bool] | None = None,
     ) -> tuple[dict, bool]:
-        _validate(scope)
-        if scope.group_id:
-            table, columns = "group_members", ("platform", "group_id", "user_id")
-            key = (scope.platform, scope.group_id, scope.user_id)
-        else:
-            table, columns = "user_profiles", ("platform", "user_id")
-            key = (scope.platform, scope.user_id)
-        where = " AND ".join(f"{column}=?" for column in columns)
+        table, columns, key, where = _profile_target(scope)
 
         def apply(db: sqlite3.Connection) -> tuple[dict, bool]:
             row = db.execute(
-                f"SELECT name, likes, version, impression FROM {table} WHERE {where}",
+                f"SELECT name, likes, version, impression, dynamic_impression FROM {table} WHERE {where}",
                 key,
             ).fetchone()
             name, likes, version = (
@@ -382,6 +500,7 @@ class LayeredStore:
                 "likes": likes,
                 "version": version,
                 "impression": impression,
+                "dynamic_impression": row[4] if row else "",
             }
             if expected is not None and (
                 type(expected) is not int or expected != version
@@ -414,17 +533,26 @@ class LayeredStore:
             if not name and not likes and not impression:
                 db.execute(f"DELETE FROM {table} WHERE {where}", key)
                 _revision(db)
-                return {"name": "", "likes": [], "version": 0, "impression": ""}, True
+                return {
+                    "name": "",
+                    "likes": [],
+                    "version": 0,
+                    "impression": "",
+                    "dynamic_impression": "",
+                }, True
             _check_profile(name, likes, impression, group=bool(scope.group_id))
             encoded = json.dumps(likes, ensure_ascii=False)
             growth = self._check_growth(
-                db, row[0] + row[1] + row[3] if row else "", name + encoded + impression
+                db,
+                row[0] + row[1] + row[3] + row[4] if row else "",
+                name + encoded + impression,
             )
             version = _revision(db)
             db.execute(
                 f"INSERT INTO {table} ({','.join(columns)}, name, likes, impression, updated_at, version, source) "
                 f"VALUES ({'?, ' * len(key)}?, ?, ?, ?, ?, 'command') "
                 "ON CONFLICT DO UPDATE SET name=excluded.name, likes=excluded.likes, impression=excluded.impression, "
+                "dynamic_impression='', dynamic_turns=0, "
                 "updated_at=excluded.updated_at, version=excluded.version, source=excluded.source",
                 (*key, name, encoded, impression, time(), version),
             )
@@ -435,6 +563,7 @@ class LayeredStore:
                 "likes": likes,
                 "version": version,
                 "impression": impression,
+                "dynamic_impression": "",
             }, True
 
         return await asyncio.to_thread(self._run, apply, write=bool(field), guard=guard)

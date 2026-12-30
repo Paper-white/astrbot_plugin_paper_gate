@@ -806,6 +806,29 @@ class BrainService:
                     self._reflect_turn_counter[umo] = 0
                     task = asyncio.create_task(self._auto_reflect_bg(event, umo))
                     self._track_task(task)
+            if (
+                not allow_prefix
+                and rec.get("air") is None
+                and rec.get("event_id") == id(event)
+                and rec.get("query")
+                == str(getattr(event, "message_str", "") or "").strip()
+                and umo == event.unified_msg_origin
+                and event.get_extra("_paper_gate_usage_status")
+                not in ("error", "cancelled", "timeout")
+                and self._memory_cfg().get("enable_long_term", True)
+            ):
+                loader = getattr(self.master, "loader", None)
+                mod = getattr(loader, "modules", {}).get("layered_memory")
+                schedule = getattr(
+                    getattr(mod, "module_obj", None), "schedule_impression", None
+                )
+                if callable(schedule) and self.memory.valid_memory_event(event):
+                    try:
+                        task = schedule(loader._build_context("layered_memory"), event)
+                        if task is not None:
+                            self._track_task(task)
+                    except Exception as exc:
+                        self.logger.warning("动态印象调度失败：%s", type(exc).__name__)
         except Exception as exc:
             # 回写/后台触发失败绝不能影响已生成的回复正常发给用户
             logger = self.logger or logging.getLogger("paper_gate.brain")

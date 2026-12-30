@@ -11,6 +11,7 @@ import json
 import os
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -43,6 +44,14 @@ def _replace_config(path: Path, content: bytes) -> None:
         raise
 
 
+@dataclass(frozen=True, slots=True)
+class MarkdownResult:
+    """显式单图请求；未指定纯文本退路时原样发送 text。"""
+
+    text: str
+    fallback: str | None = None
+
+
 class ModuleContext:
     """总控传给附属模块 handler 或生命周期钩子的上下文对象。
 
@@ -65,6 +74,10 @@ class ModuleContext:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.brain = brain
+
+    def markdown(self, text: str, *, fallback: str | None = None) -> MarkdownResult:
+        """保留原文，由总控按本模块 render_markdown 开关决定是否渲染。"""
+        return MarkdownResult(text, fallback)
 
     @property
     def _config_path(self) -> Path:
@@ -204,6 +217,7 @@ __all__ = [
     "CONTINUE",
     "STOP",
     "AstrMessageEvent",
+    "MarkdownResult",
     "ModuleContext",
     "command",
     "on_message",

@@ -67,6 +67,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "default_cache_ttl_sec": 300,
     # 是否读取系统代理（千岛为国内站点，默认 False 直连更稳）
     "trust_env_proxy": False,
+    "render_markdown": False,
 }
 
 CONFIG_SCHEMA = {
@@ -107,12 +108,19 @@ CONFIG_SCHEMA = {
         "description": "部分接口有独立缓存时长，修改后仅影响新写入的缓存。",
     },
     "trust_env_proxy": {"type": "boolean", "label": "使用系统代理", "default": False},
+    "render_markdown": {
+        "type": "boolean",
+        "label": "将拍卖行报告渲染为 Markdown 图片",
+        "default": False,
+        "description": "仅转换查询成功的报告和 /ah help；渲染失败时返回原文。",
+    },
 }
 
 # 模块级服务单例：on_load 创建，on_unload 关闭，供指令与 get_llm_tools 共用缓存
 _service: WowMarketService | None = None
 _client: MarketAPIClient | None = None
 _unloaded = False
+_render_markdown = False
 _retiring: dict[asyncio.Task[None], MarketAPIClient] = {}
 
 
@@ -167,7 +175,7 @@ def _retired(task: asyncio.Task[None]) -> None:
 
 async def apply_config(ctx: ModuleContext, config: dict[str, Any]) -> None:
     """保留指令和工具共用的服务；仅在连接或并发参数变动时切换客户端。"""
-    global _client
+    global _client, _render_markdown
     if _unloaded or _client is None or _service is None:
         raise RuntimeError("拍卖行模块未初始化")
     cfg = DEFAULT_CONFIG | config
@@ -188,11 +196,12 @@ async def apply_config(ctx: ModuleContext, config: dict[str, Any]) -> None:
         old.min_interval = float(cfg["min_interval_sec"])
         old.default_ttl = int(cfg["default_cache_ttl_sec"])
     _service.default_market = market
+    _render_markdown = cfg["render_markdown"] is True
 
 
 def _get_or_init_service(ctx: ModuleContext) -> WowMarketService:
     """惰性获取或初始化模块行情服务（兼容直接调用指令而未经 on_load 的测试场景）。"""
-    global _service, _client
+    global _service, _client, _render_markdown
     if _unloaded:
         raise MarketAPIError("拍卖行模块已卸载")
     if _service is not None and _client is not None and not _client._closed:
@@ -204,6 +213,7 @@ def _get_or_init_service(ctx: ModuleContext) -> WowMarketService:
     except ValueError:
         default_mk = "pvp-alliance"
     _service = WowMarketService(_client, default_market=default_mk)
+    _render_markdown = cfg["render_markdown"] is True
     return _service
 
 
@@ -217,8 +227,9 @@ async def on_load(ctx: ModuleContext) -> None:
 
 async def on_unload(ctx: ModuleContext) -> None:
     """模块卸载钩子：关闭底层 HTTP 连接并清空单例，保证热重载干净。"""
-    global _service, _client, _unloaded
+    global _service, _client, _unloaded, _render_markdown
     _unloaded = True
+    _render_markdown = False
     client = _client
     _service = None
     _client = None
@@ -326,6 +337,32 @@ HELP = {
 }
 
 
+def _report(ctx: ModuleContext, event: Any, plain: str) -> Any:
+    """复用纯文本报告的标题、明细和来源，确保图片与降级文本使用同一份行情。"""
+    if not _render_markdown:
+        return event.plain_result(plain)
+
+    # 先转义物品名称、查询词等外部文本，避免被解释为图片、链接或 HTML。
+    title, *rows = re.sub(r"([\\`*_{}\[\]<>|~#!&])", r"\\\1", plain).splitlines()
+    lines = [f"## {title}", ""]
+    for row in rows:
+        if row.startswith("• "):
+            body = row[2:]
+            if body.startswith("/ah "):
+                usage, sep, note = body.partition(" —— ")
+                # 帮助中的命令模板是固定文本，行内代码不处理反斜杠转义。
+                usage = usage.replace(r"\[", "[").replace(r"\]", "]")
+                lines.append(f"- `{usage}`{sep}{note}")
+            else:
+                label, sep, value = body.partition("：")
+                lines.append(f"- **{label}**{sep}{value}" if sep else f"- {body}")
+        elif row.startswith("  - "):
+            lines.append(row)
+        else:
+            lines.extend(["", f"> {row}", ""])
+    return ctx.markdown("\n".join(lines).strip(), fallback=plain)
+
+
 @command(
     "ah",
     alias={"物价", "wowah"},
@@ -337,20 +374,20 @@ async def ah_command(ctx: ModuleContext, event: Any, args: list[str]):
     sub = raw_args[0].strip().lower() if raw_args else "help"
     rest = raw_args[1:]
     if sub in ("help", "帮助", "-h"):
-        yield event.plain_result("\n".join([_ah_usage(), *_AH_SHORTCUTS.values()]))
+        yield _report(ctx, event, "\n".join([_ah_usage(), *_AH_SHORTCUTS.values()]))
         return
     try:
         service = _get_or_init_service(ctx)
         if sub == "markets":
             data = await service.list_markets()
-            yield event.plain_result(render_markets_text(data))
+            plain = render_markets_text(data)
         elif sub in ("price", "p", "查价"):
             name, market = _parse_price_args(rest)
             if not name:
                 yield event.plain_result("请提供物品名称，例如：/ah price 黑莲花 联盟")
                 return
             data = await service.get_price(name, market)
-            yield event.plain_result(render_price_text(data))
+            plain = render_price_text(data)
         elif sub in ("profit", "craft", "利润", "配方"):
             name, batch, market = _parse_profit_args(rest)
             if not name:
@@ -359,7 +396,7 @@ async def ah_command(ctx: ModuleContext, event: Any, args: list[str]):
                 )
                 return
             data = await service.get_craft_calc(name, market, batch)
-            yield event.plain_result(render_craft_text(data))
+            plain = render_craft_text(data)
         elif sub in ("now", "all", "full", "综合", "行情"):
             name, batch, market = _parse_profit_args(rest)
             if not name:
@@ -368,19 +405,19 @@ async def ah_command(ctx: ModuleContext, event: Any, args: list[str]):
                 )
                 return
             data = await service.get_overview(name, market, batch)
-            yield event.plain_result(_render_overview(data))
+            plain = _render_overview(data)
         elif sub in ("mprice", "mp", "batch", "比价", "多物品"):
             items_text, market = _parse_price_args(rest)
             names = _split_item_names(items_text)
             data = await service.get_multi_price(names, market)
-            yield event.plain_result(_render_multi(data))
+            plain = _render_multi(data)
         elif sub in ("trend", "history", "走势"):
             name, market = _parse_price_args(rest)
             if not name:
                 yield event.plain_result("请提供物品名称，例如：/ah trend 黑莲花 联盟")
                 return
             data = await service.get_history(name, market, "7d")
-            yield event.plain_result(render_history_text(data))
+            plain = render_history_text(data)
         elif sub in ("deals", "捡漏"):
             _, market = _parse_price_args(rest, market_only=True)
             data = await service.get_opportunities("deals", market, 5)
@@ -394,7 +431,7 @@ async def ah_command(ctx: ModuleContext, event: Any, args: list[str]):
                 )
             lines.append("⚠️ 折扣相对 7 日均价计算，购买前请确认实际成交活跃度")
             lines.append(f"来源：{data['dataSource']}")
-            yield event.plain_result("\n".join(lines))
+            plain = "\n".join(lines)
         else:
             # 未识别子命令时默认走「现价 + 制作利润」综合查询（支持 `/ah 珍珠披风`）
             name, batch, market = _parse_profit_args(raw_args)
@@ -402,7 +439,10 @@ async def ah_command(ctx: ModuleContext, event: Any, args: list[str]):
                 yield event.plain_result("请提供物品名称，例如：/ah 珍珠披风")
                 return
             data = await service.get_overview(name, market, batch)
-            yield event.plain_result(_render_overview(data))
+            plain = _render_overview(data)
+        yield (
+            _report(ctx, event, plain) if data.get("ok") else event.plain_result(plain)
+        )
     except MarketAPIError as exc:
         logger.warning("拍卖行指令上游错误: %s", exc)
         yield event.plain_result(f"❌ 行情接口暂时不可用：{exc}")

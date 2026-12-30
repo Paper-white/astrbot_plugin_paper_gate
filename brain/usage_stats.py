@@ -19,6 +19,7 @@ _SOURCES = {
     "air_reply",
     "summary",
     "reflection",
+    "impression",
     "organize",
     "embedding",
     "rerank",
