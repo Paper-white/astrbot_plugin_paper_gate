@@ -1,7 +1,7 @@
 """Paper Gate REST Web API 处理函数。
 
 通过 main.py 在 PaperGate.__init__ 中用 context.register_web_api 以 /paper_gate/... 前缀注册。
-框架（AstrBot 4.30+）对插件扩展路由统一施加 require_plugin_scope 鉴权，
+框架（AstrBot 4.30.5）对 v1 扩展路由施加 require_plugin_scope 鉴权，旧入口要求 Dashboard 登录，
 本插件不硬编码任何 token，鉴权完全交给 Dashboard。
 """
 
@@ -545,6 +545,61 @@ class GateWebAPI:
         except Exception as exc:
             logger.error("get_memory 失败: %s\n%s", exc, traceback.format_exc())
             return self._bad("内部错误", status_code=500)
+
+    async def layered_memory(self) -> Any:
+        """通过原生插件管理入口访问当前分层记忆实例。"""
+        media_type = (request.content_type or "").partition(";")[0].strip().lower()
+        body = await self._json_body() if media_type == "application/json" else None
+        if body is None:
+            return self._bad("请求体必须是合法的 JSON 对象")
+        action = body.get("action")
+        if action not in ("list", "create", "update", "delete", "preview", "cleanup"):
+            return self._bad("不支持的分层记忆操作")
+        if action in ("create", "update", "delete", "cleanup"):
+            if body.get("confirm") is not True:
+                return self._bad("写入操作须明确确认")
+            if action == "create":
+                kind = body.get("kind")
+                if (
+                    not isinstance(kind, str)
+                    or not kind.strip()
+                    or not isinstance(body.get("row"), dict)
+                ):
+                    return self._bad("新增时须指定记忆类型和记录")
+            elif action == "cleanup":
+                revision = body.get("revision")
+                if type(revision) is not int or revision < 0:
+                    return self._bad("请先预览清理范围并提供有效 revision")
+            else:
+                row = body.get("row")
+                version = row.get("version") if isinstance(row, dict) else None
+                if type(version) is not int or version < 1:
+                    return self._bad("请提供有效的记录版本 row.version")
+
+        try:
+            loader = self.gate.loader
+            # 与卸载、重载互斥，锁内获取实例和异常类，避免静态导入旧模块。
+            async with loader._lifecycle_lock:
+                mod = loader.modules.get("layered_memory")
+                module = mod.module_obj if mod else None
+                if getattr(module, "_unloaded", False) or not callable(
+                    getattr(module, "layered_admin", None)
+                ):
+                    return self._bad("分层记忆模块未就绪", 503)
+                ctx = loader._build_context("layered_memory")
+                try:
+                    data = await module.layered_admin(ctx, body)
+                except module.VersionConflict:
+                    return self._bad("分层记忆已变化，请刷新后重新确认", 409)
+                except ValueError:
+                    return self._bad("分层记忆操作参数无效")
+            response = self._ok(data)
+            response.headers["Cache-Control"] = "no-store"
+            return response
+        except Exception:
+            # 异常文本和堆栈可能含档案内容或查询条件。
+            logger.error("分层记忆管理服务暂不可用")
+            return self._bad("分层记忆管理服务暂不可用", 503)
 
     async def update_memory(self) -> Any:
         """操作长期/短期记忆，包括手动确认全局身份锚点。"""

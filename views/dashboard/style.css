@@ -190,6 +190,7 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 .icon-btn:hover { background: var(--pg-hover); color: var(--pg-text); }
 
 .nav-list { display: flex; flex-direction: column; gap: 4px; flex: 1; }
+@media (min-width: 961px) { .nav-list { overflow-y: auto; scrollbar-width: thin; } }
 .nav-item {
   display: flex;
   align-items: center;
@@ -1066,8 +1067,27 @@ table.pg-table { width: 100%; border-collapse: collapse; font-size: 12.5px; min-
   #stats-results .stat-value { font-size: 19px; }
 }
 
-/* ---------- 模块配置 ---------- */
-#module-settings {
+/* ---------- 分层记忆 ---------- */
+#layered-page, #layered-results, #layered-dialog form { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
+#layered-page { min-width: 0; border: 0; padding: 0; margin: 0; overflow-wrap: anywhere; }
+#layered-page [hidden], #layered-results:empty { display: none; }
+#layered-page .card-title { flex-wrap: wrap; }
+#layered-summary .grid-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-bottom: 14px; }
+#layered-summary .stat-card { padding: 12px; gap: 4px; }
+#layered-summary .stat-value { font-size: 20px; }
+#layered-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr)); gap: 10px; align-items: end; }
+#layered-page label { font-size: 13px; min-width: 0; }
+#layered-page :is(.input, .textarea, .select) { margin-top: 4px; }
+#layered-page input[type="checkbox"] { accent-color: var(--pg-primary); }
+#layered-dialog .card-actions { justify-content: flex-end; position: sticky; bottom: 0; background: var(--pg-surface); padding-top: 6px; }
+#layered-dialog .form-grid { grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); }
+#layered-error { color: var(--pg-danger); }
+@media (max-width: 600px) {
+  #layered-summary .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* ---------- 模块配置与记忆弹窗 ---------- */
+#module-settings, #layered-dialog {
   width: min(580px, 94vw);
   max-height: 90dvh;
   border: 1px solid var(--pg-border);
@@ -1078,7 +1098,7 @@ table.pg-table { width: 100%; border-collapse: collapse; font-size: 12.5px; min-
   overflow-wrap: anywhere;
   padding: 18px;
 }
-#module-settings::backdrop { background: var(--pg-overlay); }
+#module-settings::backdrop, #layered-dialog::backdrop { background: var(--pg-overlay); }
 #module-settings [hidden] { display: none; }
 #module-settings .card-header { align-items: center; }
 #module-settings .card-actions { justify-content: flex-end; }

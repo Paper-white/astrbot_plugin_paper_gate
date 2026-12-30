@@ -1,56 +1,93 @@
-"""仅按明确指令维护本人档案、本群补充和群公共记忆。"""
+"""按会话隔离本人档案、本群补充和群公共记忆。"""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-import re
-import secrets
 from collections.abc import Awaitable, Callable
-from datetime import date, datetime, timedelta
-from time import monotonic
+from datetime import datetime
 
+from astrbot.core.agent.tool import FunctionTool
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 
 from ...module_config import validate_values
 from ...sdk import ModuleContext, command
-from . import retrieval
+from . import actions, retrieval
 from .providers import Providers
-from .scope import Scope, resolve_scope
+from .scope import resolve_scope
 from .store import LayeredStore
+from .store import VersionConflict as VersionConflict
 
 META = {
     "name": "layered_memory",
     "display_name": "分层记忆",
-    "version": "1.1.0",
-    "description": "按指令维护个人档案、本群成员补充及群公共记忆。",
+    "version": "1.2.0",
+    "description": "分会话保存本人印象和群公共事件，支持查看本人当前档案。",
 }
-_NOTICE = "群内发言和回复公开，仅操作你在本群的补充，不能查看私聊档案。"
-_LIMITS = "每份档案最多20条偏好，每群最多300条事件、50条群档，不自动清理。"
 _USAGE = {
-    "我的记忆": "/我的记忆 —— 查看本人当前范围内的称呼和偏好。",
-    "记住我": "/记住我 称呼 小禾 或 /记住我 喜欢 魔兽世界 —— 只记录本人。",
-    "忘记我": "/忘记我 称呼、/忘记我 喜欢 魔兽世界 或 /忘记我 全部（按提示确认，仅清空当前范围）。",
-    "群记忆": "/群记忆 [关键词|今天|昨天|设置] [第N页] —— 如 /群记忆 开团 第2页；日期仅查事件，设置查看规则。",
-    "记群事": "【管理员】/记群事 内容 —— 如 /记群事 周六晚八点开团。",
-    "改群事": "【管理员】/改群事 ID 新内容 —— 如 /改群事 12ab34cd 改到周日（ID 至少8位且本群唯一）。",
-    "忘记群事": "【管理员】/忘记群事 ID —— 如 /忘记群事 12ab34cd（ID 至少8位且本群唯一）。",
-    "记群档": "【管理员】/记群档 主题 内容 —— 如 /记群档 活动 每周六开团，同主题覆盖。",
-    "忘记群档": "【管理员】/忘记群档 主题 —— 如 /忘记群档 活动。",
+    "档案": "/档案 印象 —— 查看本人当前会话的称呼、偏好和印象。群内回复公开，仅显示本群档案。",
     "记忆诊断": "【框架管理员】/记忆诊断 查看状态；/记忆诊断 测试 仅向模型发送固定合成样本。",
 }
 HELP = {
     "aliases": ["记忆", "mem"],
-    "summary": f"按指令记录，默认供大脑按当前范围召回，私聊档案与各群记忆相互隔离。{_LIMITS}",
+    "summary": "对话模型默认可自动记录本人印象和群公共事件。私聊档案与各群隔离，群公共事件可供本群召回。",
     "usage": _USAGE,
 }
 
 CONFIG_SCHEMA = {
+    "tools_enabled": {
+        "type": "boolean",
+        "label": "分层记忆工具",
+        "default": True,
+        "description": "允许对话模型自动记录本人印象和群公共事件，无需确认。私聊和各群档案相互隔离，群公共事件可供本群其他人的对话召回。",
+    },
+    "retention_enabled": {
+        "type": "boolean",
+        "label": "启用过期与定期清理",
+        "default": False,
+        "description": "启用后非置顶群事件会按期限过期并定期删除，无法恢复；个人偏好只标待复核，不自动删除。",
+    },
+    "event_days": {
+        "type": "integer",
+        "label": "普通群事件保留天数",
+        "default": 90,
+        "min": 1,
+        "max": 3650,
+    },
+    "minor_days": {
+        "type": "integer",
+        "label": "小事保留天数",
+        "default": 7,
+        "min": 1,
+        "max": 3650,
+    },
+    "profile_days": {
+        "type": "integer",
+        "label": "偏好待复核天数（不删除）",
+        "default": 180,
+        "min": 1,
+        "max": 3650,
+    },
+    "soft_mb": {
+        "type": "integer",
+        "label": "容量预警阈值（MB）",
+        "default": 64,
+        "min": 1,
+        "max": 4096,
+    },
+    "hard_mb": {
+        "type": "integer",
+        "label": "容量硬上限（MB）",
+        "default": 128,
+        "min": 1,
+        "max": 4096,
+    },
     "recall_enabled": {
         "type": "boolean",
         "label": "分层记忆召回",
         "default": True,
-        "description": "默认本地 SQL 检索，结果会作为临时资料提供给当前对话模型。关闭不影响手动指令。",
+        "description": "默认本地 SQL 检索，结果会作为临时资料提供给当前对话模型。关闭召回不影响本人查看档案，也不会关闭分层记忆工具。",
     },
     "semantic_enabled": {
         "type": "boolean",
@@ -73,11 +110,9 @@ CONFIG_SCHEMA = {
 }
 _defaults = {key: field["default"] for key, field in CONFIG_SCHEMA.items()}
 _config = _defaults.copy()
-
-# 只缓存作用域、验证码、过期时间和版本，不缓存档案正文。
-_pending: dict[tuple[str, str, str], tuple[str, float, int]] = {}
-_MAX_PENDING = 512
-_PAGE_SIZE = 5
+_unloaded = False
+_maintenance_task: asyncio.Task[None] | None = None
+_DAY = 24 * 60 * 60
 
 
 def validate_config(config: dict) -> None:
@@ -85,25 +120,73 @@ def validate_config(config: dict) -> None:
     validate_values(CONFIG_SCHEMA, config)
     if config.get("rerank_enabled") and not config.get("semantic_enabled"):
         raise ValueError("启用重排需先开启群语义检索")
+    values = _defaults | config
+    if values["minor_days"] > values["event_days"]:
+        raise ValueError("小事保留期限不能超过普通群事件")
+    if values["soft_mb"] >= values["hard_mb"]:
+        raise ValueError("容量预警阈值须低于硬上限")
 
 
-def apply_config(ctx: ModuleContext, config: dict) -> None:
+async def _maintain(ctx: ModuleContext) -> None:
+    # 先等一个周期，避免加载候选包或反复重载时提前执行删除。
+    while _config["retention_enabled"]:
+        await asyncio.sleep(_DAY)
+        config = _config
+        if not config["retention_enabled"]:
+            return
+        try:
+            store = LayeredStore(ctx.data_dir / "layered_memory.db", config)
+            preview = await store.maintenance()
+            if config is _config and preview["expired"]:
+                # 每日仅执行一批，存储层限 500 条。取消不能中断工作线程，提交前再核验配置。
+                await store.maintenance(
+                    execute=True,
+                    expected_revision=preview["revision"],
+                    guard=lambda snapshot=config: snapshot is _config and not _unloaded,
+                )
+                retrieval.clear_cache()
+        except Exception as exc:
+            logger = getattr(ctx.master, "logger", None) or logging.getLogger(__name__)
+            logger.error("分层记忆定期清理失败：%s", type(exc).__name__)
+
+
+def apply_config(ctx: ModuleContext, config: dict) -> Awaitable[object] | None:
     """替换快照，令旧配置下的在途召回失效。"""
-    global _config
+    global _config, _maintenance_task
     validate_config(config)
     _config = _defaults | config
     retrieval.clear_cache()
+    if _maintenance_task is not None and not _maintenance_task.done():
+        if _config["retention_enabled"]:
+            return None
+        task, _maintenance_task = _maintenance_task, None
+        task.cancel()
+        # 加载器可等待取消完成；同步调用者即使忽略返回值也不会遗留裸协程。
+        return asyncio.gather(task, return_exceptions=True)
+    _maintenance_task = None
+    if _config["retention_enabled"] and not _unloaded:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        _maintenance_task = loop.create_task(
+            _maintain(ctx), name="layered_memory.maintenance"
+        )
+    return None
 
 
-def on_load(ctx: ModuleContext) -> None:
+def on_load(ctx: ModuleContext) -> Awaitable[object] | None:
     """读取模块自己的配置，不覆盖历史字段。"""
-    apply_config(ctx, ctx.load_config())
+    global _unloaded
+    _unloaded = False
+    return apply_config(ctx, ctx.load_config())
 
 
-def on_unload(ctx: ModuleContext) -> None:
-    """卸载时使在途召回、缓存和所有待确认请求失效。"""
-    _pending.clear()
-    apply_config(ctx, {"recall_enabled": False})
+def on_unload(ctx: ModuleContext) -> Awaitable[object] | None:
+    """卸载时禁用工具、取消维护任务并使在途召回与缓存失效。"""
+    global _unloaded
+    _unloaded = True
+    return apply_config(ctx, {"recall_enabled": False, "tools_enabled": False})
 
 
 def _allowed(ctx: ModuleContext, event: AstrMessageEvent, *, air: bool = False) -> bool:
@@ -118,6 +201,74 @@ def _allowed(ctx: ModuleContext, event: AstrMessageEvent, *, air: bool = False) 
             and getattr(ctx.master, "config", {}).get("admin_bypass", True),
         )
     )
+
+
+def _tools_allowed(ctx: ModuleContext, event: AstrMessageEvent) -> bool:
+    if _unloaded or not _config["tools_enabled"]:
+        return False
+    try:
+        if (
+            getattr(ctx.master, "config", {})
+            .get("memory", {})
+            .get("enable_long_term", True)
+            is not True
+        ):
+            return False
+        resolve_scope(ctx, event)
+        return _allowed(ctx, event)
+    except (AttributeError, TypeError, ValueError, PermissionError):
+        return False
+
+
+def get_llm_tools(ctx: ModuleContext, event: AstrMessageEvent) -> list[FunctionTool]:
+    """收集时尚无回合标记，由工具在执行时再核验受控回合。"""
+    return actions.get_llm_tools(ctx, event) if _tools_allowed(ctx, event) else []
+
+
+@command("档案", desc=_USAGE["档案"])
+async def profile_impression(
+    ctx: ModuleContext, event: AstrMessageEvent, args: list[str]
+) -> str:
+    """仅展示本人当前范围的档案，群内绝不回退到私聊。"""
+    if args != ["印象"]:
+        return _USAGE["档案"]
+    config = _config
+    try:
+        if _unloaded or not _allowed(ctx, event):
+            return "当前会话无权查看档案。"
+        scope = resolve_scope(ctx, event)
+        store = LayeredStore(ctx.data_dir / "layered_memory.db", config)
+        profile = await store.get_profile(scope)
+        if (
+            config is not _config
+            or not _allowed(ctx, event)
+            or resolve_scope(ctx, event) != scope
+        ):
+            return "会话或权限已变化，请重新查询。"
+    except (ValueError, PermissionError):
+        return "无法确认当前会话身份或权限，未展示档案。"
+    except Exception as exc:
+        logger = getattr(ctx.master, "logger", None) or logging.getLogger(__name__)
+        logger.error("分层记忆档案读取失败：%s", type(exc).__name__)
+        return "记忆服务暂不可用，请稍后查询。"
+    title = "群内回复公开，仅展示你在本群的档案。" if scope.group_id else "本人私聊档案"
+    return (
+        f"{title}\n称呼：{profile['name'] or '未设置'}"
+        f"\n偏好：{'、'.join(profile['likes']) or '未设置'}"
+        f"\n印象：{profile.get('impression') or '暂无'}"
+    )
+
+
+async def layered_admin(ctx: ModuleContext, body: dict) -> dict:
+    """供总控已鉴权的管理接口使用，写入后失效群检索缓存。"""
+    from . import admin
+
+    if _unloaded:
+        raise ValueError("分层记忆模块已卸载")
+    result = await admin.dispatch(ctx, body, _config)
+    if body.get("action") in ("create", "update", "delete", "cleanup"):
+        retrieval.clear_cache()
+    return result
 
 
 class _RankProviders:
@@ -173,15 +324,16 @@ async def recall_context(
         except (ValueError, PermissionError):
             return False
 
-    store = LayeredStore(ctx.data_dir / "layered_memory.db")
+    store = LayeredStore(ctx.data_dir / "layered_memory.db", config)
     version = await store.revision()
     data = {}
     if not air:
         profile = await store.get_profile(scope)
-        if profile["name"] or profile["likes"]:
+        if profile["name"] or profile["likes"] or profile.get("impression"):
             data["当前发言者本群补充" if scope.group_id else "本人私聊档案"] = {
                 "称呼": profile["name"],
                 "喜欢": profile["likes"],
+                "印象": profile.get("impression", ""),
             }
     if scope.group_id and query.strip():
         docs = [
@@ -233,188 +385,3 @@ async def diagnose(ctx: ModuleContext, event: AstrMessageEvent, args: list[str])
     models = Providers(ctx, event, config)
     result = await models.probe() if args else models.status()
     return f"{flags}\n{result}"
-
-
-def _entry(name: str, *, group: bool = False, manage: bool = False):
-    """权限和异常处理集中在指令边界，失败也要消费消息。"""
-
-    def register(fn: Callable[[LayeredStore, Scope, list[str]], Awaitable[str]]):
-        @command(name, desc=_USAGE[name])
-        async def handle(
-            ctx: ModuleContext, event: AstrMessageEvent, args: list[str]
-        ) -> str:
-            try:
-                try:
-                    scope = resolve_scope(ctx, event)
-                except (ValueError, PermissionError):
-                    return "无法确认当前会话身份或权限，未访问记忆。"
-                if (group or manage) and not scope.group_id:
-                    return "请在目标群内使用，私聊不能访问群公共记忆。"
-                if manage and not scope.can_manage:
-                    return "仅管理员可以修改本群公共记忆。"
-                store = LayeredStore(ctx.data_dir / "layered_memory.db")
-                reply = await fn(store, scope, args)
-                if scope.group_id and not (group or manage):
-                    return f"{_NOTICE}\n{reply}"
-                return reply
-            except ValueError:
-                return "参数无效、记录不唯一或已达容量上限。请检查用法：/help 记忆。"
-            except Exception as exc:
-                # 只保留异常类型与栈位置，避免日志带上数据、路径或原始参数。
-                logger = getattr(ctx.master, "logger", None) or logging.getLogger(
-                    __name__
-                )
-                logger.error(
-                    "分层记忆处理失败：%s",
-                    name,
-                    exc_info=(
-                        RuntimeError,
-                        RuntimeError(type(exc).__name__),
-                        exc.__traceback__,
-                    ),
-                )
-                return "记忆服务暂不可用，请稍后查询确认。"
-
-        setattr(handle, "_layer_group_only", group or manage)
-        setattr(handle, "_layer_group_manage", manage)
-        return handle
-
-    return register
-
-
-@_entry("我的记忆")
-async def _mine(store: LayeredStore, scope: Scope, args: list[str]) -> str:
-    if args:
-        return _USAGE["我的记忆"]
-    profile = await store.get_profile(scope)
-    return f"称呼：{profile['name'] or '未设置'}\n喜欢：{'、'.join(profile['likes']) or '未设置'}"
-
-
-@_entry("记住我")
-async def _remember(store: LayeredStore, scope: Scope, args: list[str]) -> str:
-    if len(args) < 2 or args[0] not in ("称呼", "喜欢"):
-        return _USAGE["记住我"]
-    await store.remember(
-        scope, "name" if args[0] == "称呼" else "likes", " ".join(args[1:])
-    )
-    return "已记住。"
-
-
-@_entry("忘记我")
-async def _forget(store: LayeredStore, scope: Scope, args: list[str]) -> str:
-    if args == ["称呼"]:
-        removed = await store.forget(scope, "name")
-    elif len(args) >= 2 and args[0] == "喜欢":
-        removed = await store.forget(scope, "likes", " ".join(args[1:]))
-    elif args == ["全部"]:
-        profile = await store.get_profile(scope)
-        if not profile["name"] and not profile["likes"]:
-            return "当前范围内没有可清空的记忆。"
-        now = monotonic()
-        key = (scope.platform, scope.group_id, scope.user_id)
-        _pending.pop(key, None)
-        # 超时相同，按插入顺序从最早一项开始清理。
-        while _pending:
-            oldest = next(iter(_pending))
-            if len(_pending) < _MAX_PENDING and _pending[oldest][1] > now:
-                break
-            del _pending[oldest]
-        code = secrets.token_hex(4)
-        _pending[key] = (code, now + 60, profile["version"])
-        target = "你在本群的补充" if scope.group_id else "你的私聊档案"
-        return (
-            f"仅清空{target}，不可恢复。请本人在60秒内原会话发送：\n/忘记我 全部 {code}"
-        )
-    elif len(args) == 2 and args[0] == "全部":
-        key = (scope.platform, scope.group_id, scope.user_id)
-        pending = _pending.get(key)
-        if not pending or pending[0] != args[1] or pending[1] <= monotonic():
-            return "确认码无效或已过期，请重新发送 /忘记我 全部。"
-        del _pending[key]
-        if await store.forget(scope, "all", expected_version=pending[2]):
-            return "已清空本人当前范围内的记忆。"
-        return "记忆已变化，请重新查看后再确认。"
-    else:
-        return _USAGE["忘记我"]
-    return "已忘记。" if removed else "未找到对应记忆。"
-
-
-@_entry("群记忆", group=True)
-async def _group_memory(store: LayeredStore, scope: Scope, args: list[str]) -> str:
-    page = 1
-    if args and (match := re.fullmatch(r"第([0-9]+)页", args[-1])):
-        if len(match[1]) > 3 or not (page := int(match[1])):
-            return _USAGE["群记忆"]
-        args = args[:-1]
-    keyword = " ".join(args)
-    if keyword == "设置":
-        return f"本群公共记忆由管理员维护，不自动记录聊天。{_NOTICE}{_LIMITS}"
-    day = ""
-    if keyword in ("今天", "昨天"):
-        day = (date.today() - timedelta(days=int(keyword == "昨天"))).isoformat()
-    facts = [] if day else await store.list_facts(scope, keyword)
-    events = await store.list_events(scope, "" if day else keyword, day=day)
-    count = len(facts) + len(events)
-    if not count:
-        return "本群暂无匹配的公共记忆。"
-    pages = (count + _PAGE_SIZE - 1) // _PAGE_SIZE
-    if page > pages:
-        return f"本群匹配结果共{pages}页，请重新选择页码。"
-    lines = [f"本群公共记忆（第{page}/{pages}页）"]
-    start = (page - 1) * _PAGE_SIZE
-    for index in range(start, min(start + _PAGE_SIZE, count)):
-        if index < len(facts):
-            fact = facts[index]
-            lines.append(f"群档 · {fact['topic']}：{fact['text']}")
-        else:
-            event = events[index - len(facts)]
-            created = datetime.fromtimestamp(event["created_at"])
-            lines.append(
-                f"群事 · {created:%Y-%m-%d %H:%M} {event['id']}\n{event['text']}"
-            )
-    if page < pages:
-        lines.append(f"下一页：在原查询后加 第{page + 1}页")
-    return "\n".join(lines)
-
-
-@_entry("记群事", manage=True)
-async def _add_event(store: LayeredStore, scope: Scope, args: list[str]) -> str:
-    if not args:
-        return _USAGE["记群事"]
-    event = await store.add_event(scope, " ".join(args))
-    return f"本群事件已记录，ID：{event['id']}"
-
-
-@_entry("改群事", manage=True)
-async def _update_event(store: LayeredStore, scope: Scope, args: list[str]) -> str:
-    if len(args) < 2:
-        return _USAGE["改群事"]
-    if await store.update_event(scope, args[0], " ".join(args[1:])):
-        return "已更新本群事件。"
-    return "本群未找到唯一对应的事件。"
-
-
-@_entry("忘记群事", manage=True)
-async def _delete_event(store: LayeredStore, scope: Scope, args: list[str]) -> str:
-    if len(args) != 1:
-        return _USAGE["忘记群事"]
-    if await store.delete_event(scope, args[0]):
-        return "已删除本群事件。"
-    return "本群未找到唯一对应的事件。"
-
-
-@_entry("记群档", manage=True)
-async def _set_fact(store: LayeredStore, scope: Scope, args: list[str]) -> str:
-    if len(args) < 2:
-        return _USAGE["记群档"]
-    await store.set_fact(scope, args[0], " ".join(args[1:]))
-    return "已保存本群群档。"
-
-
-@_entry("忘记群档", manage=True)
-async def _delete_fact(store: LayeredStore, scope: Scope, args: list[str]) -> str:
-    if len(args) != 1:
-        return _USAGE["忘记群档"]
-    if await store.delete_fact(scope, args[0]):
-        return "已删除本群群档。"
-    return "本群未找到该主题。"

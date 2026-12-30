@@ -44,19 +44,9 @@ from .stats_commands import stats_reply
 from .web_api import GateWebAPI
 
 # 不能从模块索引派生：缺包、导入失败和卸载期间也不能把资料转给聊天管道。
-_LAYERED_COMMANDS = frozenset(
-    {
-        "我的记忆",
-        "记住我",
-        "忘记我",
-        "群记忆",
-        "记群事",
-        "改群事",
-        "忘记群事",
-        "记群档",
-        "忘记群档",
-        "记忆诊断",
-    }
+_LAYERED_COMMANDS = frozenset({"档案", "记忆诊断"})
+_RETIRED_MEMORY_COMMANDS = frozenset(
+    "我的记忆 记住我 忘记我 确认记忆 群记忆 记群事 改群事 忘记群事 记群档 忘记群档".split()
 )
 
 
@@ -180,6 +170,12 @@ class PaperGate(Star):
             self.web_api.update_memory,
             ["POST"],
             "添加/删除记忆、清空短期记忆或触发反思",
+        )
+        self.context.register_web_api(
+            "/paper_gate/memory/layered",
+            self.web_api.layered_memory,
+            ["POST"],
+            "管理分层记忆及预览清理范围",
         )
         self.context.register_web_api(
             "/paper_gate/gate/config",
@@ -480,6 +476,19 @@ class PaperGate(Star):
                     yield event.plain_result(reply)
                     event.stop_event()
                     event.should_call_llm(True)
+                    return
+
+                # 私聊普通语句也可能被标记唤醒。只拦明确的旧指令，兼容框架剥掉斜杠。
+                if builtin in _RETIRED_MEMORY_COMMANDS and (
+                    cmd_token.startswith("/")
+                    or event.get_extra("_consumed_wake_prefix") == "/"
+                    or re.fullmatch(r"[A-Za-z0-9_]+", bot)
+                    or str(getattr(event.message_obj, "message_str", ""))
+                    .lstrip()
+                    .startswith("/" + raw_token)
+                ):
+                    event.should_call_llm(True)
+                    event.stop_event()
                     return
 
                 if (
@@ -909,17 +918,6 @@ class PaperGate(Star):
             if name in _LAYERED_COMMANDS:
                 # 与独占分发一致，不以共享索引的冲突赢家决定帮助归属。
                 if mod.name != "layered_memory" or mod.stem != "layered_memory":
-                    continue
-                handler = cmd["handler"]
-                if (
-                    getattr(handler, "_layer_group_only", False)
-                    and event.is_private_chat()
-                ):
-                    continue
-                if getattr(handler, "_layer_group_manage", False) and not (
-                    event.is_admin()
-                    or self.engine.is_group_admin(event, event.get_group_id())
-                ):
                     continue
             else:
                 hit = self.loader.find_command(name)

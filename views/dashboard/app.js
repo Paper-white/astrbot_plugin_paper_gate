@@ -15,6 +15,7 @@
     modules: { title: '附属模块', subtitle: '配置、重载或卸载 Paper Gate 内置模块' },
     brain: { title: '大脑与人设', subtitle: '全局大脑开关、门禁全局策略与在线人设文件编辑' },
     memory: { title: '记忆库', subtitle: '查看与维护长期记忆，回顾会话短期上下文与触发反思' },
+    layered: { title: '分层记忆', subtitle: '私聊与群内印象独立保存，群档与事件在群内共享' },
     kb: { title: '知识库', subtitle: '知识库绑定与检索策略' },
     air: { title: '读空气', subtitle: '管理群聊氛围旁听、插话白名单与节奏参数' },
   };
@@ -633,6 +634,7 @@
 
   // ------------------------------ 页面切换与刷新 ------------------------------
   function setTab(tab, skipRender = false) {
+    if ($('#layered-dialog')?.open) return;
     if (!PAGE_META[tab]) tab = 'overview';
     state.tab = tab;
     syncAirPolling();
@@ -701,6 +703,8 @@
           renderOverviewResults();
         } else if (state.tab === 'stats') {
           return loadStats();
+        } else if (state.tab === 'layered') {
+          return renderLayeredPage();
         } else if (state.tab === 'rules') {
           const { type, id } = currentRuleScope();
           const scopeOvPromise = type === 'group' && id
@@ -760,6 +764,7 @@
     if (state.tab === 'modules') return renderModulesPage();
     if (state.tab === 'brain') return renderBrainPage();
     if (state.tab === 'memory') return renderMemoryPage();
+    if (state.tab === 'layered') return renderLayeredPage();
     if (state.tab === 'kb') return renderKnowledgeBasePage();
     if (state.tab === 'air') return renderAirPage();
   }
@@ -2312,6 +2317,291 @@
     });
   }
 
+  // ------------------------------ 分层记忆 ------------------------------
+  // 档案与筛选只留在当前页面闭包。切页后不回填旧响应；重新进入时等待上次写入结束。
+  let layeredWrite = null;
+  async function renderLayeredPage() {
+    if ($('#layered-dialog')?.open) return;
+    const labels = { users: '私聊印象', members: '本群成员印象', facts: '群档', events: '群事件' };
+    $('#page-content').innerHTML = `
+      <fieldset id="layered-page" aria-label="分层记忆">
+        <section class="card" id="layered-summary">${loadingBlock('正在读取容量与清理预览…')}</section>
+        <section class="card">
+          <div class="card-header">
+            <div><h2 class="card-title">${icon('search')} 查找记录</h2>
+              <p class="card-desc">选择类型后点击查询才会读取正文。筛选项留空表示不限。</p></div>
+            <div class="card-actions">
+              <button class="btn btn-secondary btn-sm" id="layered-reset">清空并收起</button>
+              <button class="btn btn-secondary btn-sm" id="layered-create" disabled>${icon('plus')} 新增记录</button>
+            </div>
+          </div>
+          <form id="layered-filters" autocomplete="off">
+            <label>记录类型<select class="select" name="kind" required>
+              <option value="">请选择</option>
+              ${Object.entries(labels).map(([k, label]) => `<option value="${k}">${label}</option>`).join('')}
+            </select></label>
+            <label>平台实例<input class="input" name="platform"></label>
+            <label>群号<input class="input" name="group_id"></label>
+            <label>用户 ID<input class="input" name="user_id"></label>
+            <label>关键词<input class="input" name="keyword" placeholder="最多 200 字"></label>
+            <button class="btn btn-primary" type="submit">查询</button>
+          </form>
+        </section>
+        <section id="layered-results" aria-label="查询结果"></section>
+        <dialog id="layered-dialog" aria-labelledby="layered-title"></dialog>
+      </fieldset>`;
+    const root = $('#layered-page'), summary = $('#layered-summary'), dialog = $('#layered-dialog');
+    const filters = $('#layered-filters'), results = $('#layered-results');
+    const fields = filters.elements;
+    const create = $('#layered-create');
+    let seq = 0, previewSeq = 0, query = null;
+    create.onclick = () => openDialog({ action: 'create', kind: fields.kind.value }, '请核对归属信息，保存后不可更改。');
+
+    function clearResults() {
+      seq++;
+      query = null;
+      results.replaceChildren();
+      const kind = fields.kind.value;
+      create.disabled = !kind;
+      fields.group_id.disabled = kind === 'users';
+      fields.user_id.disabled = kind === 'facts' || kind === 'events';
+      for (const input of [fields.group_id, fields.user_id]) {
+        input.parentElement.hidden = input.disabled;
+        if (input.disabled) input.value = '';
+      }
+    }
+    filters.oninput = clearResults;
+    filters.onchange = clearResults;
+    $('#layered-reset').onclick = () => { filters.reset(); clearResults(); };
+    filters.onsubmit = (e) => {
+      e.preventDefault();
+      if (root.disabled || !fields.kind.value) return;
+      const params = {};
+      for (const [key, value] of new FormData(filters)) params[key] = value.trim();
+      if ([...params.keyword].length > 200) return showToast('关键词最多 200 字。', 'error');
+      list({ action: 'list', ...cleanParams(params), page: 1 });
+    };
+
+    async function preview() {
+      const token = ++previewSeq;
+      summary.innerHTML = loadingBlock('正在读取容量与清理预览…');
+      try {
+        const s = await apiPost('memory/layered', { action: 'preview' });
+        if (!root.isConnected || token !== previewSeq) return;
+        const enabled = s.retention_enabled === true;
+        const canClean = enabled && s.expired > 0 && Number.isSafeInteger(s.revision);
+        const limit = s.hard_limit ? '已达硬限额' : s.soft_limit ? '已达软限额' : '容量正常';
+        summary.innerHTML = `
+          <div class="card-header">
+            <div><h2 class="card-title">${icon('db')} 容量与维护
+              <span class="badge badge-${s.hard_limit ? 'danger' : s.soft_limit ? 'warn' : 'success'}">${limit}</span></h2>
+              <p class="card-desc">占用 ${statNumber(s.bytes)} 字节 · 已置顶 ${statNumber(s.pinned)} 条 · 待复核档案 ${statNumber(s.stale_profiles)} 份</p></div>
+            <button class="btn btn-secondary btn-sm" id="layered-preview">${icon('refresh')} 更新预览</button>
+          </div>
+          <div class="grid-4">${Object.entries(labels).map(([k, label]) => `
+            <div class="stat-card"><span class="stat-top">${label}</span><strong class="stat-value">${statNumber(s[k])}</strong></div>`).join('')}</div>
+          <div class="memory-meta">
+            <div><strong>${enabled ? '' : '预估'}过期事件 ${statNumber(s.expired)} 条</strong> · 每次最多清理 500 条，保留置顶事件和档案
+              <p class="card-desc">自动维护${enabled ? '已开启，查询不含过期事件' : '已关闭，仅预览，不能清理'}。可在「附属模块 → layered_memory」中设置。</p></div>
+            <button class="btn btn-danger-soft btn-sm" id="layered-cleanup" ${canClean ? '' : 'disabled'}>清理过期事件</button>
+          </div>`;
+        $('#layered-preview').onclick = () => preview();
+        if (!canClean) return;
+        $('#layered-cleanup').onclick = () => openDialog({ action: 'cleanup', revision: s.revision },
+          `全部平台共 ${s.expired} 条过期事件，本次最多清理 ${Math.min(500, s.expired)} 条。此操作不受下方筛选影响，无法撤销。`);
+      } catch {
+        if (!root.isConnected || token !== previewSeq) return;
+        summary.innerHTML = `${emptyBlock('无法读取清理预览，请检查分层记忆模块。')}<button class="btn btn-secondary">重试</button>`;
+        summary.querySelector('button').onclick = () => preview();
+      }
+    }
+
+    async function list(params) {
+      const token = ++seq;
+      query = params;
+      results.innerHTML = loadingBlock('正在查询…');
+      try {
+        const { kind, rows, page, page_size, total } = await apiPost('memory/layered', params);
+        if (!root.isConnected || token !== seq) return;
+        if (kind !== params.kind || page !== params.page || page_size !== 20) throw Error();
+        const pages = Math.max(1, Math.ceil(total / page_size));
+        if (page > pages) return list({ ...params, page: pages });
+        results.innerHTML = `<div class="memory-meta">
+          <strong>${labels[kind]} · ${statNumber(total)} 条</strong>
+          <div class="card-actions">
+            <button class="btn btn-secondary btn-sm" id="layered-prev" ${page <= 1 ? 'disabled' : ''}>上一页</button>
+            <span class="small muted">第 ${statNumber(page)} / ${statNumber(pages)} 页</span>
+            <button class="btn btn-secondary btn-sm" id="layered-next" ${page >= pages ? 'disabled' : ''}>下一页</button>
+          </div></div>${rows.length ? '' : emptyBlock('没有符合条件的记录')}`;
+        $('#layered-prev').onclick = () => list({ ...params, page: page - 1 });
+        $('#layered-next').onclick = () => list({ ...params, page: page + 1 });
+        for (const row of rows) {
+          const identity = [row.platform, row.group_id && `群 ${row.group_id}`, row.user_id && `用户 ${row.user_id}`,
+            row.topic && `主题 ${row.topic}`, row.id && `事件 ${row.id}`].filter(Boolean).join(' · ');
+          const body = row.likes ? `印象：${row.impression || '未设置'}\n称呼：${row.name || '未设置'}\n偏好：${row.likes.join('、') || '未设置'}` : row.text;
+          const card = document.createElement('article');
+          card.className = 'memory-item';
+          card.innerHTML = `
+            <div class="memory-tags"><strong>${esc(identity)}</strong>
+              ${row.pinned ? '<span class="badge badge-primary">置顶</span>' : ''}
+              ${row.minor ? '<span class="badge badge-neutral">小事</span>' : ''}</div>
+            <div class="memory-text">${esc(body)}</div>
+            <div class="memory-meta"><span class="small muted">更新于 ${esc(fmtTime(row.updated_at))}</span>
+              <div class="card-actions">
+                <button class="btn btn-secondary btn-sm">编辑</button>
+                <button class="btn btn-danger-soft btn-sm">删除</button>
+              </div></div>`;
+          card.querySelector('.btn-secondary').onclick = () => openDialog({ action: 'update', kind, row }, identity);
+          card.querySelector('.btn-danger-soft').onclick = () => openDialog({ action: 'delete', kind, row }, identity);
+          results.append(card);
+        }
+      } catch {
+        if (token === seq) results.innerHTML = emptyBlock('查询失败，请检查筛选条件后重试。');
+      }
+    }
+
+    function closeDialog() {
+      dialog.close();
+      dialog.oncancel = null;
+      dialog.replaceChildren();
+      delete dialog.dataset.dirty;
+    }
+
+    function openDialog(request, identity) {
+      if (dialog.open || root.disabled || !root.isConnected) return;
+      const { action, row = {}, kind } = request;
+      const creating = action === 'create', editing = creating || action === 'update', cleanup = action === 'cleanup';
+      const profile = kind === 'users' || kind === 'members';
+      const title = cleanup ? '清理过期事件' : `${creating ? '新增' : editing ? '编辑' : '删除'}${labels[kind]}`;
+      let inputs = '';
+      if (creating) {
+        const keys = { platform: '平台实例' };
+        if (kind !== 'users') keys.group_id = '群号';
+        if (profile) keys.user_id = '用户 ID';
+        if (kind === 'facts') keys.topic = '主题（最多 32 字）';
+        inputs = `<div class="form-grid">${Object.entries(keys).map(([key, label]) => `
+          <label>${label}<input class="input" name="${key}" value="${esc(fields[key]?.value)}" required data-key></label>`).join('')}</div>`;
+      }
+      if (editing) {
+        inputs += profile ? `
+          <label>印象（最多 160 字）<textarea class="textarea" name="impression" rows="3">${esc(row.impression)}</textarea></label>
+          <label>称呼<input class="input" name="nickname" value="${esc(row.name)}"></label>
+          <label>偏好（每行一项，最多 20 项）<textarea class="textarea" name="likes" rows="3">${esc(row.likes?.join('\n'))}</textarea></label>
+          <div class="small muted">称呼与每项偏好最多 32 字，档案内容共限 ${kind === 'users' ? 2048 : 512} 字节。</div>` : `
+          <label>正文（最多 200 字）<textarea class="textarea" name="text" rows="5" required>${esc(row.text)}</textarea></label>`;
+        if (kind === 'events') inputs += `<div class="memory-tags">
+          <label><input type="checkbox" name="pinned" ${row.pinned ? 'checked' : ''}> 置顶</label>
+          <label><input type="checkbox" name="minor" ${row.minor ? 'checked' : ''}> 小事</label></div>`;
+      }
+      dialog.innerHTML = `<form autocomplete="off">
+        <h2 id="layered-title" class="card-title">${title}</h2>
+        <div class="memory-text">${esc(identity)}${action === 'delete' ? '。将永久删除这条记录，无法撤销。' : ''}</div>
+        ${inputs}<div class="small" role="alert" id="layered-error"></div>
+        <div class="card-actions">
+          <button type="button" class="btn btn-secondary" ${editing ? '' : 'autofocus'}>取消</button>
+          <button type="button" class="btn btn-danger-soft" hidden>放弃修改并关闭</button>
+          <button type="submit" class="btn ${editing ? 'btn-primary' : 'btn-danger'}">${editing ? '保存' : cleanup ? '确认清理' : '确认删除'}</button>
+        </div></form>`;
+      const form = dialog.querySelector('form'), f = form.elements, error = $('#layered-error');
+      const discard = form.querySelector('.btn-danger-soft'), submit = form.querySelector('[type="submit"]');
+      let confirmed = false;
+      function cancel(e) {
+        e.preventDefault();
+        if (root.disabled) return;
+        if (!dialog.dataset.dirty) return closeDialog();
+        confirmed = false;
+        submit.textContent = '保存';
+        discard.hidden = false;
+        error.textContent = '有未保存的修改，确定放弃吗？';
+      }
+      dialog.oncancel = cancel;
+      form.querySelector('.btn-secondary').onclick = cancel;
+      discard.onclick = closeDialog;
+      form.oninput = () => {
+        dialog.dataset.dirty = 'true';
+        discard.hidden = true;
+        confirmed = false;
+        submit.textContent = '保存';
+        error.textContent = '有未保存的修改';
+      };
+      function invalid(message) {
+        error.textContent = message;
+      }
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        if (root.disabled || submit.disabled || !form.isConnected || !dialog.open) return;
+        const body = { ...request, confirm: true };
+        if (editing) body.row = { ...row };
+        for (const input of form.querySelectorAll('[data-key]')) {
+          const value = input.value.trim();
+          if (!value) return invalid('请填写完整归属信息。');
+          if (input.name === 'topic' && [...value].length > 32) return invalid('群档主题最多 32 字。');
+          body.row[input.name] = value;
+        }
+        if (editing && profile) {
+          const name = f.nickname.value.trim(), likes = f.likes.value.split('\n').map(v => v.trim()).filter(Boolean);
+          const impression = f.impression.value.trim();
+          if (!name && !likes.length && !impression) return invalid('请填写印象、称呼或偏好。');
+          if ([...impression].length > 160) return invalid('印象最多 160 字。');
+          if (new Set(likes).size !== likes.length) return invalid('偏好有重复项，请合并后再保存。');
+          if (likes.length > 20 || [name, ...likes].some(v => [...v].length > 32)) return invalid('称呼与每项偏好最多 32 字，偏好最多 20 项。');
+          if (new Blob([name, ...likes, impression]).size > (kind === 'users' ? 2048 : 512)) return invalid('档案超出字节限制，请精简印象、称呼或偏好。');
+          Object.assign(body.row, { name, likes, impression });
+        } else if (editing) {
+          const text = f.text.value.trim();
+          if (!text || [...text].length > 200) return invalid('请输入 1 至 200 字正文。');
+          body.row.text = text;
+          if (kind === 'events') Object.assign(body.row, { pinned: f.pinned.checked, minor: f.minor.checked });
+        }
+        if (editing && !confirmed) {
+          confirmed = true;
+          discard.hidden = true;
+          submit.textContent = creating ? '确认新增' : '确认修改';
+          error.textContent = '请再次核对记录归属与内容。';
+          return;
+        }
+        root.disabled = true;
+        error.textContent = '正在提交…';
+        let data;
+        try {
+          layeredWrite = apiPost('memory/layered', body);
+          data = await layeredWrite;
+          if (!root.isConnected) return;
+          if (cleanup ? !Number.isSafeInteger(data?.revision) : !data?.changed) throw Error();
+          showToast(cleanup ? `已清理 ${statNumber(data.removed)} 条过期事件` : creating ? '已新增记录' : editing ? '已保存修改' : '已删除记录');
+        } catch (err) {
+          if (!root.isConnected) return;
+          if (!/冲突|刷新|变更|409/.test(errText(err))) {
+            confirmed = false;
+            if (editing) submit.textContent = '保存';
+            error.textContent = '提交失败，请检查内容、容量或重复记录后重试。';
+            return;
+          }
+          if (editing) {
+            error.textContent = '版本冲突，已请求最新数据。请先复制草稿，再关闭并重新核对。';
+            submit.disabled = true;
+            discard.hidden = false;
+          } else showToast('版本冲突，正在刷新。请核对最新数据后重新操作。', 'error');
+        } finally {
+          layeredWrite = null;
+          root.disabled = false;
+        }
+        if (!submit.disabled) closeDialog();
+        preview();
+        if (query) list(query);
+      };
+      dialog.showModal();
+    }
+
+    if (layeredWrite) {
+      root.disabled = true;
+      await Promise.allSettled([layeredWrite]);
+      if (!root.isConnected) return;
+      root.disabled = false;
+    }
+    return preview();
+  }
+
   // ==========================================================================
   // 5. 记忆库 Memory
   // ==========================================================================
@@ -2340,7 +2630,7 @@
         ${m.subTab === 'long' ? `
           <div class="callout mb-12">${icon('info')}<div>
             <strong>旧记忆库：</strong>global 模式仅自动召回已确认的身份锚点。模型不再自动读写普通全局记忆，原有记录保留，管理员仍可维护。<br>
-            <strong>个人档案与群事件：</strong>单独保存在 SQLite 中，不在此列表。召回受附属模块 layered_memory 的门禁和配置控制。语义检索和重排序默认关闭，管理员可用 <span class="mono">/记忆诊断</span> 查看状态。
+            <strong>印象、群档与群事件：</strong>请到「分层记忆」查看和维护。召回受附属模块 layered_memory 的门禁和配置控制。语义检索和重排序默认关闭，管理员可用 <span class="mono">/记忆诊断</span> 查看状态。
           </div></div>
           <div class="card" style="background:var(--pg-surface-2);box-shadow:none;margin-bottom:16px">
             <div class="field-label">手动添加长期记忆</div>
@@ -4280,7 +4570,7 @@
       $('#settings-status').textContent = '有修改尚未保存';
     });
     window.addEventListener('beforeunload', (e) => {
-      if (!state.modules.editor?.dirty) return;
+      if (!state.modules.editor?.dirty && !$('#layered-dialog[data-dirty]')) return;
       e.preventDefault();
       e.returnValue = true;
     });
