@@ -22,7 +22,7 @@ from astrbot.core.agent.message import TextPart
 from astrbot.core.provider.entities import LLMResponse, ProviderRequest
 
 from .memory import ChatFunc, MemoryStore
-from .tools import ToolBridge
+from .tools import KB_EVIDENCE_HINT, ToolBridge
 from .usage_capture import native_metrics, response_metrics
 
 _BRAIN_TURN_EXTRA_KEY = "_paper_gate_brain_turn"
@@ -402,7 +402,7 @@ class BrainService:
                     timeout=8.0,
                 )
             except Exception as exc:
-                self.logger.debug("知识库自动检索超时或失败，跳过注入: %s", exc)
+                self.logger.debug("知识库自动检索跳过注入: %s", type(exc).__name__)
                 kb_text = ""
             if kb_text and current():
                 if (
@@ -412,8 +412,7 @@ class BrainService:
                     req.extra_user_content_parts = []
                 kb_block = (
                     "<paper_gate_knowledge_base>"
-                    "以下是知识库检索到的相关资料，供参考"
-                    "（请用自己的口吻自然使用，不必逐字复述）：\n"
+                    f"{KB_EVIDENCE_HINT}\n"
                     f"{kb_text[:2500]}\n"
                     "</paper_gate_knowledge_base>"
                 )
@@ -518,20 +517,42 @@ class BrainService:
         Returns:
             检索到的上下文文本，无结果、未绑定、关闭或异常时返回 ``""``。
         """
-        cfg = self._brain_cfg()
-        if not cfg.get("kb_enabled", True):
-            return ""
-        if not isinstance(query, str) or not query.strip():
-            return ""
+        text, _ = await self._retrieve_knowledge_base(event, query, kb_names, top_k)
+        return text
 
-        if kb_names is None:
+    async def _retrieve_knowledge_base(
+        self,
+        event: Any,
+        query: str,
+        kb_names: list[str] | None = None,
+        top_k: int | None = None,
+        *,
+        agentic: bool = False,
+    ) -> tuple[str, str]:
+        """正文和工具状态提示分开返回，避免把错误或空结果当成资料注入。"""
+        cfg = self._brain_cfg()
+        unavailable = "知识库暂不可用，无法完成本次检索"
+        if not cfg.get("kb_enabled", True):
+            return "", unavailable
+        if not isinstance(query, str) or not query.strip():
+            return "", "请提供非空检索关键词"
+
+        check_binding = agentic or kb_names is None
+        if check_binding:
+            if agentic and cfg.get("kb_mode", "agentic") != "agentic":
+                return "", unavailable
             group_id = (
                 "" if event.is_private_chat() else str(event.get_group_id() or "")
             )
             umo = str(getattr(event, "unified_msg_origin", "") or "")
-            kb_names = self.master.engine.get_bound_kb_names(group_id, umo)
+            current = self.master.engine.get_bound_kb_names(group_id, umo)
+            kb_names = (
+                [name for name in (kb_names or []) if name in current]
+                if agentic
+                else current
+            )
         if not kb_names:
-            return ""
+            return "", unavailable
 
         ctx = (
             self.context
@@ -540,7 +561,7 @@ class BrainService:
         )
         kb_mgr = getattr(ctx, "kb_manager", None) if ctx is not None else None
         if kb_mgr is None or not hasattr(kb_mgr, "retrieve"):
-            return ""
+            return "", unavailable
 
         try:
             top_k_val = int(top_k if top_k is not None else cfg.get("kb_top_k", 5))
@@ -558,17 +579,30 @@ class BrainService:
                 ),
                 timeout=15.0,
             )
+        except TimeoutError:
+            self.logger.warning("知识库检索超时")
+            return "", "知识库检索超时，请稍后再试"
         except Exception as exc:
-            self.logger.warning("知识库检索失败或超时: %s", exc)
-            return ""
+            self.logger.warning("知识库检索失败: %s", type(exc).__name__)
+            return "", "知识库检索失败，请稍后再试"
 
-        if isinstance(result, str):
-            return result.strip()
-        if isinstance(result, dict):
-            text = result.get("context_text")
-            if isinstance(text, str):
-                return text.strip()
-        return ""
+        # 混合结果无法按库拆分；检索期间撤权时整批丢弃。
+        latest = self._brain_cfg()
+        if not latest.get("kb_enabled", True) or (
+            agentic and latest.get("kb_mode", "agentic") != "agentic"
+        ):
+            return "", unavailable
+        if check_binding and not set(kb_names).issubset(
+            self.master.engine.get_bound_kb_names(group_id, umo)
+        ):
+            return "", unavailable
+        if result is None:
+            return "", "本次未检索到相关片段，不能据此断言全库未收录。"
+        text = result.get("context_text") if isinstance(result, dict) else result
+        if isinstance(text, str) and text.strip():
+            return text.strip(), ""
+        # 原生接口在绑定库失效时可能返回 {}，并非检索完成但没有命中。
+        return "", unavailable
 
     def on_agent_begin(self, event: Any, run_context: Any) -> None:
         """保留原生输出回合引用，收尾时只读取已经发布的事件。"""
