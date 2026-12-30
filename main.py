@@ -55,6 +55,7 @@ _LAYERED_COMMANDS = frozenset(
         "忘记群事",
         "记群档",
         "忘记群档",
+        "记忆诊断",
     }
 )
 

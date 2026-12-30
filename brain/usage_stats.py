@@ -21,6 +21,7 @@ _SOURCES = {
     "reflection",
     "organize",
     "embedding",
+    "rerank",
     "other",
 }
 _STATUS = {

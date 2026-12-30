@@ -775,7 +775,7 @@
   // ------------------------------ 统计中心 ------------------------------
   const sourceNames = new Map(Object.entries({
     chat: '大脑对话', air_judge: '读空气判定', air_reply: '读空气回复', summary: '摘要',
-    reflection: '反思', organize: '记忆整理', embedding: '向量化', other: '其他',
+    reflection: '反思', organize: '记忆整理', embedding: '向量化', rerank: '记忆重排序', other: '其他',
   }));
   const statNumber = (value) => Number.isFinite(value) ? value.toLocaleString('zh-CN') : '未上报';
 
@@ -2145,7 +2145,7 @@
         <div class="card-header" style="margin-bottom:0">
           <div>
             <h3 class="card-title">${icon('shield')} 身份锚点记忆</h3>
-            <p class="card-desc" id="anchor-desc">将内置身份摘要写入全局长期记忆（重要度 5），所有会话均可召回。不会提交人设草稿，也不会覆盖已有锚点。</p>
+            <p class="card-desc" id="anchor-desc">确认后将内置身份摘要写入全局长期记忆（重要度 5），供跨会话召回。不会提交人设草稿，也不会覆盖已有锚点。</p>
           </div>
           <button type="button" class="btn btn-sm btn-soft" data-action="identity-anchor" aria-describedby="anchor-desc" ${state.brain.anchorBusy ? 'disabled' : ''}>写入身份锚点记忆</button>
         </div>
@@ -2200,7 +2200,7 @@
       </div>
       <div class="mt-12 small muted">
         <div>对话模型 Provider：<span class="mono">${esc(providerId)}</span></div>
-        <div class="mt-8">记忆共享范围 shared_scope：<span class="badge badge-info mono">${esc(mem.shared_scope || 'per_group')}</span></div>
+        <div class="mt-8">旧记忆共享范围 shared_scope：<span class="badge badge-info mono">${esc(mem.shared_scope || 'per_group')}</span>${mem.shared_scope === 'global' ? '（仅自动召回已确认的身份锚点）' : ''}</div>
         <div class="mt-8">长期记忆启用：${mem.enable_long_term !== false ? '是' : '否'} · 记忆总开关：${mem.enable_memory !== false ? '开启' : '关闭'}</div>
       </div>
       ${brain.enable ? '' : '<div class="callout callout-warn mt-12">' + icon('alert') + '<div>当前全局大脑处于关闭状态，下方所有群的单独开关不会生效。</div></div>'}
@@ -2338,6 +2338,10 @@
         </div>
 
         ${m.subTab === 'long' ? `
+          <div class="callout mb-12">${icon('info')}<div>
+            <strong>旧记忆库：</strong>global 模式仅自动召回已确认的身份锚点。模型不再自动读写普通全局记忆，原有记录保留，管理员仍可维护。<br>
+            <strong>个人档案与群事件：</strong>单独保存在 SQLite 中，不在此列表。召回受附属模块 layered_memory 的门禁和配置控制。语义检索和重排序默认关闭，管理员可用 <span class="mono">/记忆诊断</span> 查看状态。
+          </div></div>
           <div class="card" style="background:var(--pg-surface-2);box-shadow:none;margin-bottom:16px">
             <div class="field-label">手动添加长期记忆</div>
             <textarea class="textarea mb-8" rows="2" data-input="mem-add-text" placeholder="输入要记住的事实、喜好或约定…">${esc(m.addText || '')}</textarea>

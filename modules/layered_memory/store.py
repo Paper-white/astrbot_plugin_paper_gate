@@ -122,6 +122,14 @@ class LayeredStore:
                 raise ValueError("分层记忆数据库标识或版本不兼容，已停止操作。")
             return operation(db)
 
+    async def revision(self) -> int:
+        """读取全库变更序号，供锁外排序返回前排除并发修改或删除。"""
+        return await asyncio.to_thread(
+            self._run,
+            lambda db: db.execute("SELECT value FROM revision").fetchone()[0],
+            write=False,
+        )
+
     async def get_profile(self, scope: Scope) -> dict:
         """仅返回当前本人所在层的档案；群内不回退到私聊。"""
         profile, _ = await self._profile(scope)
@@ -196,6 +204,7 @@ class LayeredStore:
                 return old, False
             if not name and not likes:
                 db.execute(f"DELETE FROM {table} WHERE {where}", key)
+                _revision(db)
                 return {"name": "", "likes": [], "version": 0}, True
             if len(likes) > 20:
                 raise ValueError("偏好最多保留 20 项，请先删除旧项。")
@@ -240,16 +249,17 @@ class LayeredStore:
         """按完整主题删除当前群事实，返回是否删除。"""
         group = _group(scope, write=True)
         topic = _text(topic, 32)
-        return await asyncio.to_thread(
-            self._run,
-            lambda db: (
-                db.execute(
-                    "DELETE FROM group_profiles WHERE platform=? AND group_id=? AND topic=?",
-                    (*group, topic),
-                ).rowcount
-                == 1
-            ),
-        )
+
+        def delete(db: sqlite3.Connection) -> bool:
+            changed = db.execute(
+                "DELETE FROM group_profiles WHERE platform=? AND group_id=? AND topic=?",
+                (*group, topic),
+            ).rowcount
+            if changed:
+                _revision(db)
+            return bool(changed)
+
+        return await asyncio.to_thread(self._run, delete)
 
     async def list_facts(self, scope: Scope, keyword: str = "") -> list[dict]:
         """按最近修改顺序返回主题或正文包含关键词的本群事实。"""
@@ -326,13 +336,14 @@ class LayeredStore:
 
         def delete(db: sqlite3.Connection) -> bool:
             target = _event_id(db, group, event_id)
-            return (
-                db.execute(
-                    "DELETE FROM group_events WHERE platform=? AND group_id=? AND id=?",
-                    (*group, target),
-                ).rowcount
-                == 1
+            if not target:
+                return False
+            db.execute(
+                "DELETE FROM group_events WHERE platform=? AND group_id=? AND id=?",
+                (*group, target),
             )
+            _revision(db)
+            return True
 
         return await asyncio.to_thread(self._run, delete)
 

@@ -38,12 +38,15 @@ def _identifier(value: object) -> str:
     return text
 
 
-def resolve_scope(ctx: ModuleContext, event: AstrMessageEvent) -> Scope:
+def resolve_scope(
+    ctx: ModuleContext, event: AstrMessageEvent, *, air: bool = False
+) -> Scope:
     """解析已放行的当前事件，不接受外部指定的目标或权限。
 
     Args:
         ctx: 当前模块上下文。
         event: 宿主投递的消息事件。
+        air: 仅接受总控领取的读空气任务，核对原群且不授予管理权限。
 
     Returns:
         只属于本次消息的不可变作用域。
@@ -54,10 +57,12 @@ def resolve_scope(ctx: ModuleContext, event: AstrMessageEvent) -> Scope:
     """
     try:
         message = event.message_obj
-        if any(
-            getattr(source, "_paper_gate_air_wakeup", None) is not None
+        tokens = [
+            getattr(source, "_paper_gate_air_wakeup", None)
             for source in (event, message)
-        ):
+        ]
+        task = event.get_extra("_paper_gate_air_task")
+        if not air and (task is not None or any(token is not None for token in tokens)):
             raise PermissionError(_DENIED)
 
         # MessageSession 的首段是实例 ID；隔离会话的末段可能含冒号，
@@ -70,6 +75,8 @@ def resolve_scope(ctx: ModuleContext, event: AstrMessageEvent) -> Scope:
                 raise ValueError(_INVALID)
         platform = _identifier(platform)
         private = event.is_private_chat()
+        if air and private:
+            raise PermissionError(_DENIED)
         expected = MessageType.FRIEND_MESSAGE if private else MessageType.GROUP_MESSAGE
         if (
             type(private) is not bool
@@ -96,6 +103,20 @@ def resolve_scope(ctx: ModuleContext, event: AstrMessageEvent) -> Scope:
         group_id = _identifier(group)
         if group_id != _identifier(message.group_id):
             raise ValueError(_INVALID)
+        if air:
+            if (
+                task is None
+                or task.token is None
+                or not any(token is task.token for token in tokens)
+                or any(
+                    token is not None and token is not task.token for token in tokens
+                )
+                or task.umo != event.unified_msg_origin
+                or _identifier(task.group_id) != group_id
+                or getattr(task, "cancelled", False)
+            ):
+                raise PermissionError(_DENIED)
+            return Scope(platform, user_id, group_id)
     except (AttributeError, TypeError, ValueError) as exc:
         raise ValueError(_INVALID) from exc
 

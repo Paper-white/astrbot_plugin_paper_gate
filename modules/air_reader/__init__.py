@@ -143,10 +143,13 @@ _QUEUE_TTL = 180.0
 class _Wakeup:
     """一次性插话任务：排队超时、投递失败、发言冲突和卸载都走同一结算路径。"""
 
-    def __init__(self, master: Any, st: _GroupState, umo: str, log_text: str) -> None:
+    def __init__(
+        self, master: Any, st: _GroupState, umo: str, log_text: str, group_id: str = ""
+    ) -> None:
         self.queue = master.air_wakeup_queue
         self.st = st
         self.umo = umo
+        self.group_id = group_id
         self.token = object()
         self.prompt = f"【群聊读空气插话任务】以下是群聊最近的对话记录（每行带编号）：\n{log_text}"
         self.extra_system_prompt = _SILENT_PROMPT
@@ -616,7 +619,8 @@ class AirReaderRuntime:
             or real_umo in master.air_wakeup_queue
         ):
             return False
-        task = _Wakeup(master, st, real_umo, log_text)
+        # 隔离会话的 session_id 可能包含发送者信息，群号只取原消息所在群。
+        task = _Wakeup(master, st, real_umo, log_text, group_id=group_id)
 
         # 投递合成唤醒消息到对应平台（走原生管道）
         try:
@@ -634,7 +638,7 @@ class AirReaderRuntime:
                 sender=sender,
                 message=[],
                 message_str="",
-                group_id=session_part,
+                group_id=task.group_id,
             )
             if task.cancelled:
                 return False

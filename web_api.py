@@ -611,8 +611,13 @@ class GateWebAPI:
                 umo = str(body.get("umo") or "").strip()
                 if not umo:
                     return self._bad("umo 不能为空")
-                # 构造一个仅用于解析 provider 的轻量事件替身
+                # UMO 末段可能是隔离会话号，不能用于推断真实群或发送者。
                 sim = _SimEvent("", umo)
+                if not memory.model_scope(sim):
+                    return self._bad(
+                        "当前模式不支持从面板反思。global 已停用反思；"
+                        "按群模式请在原会话发送 /gate memory reflect。"
+                    )
                 added = await self.gate.brain.reflect_session(sim, umo=umo)
                 return self._ok({"added": added}, f"反思完成，新增 {added} 条长期记忆")
             elif action == "organize":
@@ -1256,7 +1261,9 @@ class _SimEvent:
         )
 
     def is_private_chat(self) -> bool:
-        return not bool(self._group_id)
+        return not self._group_id and self.unified_msg_origin.split(":", 2)[1:2] != [
+            "GroupMessage"
+        ]
 
     def get_group_id(self) -> str:
         return self._group_id

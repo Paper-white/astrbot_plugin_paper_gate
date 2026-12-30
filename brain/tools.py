@@ -114,7 +114,7 @@ class ToolBridge:
         if bool(memory_cfg.get("enable_long_term", True)):
             memory = getattr(self.master, "brain", self.master)
             memory_store = getattr(memory, "memory", None)
-            if memory_store is not None:
+            if memory_store is not None and memory_store.model_scope(event):
                 tool_set.merge(self._build_memory_tools(event, memory_store))
 
         raw_cfg = getattr(self.master, "config", None)
@@ -426,8 +426,11 @@ class ToolBridge:
     def _build_memory_tools(self, event: Any, memory_store: Any) -> ToolSet:
         """构建绑定当前 event 的 save_memory 与 search_memory 工具。"""
         tools = ToolSet()
+        scope = memory_store.model_scope(event)
 
         async def _save_memory(content: str, importance: int = 2) -> str:
+            if not scope or scope != memory_store.model_scope(event):
+                return "当前范围不可用。"
             try:
                 imp = max(1, min(5, int(importance)))
             except (TypeError, ValueError):
@@ -435,11 +438,14 @@ class ToolBridge:
             item = await memory_store.add(
                 content,
                 event=event,
+                scope_key=scope,
                 importance=imp,
             )
             return f"已成功记住（记忆编号 {item['id'][:8]}）：{item['text']}"
 
         async def _search_memory(query: str) -> str:
+            if not scope or scope != memory_store.model_scope(event):
+                return "当前范围不可用。"
             items = await memory_store.search(query, event=event, top_k=8)
             if not items:
                 return "没有找到相关的长期记忆。"

@@ -107,7 +107,32 @@ class MemoryStore:
         return max(0, int(self._cfg().get("memory_top_k", 5)))
 
     def _max_inject_chars(self) -> int:
-        return max(100, int(self._cfg().get("max_inject_chars", 1200)))
+        try:
+            return max(0, int(self._cfg().get("max_inject_chars", 1200)))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+    @staticmethod
+    def valid_memory_event(event: Any) -> bool:
+        """合成事件须能核实原群，不能把隔离会话号当成群号。"""
+        air = getattr(event, "get_extra", lambda key: None)("_paper_gate_air_task")
+        marker = getattr(
+            getattr(event, "message_obj", None), "_paper_gate_air_wakeup", None
+        )
+        if marker is None:
+            marker = getattr(event, "_paper_gate_air_wakeup", None)
+        if air is None:
+            return marker is None
+        return (
+            bool(marker)
+            and marker is getattr(air, "token", None)
+            and getattr(air, "cancelled", None) is False
+            and bool(getattr(air, "umo", None))
+            and getattr(air, "umo", None) == event.unified_msg_origin
+            and not event.is_private_chat()
+            and bool(getattr(air, "group_id", ""))
+            and air.group_id == event.get_group_id()
+        )
 
     def scope_key_for(self, event: Any, override: str | None = None) -> str:
         """计算长期记忆归属范围 key（带平台前缀避免跨平台撞号）。
@@ -122,18 +147,47 @@ class MemoryStore:
         if override and str(override).strip():
             return str(override).strip()
         mode = str(self._cfg().get("shared_scope", "per_group")).strip()
-        platform = str(event.get_platform_name() or "unknown").strip()
         if mode == "global":
             return "global"
+        scope = self.model_scope(event)
+        if not scope:
+            raise ValueError("无法确定长期记忆的实例范围")
+        return scope
+
+    def model_scope(self, event: Any) -> str | None:
+        """模型可读写的实例隔离范围；无可靠归属或全局模式时禁用。"""
+        if (
+            not self._enable_long_term()
+            or event is None
+            or not self.valid_memory_event(event)
+        ):
+            return None
+        mode = str(self._cfg().get("shared_scope", "per_group")).strip()
+        if mode not in ("per_group", "per_session"):
+            return None
+        umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        parts = umo.split(":", 2)
+        private = event.is_private_chat()
+        if (
+            len(parts) != 3
+            or not parts[0].strip()
+            or not parts[2].strip()
+            or parts[1] != ("FriendMessage" if private else "GroupMessage")
+        ):
+            return None
         if mode == "per_session":
-            umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
             return f"umo:{umo}"
-        # per_group 默认：群聊按群共享，私聊按发送者独立
-        if not event.is_private_chat():
-            gid = str(event.get_group_id() or "").strip()
-            return f"group:{platform}:{gid}"
-        uid = str(event.get_sender_id() or "").strip()
-        return f"private:{platform}:{uid}"
+        # 仅持有 UMO 的管理/后台事件不能证明原群或本人；session_id 可能是隔离拼接值。
+        if getattr(event, "message_obj", None) is None:
+            return None
+        # 旧 group/private 键只记录适配器类型，不能证明归属，留给管理员查看。
+        target = str(
+            (event.get_sender_id() if private else event.get_group_id()) or ""
+        ).strip()
+        if not target:
+            return None
+        kind = "private_instance" if private else "group_instance"
+        return f"{kind}:{parts[0]}:{target}"
 
     # ------------------------------------------------------------------
     # 短期记忆
@@ -565,12 +619,6 @@ class MemoryStore:
                 self._rebuild_cooldown_until = now + 300.0
         return dict(item)
 
-    def _visible_scope_keys(self, event: Any | None) -> set[str]:
-        if event is None:
-            return {"global"}
-        current = self.scope_key_for(event)
-        return {"global", current}
-
     async def search(
         self,
         query: str,
@@ -593,16 +641,23 @@ class MemoryStore:
         k = self._top_k() if top_k is None else max(0, int(top_k))
         if k <= 0 or not self._enable_long_term() or not self._long:
             return []
+        if (
+            scope_key is None
+            and event is not None
+            and not self.valid_memory_event(event)
+        ):
+            return []
 
-        allowed_scopes = None
-        if scope_key != "all":
-            allowed_scopes = (
-                {self.scope_key_for(event, scope_key)}
-                if scope_key is not None
-                else self._visible_scope_keys(event)
+        # 显式范围留给管理接口；模型路径绝不合并普通 global 记录。
+        scope = scope_key or self.model_scope(event)
+        if scope != "all" and (
+            not scope or not any(m["scope_key"] == scope for m in self._long)
+        ):
+            return (
+                [dict(m) for m in self._long if _is_identity_anchor(m)][:k]
+                if scope_key is None
+                else []
             )
-            if not any(m["scope_key"] in allowed_scopes for m in self._long):
-                return []
 
         q = (query or "").strip()
         # 查询向量返回后重新取最新候选，避免旧元数据搭配已提交的新索引。
@@ -611,11 +666,15 @@ class MemoryStore:
             if q and self._index is not None
             else None
         )
-        candidates = (
-            self._long
-            if allowed_scopes is None
-            else [m for m in self._long if m["scope_key"] in allowed_scopes]
-        )
+        if scope_key is None and self.model_scope(event) != scope:
+            return []
+        candidates = [
+            m
+            for m in self._long
+            if scope == "all"
+            or m["scope_key"] == scope
+            or (scope_key is None and _is_identity_anchor(m))
+        ]
         id_to_item = {m["id"]: m for m in candidates}
 
         # 1) 尝试向量检索
@@ -719,8 +778,7 @@ class MemoryStore:
         text = "\n".join(lines)
         limit = self._max_inject_chars()
         if len(text) > limit:
-            text = text[: limit - 20] + "\n（记忆已截断）\n</paper_gate_memory>"
-            # 注意外层闭合标签由调用方统一包裹，这里只截内容长度
+            text = text[:limit]
         return text
 
     async def delete(self, memory_id: str) -> bool:

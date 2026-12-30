@@ -116,7 +116,7 @@
         "default": 40
       },
       "enable_long_term": {
-        "description": "是否启用长期记忆库（支持召回注入与大脑通过 save_memory 工具主动写入）",
+        "description": "是否启用长期记忆召回。SQLite 召回还须打开 layered_memory 的分层记忆召回开关并经当前会话门禁放行。关闭不删除数据，不影响手动档案指令。",
         "type": "bool",
         "default": true
       },
@@ -137,7 +137,7 @@
         "default": 1200
       },
       "shared_scope": {
-        "description": "长期记忆的共享范围",
+        "description": "旧长期记忆库的共享范围。为避免跨会话泄漏，global 模式仅自动召回手动创建的身份锚点，禁止模型读写旧全局记忆和反思，保留旧数据。",
         "type": "string",
         "default": "per_group",
         "options": [
@@ -148,11 +148,11 @@
         "labels": [
           "按会话 UMO 隔离",
           "按群共享（同群共享，私聊独立）",
-          "全局共享（所有会话共用）"
+          "全局（仅自动召回手动身份锚点）"
         ]
       },
       "auto_reflect": {
-        "description": "是否在对话积累后自动在后台调用模型反思提炼长期记忆（默认关闭以节省 token，可用 save_memory 工具或手动反思）",
+        "description": "是否在对话积累后由模型在后台反思并提炼旧库长期记忆（默认关闭以节省 Token）。global 模式下自动和手动反思均停用。",
         "type": "bool",
         "default": false
       }
