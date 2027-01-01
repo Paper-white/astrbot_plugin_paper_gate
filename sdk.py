@@ -8,15 +8,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
+
+if TYPE_CHECKING:
+    from astrbot.api.event import MessageEventResult
 
 # 模块 handler 返回值控制常量
 CONTINUE = "paper_gate_continue"  # 不消费事件，继续后续监听器或插件
@@ -68,12 +72,51 @@ class ModuleContext:
         module_name: str,
         data_dir: Path | str,
         brain: Any = None,
+        *,
+        render_flags: dict[str, bool] | None = None,
     ) -> None:
         self.master = master
         self.module_name = module_name
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.brain = brain
+        self._render_flags = render_flags if render_flags is not None else {}
+
+    @property
+    def render_markdown_enabled(self) -> bool:
+        """同一加载器的各次指令共享开关，未配置或读取失败时只发送原文。"""
+        if self.module_name not in self._render_flags:
+            try:
+                enabled = self.load_config().get("render_markdown") is True
+            except (OSError, ValueError):
+                logging.getLogger(__name__).exception(
+                    "读取模块 %s 渲染开关失败", self.module_name
+                )
+                return False
+            self._render_flags[self.module_name] = enabled
+        return self._render_flags[self.module_name]
+
+    def command_result(
+        self,
+        event: AstrMessageEvent,
+        text: str,
+        *,
+        title: str = "",
+        markdown: str | None = None,
+    ) -> MessageEventResult | MarkdownResult:
+        """按本模块开关构造固定指令回复，格式化或绘图失败时保留原文。"""
+        if self.render_markdown_enabled:
+            try:
+                if not markdown:
+                    from .command_format import format_command_markdown
+
+                    markdown = format_command_markdown(text, title=title)
+                return MarkdownResult(markdown, fallback=text)
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "模块 %s 指令格式化失败", self.module_name
+                )
+        return event.plain_result(text)
 
     def markdown(self, text: str, *, fallback: str | None = None) -> MarkdownResult:
         """保留原文，由总控按本模块 render_markdown 开关决定是否渲染。"""
@@ -140,6 +183,7 @@ class ModuleContext:
         if not isinstance(data, dict):
             raise ValueError("模块配置必须是 dict 类型")
         _write_module_config(self._config_path, data)
+        self._render_flags[self.module_name] = data.get("render_markdown") is True
 
     @property
     def module_config(self) -> dict[str, Any]:

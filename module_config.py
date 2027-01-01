@@ -131,7 +131,15 @@ def register_schema(module: object) -> dict[str, dict]:
                     raise ValueError
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"CONFIG_SCHEMA 的 {name} 钩子签名非法") from exc
-    return deepcopy(schema)
+    # 兼容已有模块的同名声明，统一面板语义，不改模块自己的业务声明。
+    public = deepcopy(schema)
+    public["render_markdown"] = {
+        "type": "boolean",
+        "default": False,
+        "label": "固定命令渲染为图片",
+        "description": "仅将本模块的固定命令回复渲染为 Markdown 图片，与帮助菜单开关独立，不做智能判断。",
+    }
+    return public
 
 
 def config_view(
@@ -139,12 +147,20 @@ def config_view(
 ) -> dict[str, Any]:
     """仅返回声明字段，以实例、声明和有效值生成并发控制版本号。"""
     schema = module.config_schema
+    render_enabled = stored.get("render_markdown") is True
     normalize = getattr(module.module_obj, "normalize_config", None)
-    if legacy and normalize is not None:
+    if (
+        legacy
+        and getattr(module.module_obj, "CONFIG_SCHEMA", None)
+        and normalize is not None
+    ):
         normalized = normalize(deepcopy(stored))
         if not isinstance(normalized, dict):
             raise ValueError("normalize_config 必须返回字典")
         stored = stored | normalized
+    if legacy:
+        # 与 SDK 严格布尔判断一致；旧文件误存字符串时仍可在面板修正。
+        stored = stored | {"render_markdown": render_enabled}
     validate_values(schema, stored)
     values = {key: stored.get(key, spec["default"]) for key, spec in schema.items()}
     payload = {

@@ -181,10 +181,10 @@
 
 ### Markdown 单图输出（默认关闭）
 
-- 插件配置 `render_help` 控制 `/help`、`/帮助` 和模块详情，`render_stats` 控制 `/stats`。图片与文本沿用同一套门禁和权限过滤。
-- 在「附属模块」中分别打开拍卖行或分层记忆的 `render_markdown`，可将成功的 `/ah` 系列报告或 `/档案 印象` 转为一张 PNG。普通对话、LLM 工具返回值和已有图文消息链不会被全局转换。
+- 只按固定功能开关决定发图或文本，不根据字数、行数、内容或模型判断。插件配置 `render_help` 控制 `/help`、`/帮助` 和模块详情，`render_stats` 控制 `/stats`，`render_gate` 控制由插件生成的 `/gate` 子命令回复。宿主在分发前生成的提示不受本插件控制。
+- WebUI「附属模块」里每个已加载模块都有独立的图片开关 `render_markdown`，保存后生效，作用于该模块的命令、别名、用法和错误提示。比如只开启 `render_help` 时，`/help wow` 发图，`/ah help` 仍由交易行自己的开关决定。两者共用分组排版。普通对话、LLM 工具返回值、非命令监听文本和原有图文混合链不做全局转换。
 - 本地使用 Pillow 与 markdown-it-py，需安装可用中文字体。关闭时不绘图；缺依赖、队列满、文档超限或渲染失败时退回原文。已经交给平台的图片不会因为送达状态不明再补发一次。
-- 模块作者在 `CONFIG_SCHEMA` 声明 `render_markdown` 布尔项，并用 `yield ctx.markdown(markdown_text, fallback=plain_text)` 返回完整报告。普通 `str` 保持文本。不要将用户提供的路径、URL 当作图片资源读取。
+- `render_markdown` 由加载器自动提供，无须重复声明。所有注册命令的文本分支均须提供可格式化输出：通用回复用 `yield ctx.command_result(event, plain_text, title="功能名")`；自定义报告可传 `markdown=...` 或使用 `ctx.markdown(markdown_text, fallback=plain_text)`。保留可复制原文，外部内容按字面转义，不读取正文指定的文件和网络资源。
 
 ## 五、读空气模块 `air_reader` 使用指南
 

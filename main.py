@@ -16,12 +16,17 @@ import time
 import traceback
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import aclosing, asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
-from astrbot.core.message.components import Json
+from astrbot.core.message.components import Json, Plain
+from astrbot.core.message.message_event_result import (
+    MessageEventResult,
+    ResultContentType,
+)
 from astrbot.core.provider.entities import ProviderRequest
 from astrbot.core.utils.active_event_registry import active_event_registry
 
@@ -482,15 +487,9 @@ class PaperGate(Star):
                             reply = "暂时无法读取用量统计。"
                     else:
                         reply = self._module_help(event, parts[1:])
-                    key = "render_stats" if builtin == "stats" else "render_help"
-                    if self.config.get(key, False) is True:
-                        yield await self._markdown_result(
-                            event,
-                            MarkdownResult(reply),
-                            directory=builtin != "stats" and len(parts) == 1,
-                        )
-                    else:
-                        yield event.plain_result(reply)
+                    yield await self._builtin_result(
+                        event, reply, command="stats" if builtin == "stats" else "help"
+                    )
                     event.stop_event()
                     event.should_call_llm(True)
                     return
@@ -962,12 +961,14 @@ class PaperGate(Star):
         if not self._module_allowed(event, mod):
             return
 
+        ctx = self.loader._build_context(mod.name)
         if cmd.get("admin_only") and not event.is_admin():
-            yield event.plain_result("❌ 该指令仅限框架管理员使用")
+            yield await self._coerce_result(
+                event, "❌ 该指令仅限框架管理员使用", ctx, title=mod.display_name
+            )
             event.stop_event()
             return
 
-        ctx = self.loader._build_context(mod.name)
         module_error_reply = bool(self.config.get("module_error_reply", False))
         try:
             continue_propagation = False
@@ -981,7 +982,9 @@ class PaperGate(Star):
                     return
                 if item is None:
                     continue
-                res = await self._coerce_result(event, item, ctx)
+                res = await self._coerce_result(
+                    event, item, ctx, title=mod.display_name
+                )
                 if res is not None:
                     produced_reply = True
                     yield res
@@ -1008,7 +1011,12 @@ class PaperGate(Star):
                 traceback.format_exc(),
             )
             if module_error_reply and not event.is_stopped():
-                yield event.plain_result(f"⚠️ 模块 {mod.name} 执行出错: {exc}")
+                yield await self._coerce_result(
+                    event,
+                    f"⚠️ 模块 {mod.name} 执行出错: {exc}",
+                    ctx,
+                    title=mod.display_name,
+                )
                 event.stop_event()
 
     async def _dispatch_listeners(self, event: Any) -> AsyncGenerator[Any, None]:
@@ -1081,18 +1089,37 @@ class PaperGate(Star):
         self.logger.debug("附属模块 %s 触发了大脑回合", module_name)
         return built
 
+    async def _builtin_result(
+        self, event: AstrMessageEvent, text: str, *, command: str = "gate"
+    ) -> MessageChain:
+        """总控各指令只看自己的固定布尔开关，不根据内容或长度猜测。"""
+        if self.config.get(f"render_{command}", False) is not True:
+            return event.plain_result(text)
+        return await self._markdown_result(
+            event,
+            MarkdownResult(text),
+            help_menu=command == "help",
+            title={"stats": "用量统计", "gate": "门禁管理"}.get(command),
+        )
+
     async def _markdown_result(
         self,
         event: AstrMessageEvent,
         item: MarkdownResult,
         ctx: ModuleContext | None = None,
         *,
-        directory: bool = False,
+        help_menu: bool = False,
+        title: str | None = None,
+        original: MessageEventResult | None = None,
     ) -> MessageChain:
         """只在交给框架之前二选一，不在投递结果未知时重发。"""
         try:
-            if ctx is None or ctx.load_config().get("render_markdown", False) is True:
-                image = await self._renderer.render(item.text, directory=directory)
+            if ctx is None or ctx.render_markdown_enabled is True:
+                image = await self._renderer.render(
+                    item.text, help_menu=help_menu, title=title
+                )
+                if original is not None:
+                    return replace(original, chain=[image])
                 return event.chain_result([image])
         except Exception as exc:
             self.logger.warning(
@@ -1100,16 +1127,44 @@ class PaperGate(Star):
                 ctx.module_name if ctx else PLUGIN_NAME,
                 type(exc).__name__,
             )
+        if original is not None:
+            return original
         return event.plain_result(item.text if item.fallback is None else item.fallback)
 
     async def _coerce_result(
-        self, event: AstrMessageEvent, item: Any, ctx: ModuleContext
+        self,
+        event: AstrMessageEvent,
+        item: Any,
+        ctx: ModuleContext,
+        *,
+        title: str | None = None,
     ) -> Any | None:
-        """只转换显式 Markdown 与普通字符串，不拆解已有消息链。"""
+        """仅注册指令传入标题以补齐普通文本；监听器只渲染显式 Markdown。"""
         if isinstance(item, MarkdownResult):
             return await self._markdown_result(event, item, ctx)
         if isinstance(item, str):
-            return event.plain_result(item) if item.strip() else None
+            if not item.strip():
+                return None
+            if title is None:
+                return event.plain_result(item)
+            return await self._markdown_result(
+                event, MarkdownResult(item), ctx, title=title
+            )
+        if (
+            title is not None
+            and isinstance(item, MessageEventResult)
+            and item.result_content_type == ResultContentType.GENERAL_RESULT
+            and item.async_stream is None
+            and item.chain
+            and all(isinstance(part, Plain) for part in item.chain)
+        ):
+            return await self._markdown_result(
+                event,
+                MarkdownResult(item.get_plain_text()),
+                ctx,
+                title=title,
+                original=item,
+            )
         return item
 
     # ------------------------------------------------------------------
@@ -1242,7 +1297,7 @@ async def gate_help(self: PaperGate, event: AstrMessageEvent):
         "  /gate gadmin <add|del|list> [用户ID] [群号] —— 设置/查询群管理员（仅 L1 可操作）\n"
         "提示：被设为群管理员(L0.5)的成员可在本群用 /gate allow /deny /mode /list 管理本群插件，不能开启全局禁用的插件。"
     )
-    yield event.plain_result(text)
+    yield await self._builtin_result(event, text)
     event.stop_event()
 
 
@@ -1261,7 +1316,7 @@ async def gate_sid(self: PaperGate, event: AstrMessageEvent):
         f"当前生效规则作用域：{scope_label}\n"
         f"是否框架管理员：{'是' if event.is_admin() else '否'}"
     )
-    yield event.plain_result(text)
+    yield await self._builtin_result(event, text)
     event.stop_event()
 
 
@@ -1270,14 +1325,14 @@ async def gate_list(self: PaperGate, event: AstrMessageEvent, group_id: str = ""
     # L1 可查任意作用域；L0.5 只能查本群
     if not event.is_admin():
         if event.is_private_chat() or not self.engine.is_group_admin(event):
-            yield event.plain_result(
-                "❌ 只有框架管理员或本群管理员可以查看完整门禁规则"
+            yield await self._builtin_result(
+                event, "❌ 只有框架管理员或本群管理员可以查看完整门禁规则"
             )
             event.stop_event()
             return
     ok, st, sid, err = self._group_admin_scope_check(event, group_id)
     if not ok:
-        yield event.plain_result(err)
+        yield await self._builtin_result(event, err)
         event.stop_event()
         return
     assert st is not None
@@ -1307,7 +1362,7 @@ async def gate_list(self: PaperGate, event: AstrMessageEvent, group_id: str = ""
         f"当前启用的附属模块：{', '.join(enabled_modules) or '（无）'}\n"
         f"全局用户黑名单：{', '.join(doc['user_blacklist_global']) or '（无）'}"
     )
-    yield event.plain_result(text)
+    yield await self._builtin_result(event, text)
     event.stop_event()
 
 
@@ -1317,14 +1372,14 @@ async def gate_mode(
 ):
     mode_clean = _s(mode).lower()
     if mode_clean not in ("blacklist", "whitelist"):
-        yield event.plain_result(
-            "⚠️ 用法：/gate mode <blacklist|whitelist> [群号/global/UMO]"
+        yield await self._builtin_result(
+            event, "⚠️ 用法：/gate mode <blacklist|whitelist> [群号/global/UMO]"
         )
         event.stop_event()
         return
     ok, st, sid, err = self._group_admin_scope_check(event, group_id)
     if not ok:
-        yield event.plain_result(err)
+        yield await self._builtin_result(event, err)
         event.stop_event()
         return
     assert st is not None
@@ -1343,7 +1398,7 @@ async def gate_mode(
         msg = f"✅ 已将 {desc_label} 设为{label}"
     except ValueError as exc:
         msg = f"⚠️ 设置失败：{exc}"
-    yield event.plain_result(msg)
+    yield await self._builtin_result(event, msg)
     event.stop_event()
 
 
@@ -1382,7 +1437,7 @@ async def gate_allow(
     self: PaperGate, event: AstrMessageEvent, plugin_name: str = "", group_id: str = ""
 ):
     msg = await _set_plugin_rule(self, event, plugin_name, group_id, True)
-    yield event.plain_result(msg)
+    yield await self._builtin_result(event, msg)
     event.stop_event()
 
 
@@ -1391,7 +1446,7 @@ async def gate_deny(
     self: PaperGate, event: AstrMessageEvent, plugin_name: str = "", group_id: str = ""
 ):
     msg = await _set_plugin_rule(self, event, plugin_name, group_id, False)
-    yield event.plain_result(msg)
+    yield await self._builtin_result(event, msg)
     event.stop_event()
 
 
@@ -1405,7 +1460,9 @@ async def gate_gadmin(
 ):
     # 严格只有 L1 能操作 gadmin（群管理员无权任免群管理员）
     if not event.is_admin():
-        yield event.plain_result("❌ 只有框架管理员（L1）可以任免群管理员")
+        yield await self._builtin_result(
+            event, "❌ 只有框架管理员（L1）可以任免群管理员"
+        )
         event.stop_event()
         return
     act = _s(action).lower()
@@ -1426,13 +1483,14 @@ async def gate_gadmin(
             msg = f"群({gid_q}) 的群管理员：{', '.join(admins) or '（暂无）'}"
         else:
             msg = "用法：/gate gadmin <add|del|list> [用户ID] [群号]"
-        yield event.plain_result(msg)
+        yield await self._builtin_result(event, msg)
         event.stop_event()
         return
 
     if act not in ("add", "del", "remove") or not _s(user_id) or not gid_str:
-        yield event.plain_result(
-            "⚠️ 用法：/gate gadmin <add|del> <用户ID> [群号]（在群里执行可省略群号；跨平台用户可加 telegram:123 前缀）"
+        yield await self._builtin_result(
+            event,
+            "⚠️ 用法：/gate gadmin <add|del> <用户ID> [群号]（在群里执行可省略群号；跨平台用户可加 telegram:123 前缀）",
         )
         event.stop_event()
         return
@@ -1441,9 +1499,10 @@ async def gate_gadmin(
         self.engine.set_group_admin(gid_str, uid, act == "add")
         await self.save_rules()
     word = "设为" if act == "add" else "移除"
-    yield event.plain_result(
+    yield await self._builtin_result(
+        event,
         f"✅ 已将用户 `{uid}` {word} 群({gid_str}) 的群管理员（L0.5）。\n"
-        f"当前该群管理员：{', '.join(self.engine.list_group_admins(gid_str))}"
+        f"当前该群管理员：{', '.join(self.engine.list_group_admins(gid_str))}",
     )
     event.stop_event()
 
@@ -1451,14 +1510,14 @@ async def gate_gadmin(
 @GateGroup.command("reset", desc="重置指定群或全局门禁规则")
 async def gate_reset(self: PaperGate, event: AstrMessageEvent, group_id: str = ""):
     if not self._admin_check(event):
-        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+        yield await self._builtin_result(event, "❌ 只有框架管理员可以管理门禁")
         event.stop_event()
         return
     # 私聊未指定群号时防误清全局，要求显式传 global
     gid_str = _s(group_id)
     if event.is_private_chat() and not gid_str:
-        yield event.plain_result(
-            "⚠️ 私聊中执行 reset 请明确指定群号，或传 global 确认重置全局规则。"
+        yield await self._builtin_result(
+            event, "⚠️ 私聊中执行 reset 请明确指定群号，或传 global 确认重置全局规则。"
         )
         event.stop_event()
         return
@@ -1469,8 +1528,8 @@ async def gate_reset(self: PaperGate, event: AstrMessageEvent, group_id: str = "
     extra = ""
     if st == "group" and self.engine.to_dict().get("default_group_mode") == "silent":
         extra = "（当前默认群策略为全群静默，该群未重新开启能力前将禁止一切非门禁回复）"
-    yield event.plain_result(
-        f"✅ 已重置 {desc_label} 的作用域规则（用户黑名单保持不变）{extra}"
+    yield await self._builtin_result(
+        event, f"✅ 已重置 {desc_label} 的作用域规则（用户黑名单保持不变）{extra}"
     )
     event.stop_event()
 
@@ -1484,14 +1543,15 @@ async def gate_user(
     group_id: str = "",
 ):
     if not self._admin_check(event):
-        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+        yield await self._builtin_result(event, "❌ 只有框架管理员可以管理门禁")
         event.stop_event()
         return
     act = _s(action).lower()
     uid = _s(user_id)
     if act not in ("deny", "allow") or not uid:
-        yield event.plain_result(
-            "⚠️ 用法：/gate user <deny|allow> <用户ID> [群号/global]，跨平台可加平台前缀如 telegram:123"
+        yield await self._builtin_result(
+            event,
+            "⚠️ 用法：/gate user <deny|allow> <用户ID> [群号/global]，跨平台可加平台前缀如 telegram:123",
         )
         event.stop_event()
         return
@@ -1516,14 +1576,14 @@ async def gate_user(
         msg = f"✅ 已将用户 {uid} {word} {label}黑名单"
     except ValueError as exc:
         msg = f"⚠️ 操作失败：{exc}"
-    yield event.plain_result(msg)
+    yield await self._builtin_result(event, msg)
     event.stop_event()
 
 
 @GateGroup.command("modules", desc="列出附属模块加载状态")
 async def gate_modules(self: PaperGate, event: AstrMessageEvent):
     if not self._admin_check(event):
-        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+        yield await self._builtin_result(event, "❌ 只有框架管理员可以管理门禁")
         event.stop_event()
         return
     infos = self.loader.list_modules_info()
@@ -1537,14 +1597,14 @@ async def gate_modules(self: PaperGate, event: AstrMessageEvent):
         lines.append("加载失败模块：")
         for k, err in self.loader.failed_modules.items():
             lines.append(f"- {k}: {err}")
-    yield event.plain_result("\n".join(lines))
+    yield await self._builtin_result(event, "\n".join(lines))
     event.stop_event()
 
 
 @GateGroup.command("load", desc="加载指定附属模块")
 async def gate_load(self: PaperGate, event: AstrMessageEvent, module_name: str = ""):
     if not self._admin_check(event):
-        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+        yield await self._builtin_result(event, "❌ 只有框架管理员可以管理门禁")
         event.stop_event()
         return
     try:
@@ -1552,14 +1612,14 @@ async def gate_load(self: PaperGate, event: AstrMessageEvent, module_name: str =
         msg = f"✅ 已加载附属模块 {mod.name} (v{mod.version})"
     except Exception as exc:
         msg = f"⚠️ 加载失败：{exc}"
-    yield event.plain_result(msg)
+    yield await self._builtin_result(event, msg)
     event.stop_event()
 
 
 @GateGroup.command("unload", desc="卸载指定附属模块")
 async def gate_unload(self: PaperGate, event: AstrMessageEvent, module_name: str = ""):
     if not self._admin_check(event):
-        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+        yield await self._builtin_result(event, "❌ 只有框架管理员可以管理门禁")
         event.stop_event()
         return
     ok = await self.loader.unload_module(_s(module_name))
@@ -1568,14 +1628,14 @@ async def gate_unload(self: PaperGate, event: AstrMessageEvent, module_name: str
         if ok
         else f"⚠️ 未找到已加载模块：{_s(module_name)}"
     )
-    yield event.plain_result(msg)
+    yield await self._builtin_result(event, msg)
     event.stop_event()
 
 
 @GateGroup.command("reload", desc="重载指定附属模块（不填则重载全部并扫描新模块）")
 async def gate_reload(self: PaperGate, event: AstrMessageEvent, module_name: str = ""):
     if not self._admin_check(event):
-        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+        yield await self._builtin_result(event, "❌ 只有框架管理员可以管理门禁")
         event.stop_event()
         return
     target = _s(module_name)
@@ -1584,7 +1644,7 @@ async def gate_reload(self: PaperGate, event: AstrMessageEvent, module_name: str
         msg = f"✅ 成功重载/加载 {len(names)} 个模块：{', '.join(names)}"
     else:
         msg = "⚠️ 没有模块被成功重载，请用 /gate modules 查看失败原因。"
-    yield event.plain_result(msg)
+    yield await self._builtin_result(event, msg)
     event.stop_event()
 
 
@@ -1595,7 +1655,7 @@ async def gate_brain(
     self: PaperGate, event: AstrMessageEvent, state: str = "", group_id: str = ""
 ):
     if not self._admin_check(event):
-        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+        yield await self._builtin_result(event, "❌ 只有框架管理员可以管理门禁")
         event.stop_event()
         return
     st = _s(state).lower()
@@ -1604,14 +1664,15 @@ async def gate_brain(
         here_ok = self.engine.is_brain_enabled_for(event, self.brain.is_enabled())
         disabled = self.engine.to_dict().get("brain_disabled_scopes", [])
         enabled = "开启" if self.brain.is_enabled() else "关闭"
-        yield event.plain_result(
+        yield await self._builtin_result(
+            event,
             f"自研大脑全局开关：{enabled}；当前会话是否允许回复：{'允许' if here_ok else '已关闭'}\n"
             f"单独关闭的群/会话：{', '.join(disabled) or '（无）'}\n"
             "用法：\n"
             "  /gate brain on|off —— 开关全局大脑\n"
             "  /gate brain off <群号> —— 单独关闭指定群的大脑回复（不影响 /gate 指令和附属模块）\n"
             "  /gate brain on <群号> —— 重新开启指定群的大脑回复\n"
-            "  /gate brain on global —— 清除所有单独关闭名单（恢复跟随全局开关）"
+            "  /gate brain on global —— 清除所有单独关闭名单（恢复跟随全局开关）",
         )
         event.stop_event()
         return
@@ -1628,7 +1689,7 @@ async def gate_brain(
                 msg = "✅ 已清除所有单群关闭记录，全部群恢复跟随全局大脑开关。"
             else:
                 msg = "提示：关闭全局大脑请直接使用 /gate brain off（不带群号）。"
-            yield event.plain_result(msg)
+            yield await self._builtin_result(event, msg)
             event.stop_event()
             return
         # 指定群或 UMO
@@ -1639,7 +1700,7 @@ async def gate_brain(
         msg = f"✅ 已{'开启' if st == 'on' else '关闭'} {desc_label} 的大脑回复。" + (
             "（该群仍可正常使用 /gate 指令和已启用的附属模块）" if st == "off" else ""
         )
-        yield event.plain_result(msg)
+        yield await self._builtin_result(event, msg)
         event.stop_event()
         return
 
@@ -1653,8 +1714,8 @@ async def gate_brain(
             save_fn()
     except Exception:
         pass
-    yield event.plain_result(
-        f"✅ 自研大脑全局已{'开启'}" if st == "on" else "✅ 自研大脑全局已关闭"
+    yield await self._builtin_result(
+        event, f"✅ 自研大脑全局已{'开启'}" if st == "on" else "✅ 自研大脑全局已关闭"
     )
     event.stop_event()
 
@@ -1662,7 +1723,7 @@ async def gate_brain(
 @GateGroup.command("memory", desc="管理记忆库（stats / clear_short / reflect）")
 async def gate_memory(self: PaperGate, event: AstrMessageEvent, action: str = "stats"):
     if not self._admin_check(event):
-        yield event.plain_result("❌ 只有框架管理员可以管理门禁")
+        yield await self._builtin_result(event, "❌ 只有框架管理员可以管理门禁")
         event.stop_event()
         return
     act = _s(action).lower() or "stats"
@@ -1685,7 +1746,7 @@ async def gate_memory(self: PaperGate, event: AstrMessageEvent, action: str = "s
             msg = f"⚠️ 反思失败（请确认已配置对话模型）：{exc}"
     else:
         msg = "⚠️ 用法：/gate memory <stats|clear_short|reflect>"
-    yield event.plain_result(msg)
+    yield await self._builtin_result(event, msg)
     event.stop_event()
 
 

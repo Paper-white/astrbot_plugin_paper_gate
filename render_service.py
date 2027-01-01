@@ -11,14 +11,18 @@ _PARALLEL = 2
 _QUEUE = 8
 
 
-def _render(text: str, directory: bool) -> Comp.Image:
+def _render(text: str, help_menu: bool, title: str | None) -> Comp.Image:
     # 可选依赖仅在开启后由工作线程加载；图片编码也不占用事件循环。
     from .markdown_render import render_markdown
 
-    if directory:
+    if help_menu:
         from .markdown_render import help_markdown
 
         text = help_markdown(text)
+    elif title is not None:
+        from .command_format import format_command_markdown
+
+        text = format_command_markdown(text, title=title)
     png = render_markdown(text)
     if not isinstance(png, bytes) or not png.startswith(b"\x89PNG\r\n\x1a\n"):
         raise ValueError("渲染器未返回 PNG")
@@ -40,7 +44,9 @@ class RenderService:
         if not job.cancelled():
             job.exception()  # 请求已超时也要取走迟到的线程异常。
 
-    async def render(self, text: str, *, directory: bool = False) -> Comp.Image:
+    async def render(
+        self, text: str, *, help_menu: bool = False, title: str | None = None
+    ) -> Comp.Image:
         """请求一张图片；超限或失败向调用方报错，由发送出口统一降级。"""
         if self._closed:
             raise asyncio.CancelledError
@@ -63,7 +69,7 @@ class RenderService:
                 if self._closed:
                     raise asyncio.CancelledError
                 job = asyncio.get_running_loop().run_in_executor(
-                    None, _render, text, directory
+                    None, _render, text, help_menu, title
                 )
             except BaseException:
                 self._slots.release()

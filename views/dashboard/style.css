@@ -531,6 +531,21 @@ table.pg-table { width: 100%; border-collapse: collapse; font-size: 12.5px; min-
 .switch input:focus-visible + .switch-slider { box-shadow: 0 0 0 3px var(--pg-primary-soft); }
 .switch input:disabled + .switch-slider { opacity: 0.5; cursor: not-allowed; }
 
+.module-render {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  margin-top: auto; min-height: 44px; padding: 10px 12px;
+  background: var(--pg-surface); color: var(--pg-text); font-weight: 600;
+  border: 1px solid var(--pg-border); border-radius: 10px;
+}
+.module-render .small { margin-left: auto; color: var(--pg-text-2); }
+.module-render[aria-checked="true"] { background: var(--pg-primary-soft); border-color: var(--pg-primary-border); }
+.module-render[aria-checked="true"] .switch-slider { background: var(--pg-primary); }
+.module-render[aria-checked="true"] .switch-slider::before { transform: translateX(18px); }
+.module-render:enabled:hover { border-color: var(--pg-primary); cursor: pointer; }
+.module-render:focus-visible { outline: 2px solid var(--pg-primary); outline-offset: 2px; }
+.module-render:disabled { opacity: .7; cursor: not-allowed; }
+.grid-modules [hidden] { display: none; }
+
 /* ---------- 空态与加载 ---------- */
 .empty-state {
   padding: 30px 16px;

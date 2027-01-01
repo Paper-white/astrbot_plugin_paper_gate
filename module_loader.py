@@ -155,6 +155,7 @@ class ModuleLoader:
         self._lifecycle_lock = asyncio.Lock()
         self._config_lock = getattr(self.master, "_rule_lock", None) or asyncio.Lock()
         self._pending_views: dict[str, dict] = {}
+        self._render_flags: dict[str, bool] = {}
 
     def _build_context(self, module_name: str) -> ModuleContext:
         data_dir = (self.data_base_dir / module_name).resolve()
@@ -164,7 +165,13 @@ class ModuleLoader:
         ):
             raise ValueError("拒绝访问模块目录之外的配置")
         brain = getattr(self.master, "brain", None)
-        return ModuleContext(self.master, module_name, data_dir, brain=brain)
+        return ModuleContext(
+            self.master,
+            module_name,
+            data_dir,
+            brain=brain,
+            render_flags=self._render_flags,
+        )
 
     async def _run_hook(
         self, module_obj: Any, hook_name: str, ctx: ModuleContext
@@ -420,6 +427,7 @@ class ModuleLoader:
         if previous is not None:
             self.modules.pop(previous.name)
         self.modules[std_name] = loaded
+        self._render_flags.pop(std_name, None)
         self.stem_to_name[stem.lower()] = std_name
         self.failed_modules.pop(stem, None)
         self._rebuild_indexes()
@@ -459,6 +467,7 @@ class ModuleLoader:
             self._detach_package(loaded.module_path)
         if self.modules.get(loaded.name) is loaded:
             self.modules.pop(loaded.name)
+            self._render_flags.pop(loaded.name, None)
             self.stem_to_name.pop(loaded.stem.lower(), None)
             self._rebuild_indexes()
         self.logger.info("附属模块已卸载: %s", loaded.name)
@@ -637,10 +646,23 @@ class ModuleLoader:
             before = stored | current["values"]
             candidate = before | deepcopy(values)
             validate_values(loaded.config_schema, candidate)
-            validate = getattr(loaded.module_obj, "validate_config", None)
+            declared = getattr(loaded.module_obj, "CONFIG_SCHEMA", {})
+            validate = (
+                getattr(loaded.module_obj, "validate_config", None)
+                if declared
+                else None
+            )
             if validate is not None and validate(deepcopy(candidate)) is not None:
                 raise ValueError("validate_config 必须返回 None")
-            apply = getattr(loaded.module_obj, "apply_config", None)
+            apply = (
+                getattr(loaded.module_obj, "apply_config", None) if declared else None
+            )
+            # 面板可能提交整份表单；仅改主控开关不重启无热应用钩子的模块。
+            # 有钩子仍需同步运行时快照，避免模块后续自行保存时覆盖新开关。
+            render_only = "render_markdown" in values and all(
+                key == "render_markdown" or candidate[key] == before[key]
+                for key in values
+            )
 
             async def run_apply(config: dict) -> None:
                 result = apply(ctx, deepcopy(config))
@@ -648,11 +670,12 @@ class ModuleLoader:
                     await result
 
             ctx.save_config(candidate)
+            self._render_flags[name] = before["render_markdown"]
             self._pending_views[name] = current
             try:
                 if apply is not None:
                     await run_apply(candidate)
-                else:
+                elif not render_only:
                     loaded = await self._load_module(loaded.stem, expected=loaded)
             except BaseException as exc:
                 # 安全重载在发布新实例后才释放旧资源；此时若取消，必须保留新文件。
@@ -675,6 +698,8 @@ class ModuleLoader:
                 raise RuntimeError("应用模块配置失败") from exc
             finally:
                 self._pending_views.pop(name, None)
+                self._render_flags.pop(name, None)
+            self._render_flags[name] = candidate["render_markdown"]
             return config_view(loaded, candidate, legacy=False)
 
     def list_modules_info(self) -> list[dict[str, Any]]:

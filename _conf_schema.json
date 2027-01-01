@@ -34,6 +34,11 @@
     "type": "bool",
     "default": false
   },
+  "render_gate": {
+    "description": "将 /gate 管理指令的回复（含帮助、错误和短提示）渲染为单张图片，失败时发送原文",
+    "type": "bool",
+    "default": false
+  },
   "brain": {
     "description": "自研 LLM 大脑（复用内置 Agent 引擎执行工具，但人设与上下文由插件维护，不写 AstrBot 原生会话历史库）",
     "type": "object",

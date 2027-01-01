@@ -1100,20 +1100,39 @@ async def csl_cmd(
     ]
     ordered = preferred or log_files or cands
     if not ordered:
-        yield event.plain_result(_HELP_TEXT)
+        yield ctx.command_result(event, _HELP_TEXT, title="皮肤日志解析用法")
         yield STOP
         return
 
     cand = ordered[0]
     try:
-        _res, reply_text = await _process_candidate(ctx, event, cand, cfg)
+        res, reply_text = await _process_candidate(ctx, event, cand, cfg)
         if reply_text:
-            yield event.plain_result(reply_text)
+            markdown = None
+            if res and res.get("status") in {"ok", "incomplete"}:
+                from ...command_format import format_command_markdown
+
+                # format_result 固定首行为标题，首段是日志与玩家资料，后续段为补充说明。
+                _, _, body = reply_text.partition("\n")
+                summary, _, notes = body.partition("\n\n")
+                markdown = "# CustomSkinLoader 日志解析\n\n## 日志概览\n\n"
+                markdown += format_command_markdown(summary)
+                if notes:
+                    markdown += "\n\n## 加载详情与提示\n\n" + format_command_markdown(
+                        notes
+                    )
+            yield ctx.command_result(
+                event, reply_text, title="皮肤日志解析", markdown=markdown
+            )
             yield STOP
             return
-        yield event.plain_result("解析失败，请稍后重试。")
+        yield ctx.command_result(
+            event, "解析失败，请稍后重试。", title="皮肤日志解析失败"
+        )
         yield STOP
     except Exception as exc:
         _log(ctx).exception("csl_log 手动解析日志文件失败：%s", cand.get("filename"))
-        yield event.plain_result(f"解析日志时出错了：{exc}")
+        yield ctx.command_result(
+            event, f"解析日志时出错了：{exc}", title="皮肤日志解析失败"
+        )
         yield STOP

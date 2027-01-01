@@ -12,6 +12,7 @@ from datetime import datetime
 from astrbot.core.agent.tool import FunctionTool
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 
+from ...command_format import format_command_markdown
 from ...module_config import validate_values
 from ...sdk import MarkdownResult, ModuleContext, command
 from . import actions, dynamic, retrieval
@@ -39,7 +40,7 @@ HELP = {
 CONFIG_SCHEMA = {
     "render_markdown": {
         "type": "boolean",
-        "label": "档案使用 Markdown 图片",
+        "label": "档案与记忆诊断使用 Markdown 图片",
         "default": False,
     },
     "dynamic_enabled": {
@@ -271,17 +272,23 @@ def schedule_impression(
     )
 
 
+def _command_reply(ctx: ModuleContext, title: str, plain: str) -> str | MarkdownResult:
+    if not _config["render_markdown"]:
+        return plain
+    return ctx.markdown(format_command_markdown(plain, title=title), fallback=plain)
+
+
 @command("档案", desc=_USAGE["档案"])
 async def profile_impression(
     ctx: ModuleContext, event: AstrMessageEvent, args: list[str]
 ) -> str | MarkdownResult:
     """仅展示本人当前范围的档案，群内绝不回退到私聊。"""
     if args != ["印象"]:
-        return _USAGE["档案"]
+        return _command_reply(ctx, "档案印象", _USAGE["档案"])
     config = _config
     try:
         if _unloaded or not _allowed(ctx, event):
-            return "当前会话无权查看档案。"
+            return _command_reply(ctx, "档案印象", "当前会话无权查看档案。")
         scope = resolve_scope(ctx, event)
         store = LayeredStore(ctx.data_dir / "layered_memory.db", config)
         profile = await store.get_profile(scope)
@@ -290,13 +297,15 @@ async def profile_impression(
             or not _allowed(ctx, event)
             or resolve_scope(ctx, event) != scope
         ):
-            return "会话或权限已变化，请重新查询。"
+            return _command_reply(ctx, "档案印象", "会话或权限已变化，请重新查询。")
     except (ValueError, PermissionError):
-        return "无法确认当前会话身份或权限，未展示档案。"
+        return _command_reply(
+            ctx, "档案印象", "无法确认当前会话身份或权限，未展示档案。"
+        )
     except Exception as exc:
         logger = getattr(ctx.master, "logger", None) or logging.getLogger(__name__)
         logger.error("分层记忆档案读取失败：%s", type(exc).__name__)
-        return "记忆服务暂不可用，请稍后查询。"
+        return _command_reply(ctx, "档案印象", "记忆服务暂不可用，请稍后查询。")
     title = "群内回复公开，仅展示你在本群的档案。" if scope.group_id else "本人私聊档案"
     rows = [
         ("称呼", profile["name"] or "未设置"),
@@ -432,12 +441,14 @@ async def recall_context(
 
 
 @command("记忆诊断", desc=_USAGE["记忆诊断"], admin_only=True)
-async def diagnose(ctx: ModuleContext, event: AstrMessageEvent, args: list[str]) -> str:
+async def diagnose(
+    ctx: ModuleContext, event: AstrMessageEvent, args: list[str]
+) -> str | MarkdownResult:
     """只在框架管理员明确要求测试时发送固定合成样本。"""
     if event.is_admin() is not True or not _allowed(ctx, event):
-        return "当前会话无权诊断记忆。"
+        return _command_reply(ctx, "记忆诊断", "当前会话无权诊断记忆。")
     if args and args != ["测试"]:
-        return _USAGE["记忆诊断"]
+        return _command_reply(ctx, "记忆诊断", _USAGE["记忆诊断"])
     config = _config
     flags = "；".join(
         f"{name}：{'开启' if config[key] else '关闭'}"
@@ -449,4 +460,4 @@ async def diagnose(ctx: ModuleContext, event: AstrMessageEvent, args: list[str])
     )
     models = Providers(ctx, event, config)
     result = await models.probe() if args else models.status()
-    return f"{flags}\n{result}"
+    return _command_reply(ctx, "记忆诊断", f"{flags}\n{result}")

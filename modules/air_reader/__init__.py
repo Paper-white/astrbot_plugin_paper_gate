@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ...module_config import validate_values
-from ...sdk import CONTINUE, ModuleContext, command, on_message
+from ...sdk import CONTINUE, MarkdownResult, ModuleContext, command, on_message
 
 META = {
     "name": "air_reader",
@@ -819,31 +819,60 @@ async def on_group_message(ctx: ModuleContext, event: Any) -> str:
     return CONTINUE
 
 
+def _air_result(
+    ctx: ModuleContext,
+    event: Any,
+    text: str,
+    *,
+    title: str,
+    markdown: str | None = None,
+) -> str | MarkdownResult:
+    # 保留读空气命令原有的字符串返回约定，由总控包装纯文本。
+    if getattr(ctx, "render_markdown_enabled", False) is not True:
+        return text
+    result = ctx.command_result(event, text, title=title, markdown=markdown)
+    return result if isinstance(result, MarkdownResult) else text
+
+
 @command("air_on", desc="开启当前群的读空气插话（管理员）", admin_only=True)
-async def cmd_air_on(ctx: ModuleContext, event: Any, args: list[str]) -> str:
+async def cmd_air_on(
+    ctx: ModuleContext, event: Any, args: list[str]
+) -> str | MarkdownResult:
+    title = "开启读空气插话"
     rt = _RUNTIME
     if rt is None:
-        return "读空气模块未初始化"
+        return _air_result(ctx, event, "读空气模块未初始化", title=title)
     gid = str(event.get_group_id() or "").strip()
     if event.is_private_chat() or not gid:
-        return "请在群聊中执行 /air_on，或提供群号（暂未指定则只在群里生效）"
+        return _air_result(
+            ctx,
+            event,
+            "请在群聊中执行 /air_on，或提供群号（暂未指定则只在群里生效）",
+            title=title,
+        )
     rt.set_group_air_enabled(gid, True)
     _set_group_module_gate(rt.master, gid, True)
     await _save_gate_rules(rt.master)
-    return (
+    return _air_result(
+        ctx,
+        event,
         f"✅ 已在本群({gid})同时开启读空气模块门禁与插话白名单。"
-        "安全提示：请确保自研大脑已在 /gate brain on 开启。"
+        "安全提示：请确保自研大脑已在 /gate brain on 开启。",
+        title=title,
     )
 
 
 @command("air_off", desc="关闭当前群的读空气插话（管理员）", admin_only=True)
-async def cmd_air_off(ctx: ModuleContext, event: Any, args: list[str]) -> str:
+async def cmd_air_off(
+    ctx: ModuleContext, event: Any, args: list[str]
+) -> str | MarkdownResult:
+    title = "关闭读空气插话"
     rt = _RUNTIME
     if rt is None:
-        return "读空气模块未初始化"
+        return _air_result(ctx, event, "读空气模块未初始化", title=title)
     gid = str(event.get_group_id() or "").strip()
     if event.is_private_chat() or not gid:
-        return "请在群聊中执行 /air_off"
+        return _air_result(ctx, event, "请在群聊中执行 /air_off", title=title)
     rt.set_group_air_enabled(gid, False)
     allowed = rt.config["allowed_groups"]
     if "*" in allowed and args and args[0] == "global":
@@ -851,33 +880,51 @@ async def cmd_air_off(ctx: ModuleContext, event: Any, args: list[str]) -> str:
     rt.save_config_via_ctx(ctx)
     _set_group_module_gate(rt.master, gid, False)
     await _save_gate_rules(rt.master)
-    return f"✅ 已在本群({gid})同时关闭读空气模块门禁与插话白名单。"
+    return _air_result(
+        ctx,
+        event,
+        f"✅ 已在本群({gid})同时关闭读空气模块门禁与插话白名单。",
+        title=title,
+    )
 
 
 @command("air_status", desc="查看当前群读空气状态与最近判定")
-async def cmd_air_status(ctx: ModuleContext, event: Any, args: list[str]) -> str:
+async def cmd_air_status(
+    ctx: ModuleContext, event: Any, args: list[str]
+) -> str | MarkdownResult:
+    title = "读空气状态"
     rt = _RUNTIME
     if rt is None:
-        return "读空气模块未初始化"
+        return _air_result(ctx, event, "读空气模块未初始化", title=title)
     gid = str(event.get_group_id() or "").strip() or "当前非群聊"
     status_txt = "开启插话" if rt.is_group_allowed(gid) else "仅旁听记录（未开启插话）"
-    lines = [
+    overview = [
         f"读空气模块版本：{META['version']}",
         f"本群状态：{status_txt}（群号 {gid}）",
         f"全局插话白名单配置：{rt.config['allowed_groups'] or '（空）'}",
     ]
+    details = []
     if gid != "当前非群聊":
         info = rt.get_group_dashboard_info(gid)
-        lines.extend(
-            [
-                f"门禁模块开关放行：{'是' if info['module_allowed'] else '否'}，"
-                f"在 allowed_groups：{'是' if info['in_allowed_groups'] else '否'}，"
-                f"综合插话开关：{'开' if info['air_enabled'] else '关'}",
-                f"本小时已插话：{info['replies_this_hour']}/{info['max_replies_per_hour']}，"
-                f"冷却剩余：{info['cooldown_remaining']:.1f}s，"
-                f"禁言剩余：{info['muted_remaining']:.1f}s",
-                f"缓冲消息数：{info['buffer_size']}，待判定新消息：{info['pending_count']}",
-                f"最近判定原因：{info['last_reason']}",
-            ]
+        details = [
+            f"门禁模块开关放行：{'是' if info['module_allowed'] else '否'}，"
+            f"在 allowed_groups：{'是' if info['in_allowed_groups'] else '否'}，"
+            f"综合插话开关：{'开' if info['air_enabled'] else '关'}",
+            f"本小时已插话：{info['replies_this_hour']}/{info['max_replies_per_hour']}，"
+            f"冷却剩余：{info['cooldown_remaining']:.1f}s，"
+            f"禁言剩余：{info['muted_remaining']:.1f}s",
+            f"缓冲消息数：{info['buffer_size']}，待判定新消息：{info['pending_count']}",
+            f"最近判定原因：{info['last_reason']}",
+        ]
+    from ...command_format import format_command_markdown
+
+    markdown = f"# {title}\n\n## 插话配置\n\n" + format_command_markdown(
+        "\n".join(overview)
+    )
+    if details:
+        markdown += "\n\n## 本群运行与判定\n\n" + format_command_markdown(
+            "\n".join(details)
         )
-    return "\n".join(lines)
+    return _air_result(
+        ctx, event, "\n".join(overview + details), title=title, markdown=markdown
+    )

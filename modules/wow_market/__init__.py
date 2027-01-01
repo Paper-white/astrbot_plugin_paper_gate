@@ -110,9 +110,9 @@ CONFIG_SCHEMA = {
     "trust_env_proxy": {"type": "boolean", "label": "使用系统代理", "default": False},
     "render_markdown": {
         "type": "boolean",
-        "label": "将拍卖行报告渲染为 Markdown 图片",
+        "label": "将拍卖行指令回复渲染为 Markdown 图片",
         "default": False,
-        "description": "仅转换查询成功的报告和 /ah help；渲染失败时返回原文。",
+        "description": "适用于行情、帮助和错误提示；渲染失败时返回原文。",
     },
 }
 
@@ -337,10 +337,16 @@ HELP = {
 }
 
 
-def _report(ctx: ModuleContext, event: Any, plain: str) -> Any:
+def _report(
+    ctx: ModuleContext, event: Any, plain: str, *, help_menu: bool = False
+) -> Any:
     """复用纯文本报告的标题、明细和来源，确保图片与降级文本使用同一份行情。"""
     if not _render_markdown:
         return event.plain_result(plain)
+    if help_menu:
+        from ...markdown_render import help_markdown
+
+        return ctx.markdown(help_markdown(plain), fallback=plain)
 
     # 先转义物品名称、查询词等外部文本，避免被解释为图片、链接或 HTML。
     title, *rows = re.sub(r"([\\`*_{}\[\]<>|~#!&])", r"\\\1", plain).splitlines()
@@ -348,14 +354,8 @@ def _report(ctx: ModuleContext, event: Any, plain: str) -> Any:
     for row in rows:
         if row.startswith("• "):
             body = row[2:]
-            if body.startswith("/ah "):
-                usage, sep, note = body.partition(" —— ")
-                # 帮助中的命令模板是固定文本，行内代码不处理反斜杠转义。
-                usage = usage.replace(r"\[", "[").replace(r"\]", "]")
-                lines.append(f"- `{usage}`{sep}{note}")
-            else:
-                label, sep, value = body.partition("：")
-                lines.append(f"- **{label}**{sep}{value}" if sep else f"- {body}")
+            label, sep, value = body.partition("：")
+            lines.append(f"- **{label}**{sep}{value}" if sep else f"- {body}")
         elif row.startswith("  - "):
             lines.append(row)
         else:
@@ -374,7 +374,8 @@ async def ah_command(ctx: ModuleContext, event: Any, args: list[str]):
     sub = raw_args[0].strip().lower() if raw_args else "help"
     rest = raw_args[1:]
     if sub in ("help", "帮助", "-h"):
-        yield _report(ctx, event, "\n".join([_ah_usage(), *_AH_SHORTCUTS.values()]))
+        plain = "\n".join([_ah_usage(), *_AH_SHORTCUTS.values()])
+        yield _report(ctx, event, plain, help_menu=True)
         return
     try:
         service = _get_or_init_service(ctx)
@@ -384,15 +385,15 @@ async def ah_command(ctx: ModuleContext, event: Any, args: list[str]):
         elif sub in ("price", "p", "查价"):
             name, market = _parse_price_args(rest)
             if not name:
-                yield event.plain_result("请提供物品名称，例如：/ah price 黑莲花 联盟")
+                yield _report(ctx, event, "请提供物品名称，例如：/ah price 黑莲花 联盟")
                 return
             data = await service.get_price(name, market)
             plain = render_price_text(data)
         elif sub in ("profit", "craft", "利润", "配方"):
             name, batch, market = _parse_profit_args(rest)
             if not name:
-                yield event.plain_result(
-                    "请提供配方或物品名称，例如：/ah profit 珍珠披风 1 联盟"
+                yield _report(
+                    ctx, event, "请提供配方或物品名称，例如：/ah profit 珍珠披风 1 联盟"
                 )
                 return
             data = await service.get_craft_calc(name, market, batch)
@@ -400,8 +401,10 @@ async def ah_command(ctx: ModuleContext, event: Any, args: list[str]):
         elif sub in ("now", "all", "full", "综合", "行情"):
             name, batch, market = _parse_profit_args(rest)
             if not name:
-                yield event.plain_result(
-                    "用法：/ah now 物品名 [批次] [市场]，例如 /ah now 珍珠披风"
+                yield _report(
+                    ctx,
+                    event,
+                    "用法：/ah now 物品名 [批次] [市场]，例如 /ah now 珍珠披风",
                 )
                 return
             data = await service.get_overview(name, market, batch)
@@ -414,7 +417,7 @@ async def ah_command(ctx: ModuleContext, event: Any, args: list[str]):
         elif sub in ("trend", "history", "走势"):
             name, market = _parse_price_args(rest)
             if not name:
-                yield event.plain_result("请提供物品名称，例如：/ah trend 黑莲花 联盟")
+                yield _report(ctx, event, "请提供物品名称，例如：/ah trend 黑莲花 联盟")
                 return
             data = await service.get_history(name, market, "7d")
             plain = render_history_text(data)
@@ -422,7 +425,7 @@ async def ah_command(ctx: ModuleContext, event: Any, args: list[str]):
             _, market = _parse_price_args(rest, market_only=True)
             data = await service.get_opportunities("deals", market, 5)
             if not data.get("ok"):
-                yield event.plain_result(f"❌ 查询捡漏失败：{data.get('error')}")
+                yield _report(ctx, event, f"❌ 查询捡漏失败：{data.get('error')}")
                 return
             lines = [f"💰 捡漏折扣参考（{data['marketLabel']}）"]
             for r in data.get("rows") or []:
@@ -436,18 +439,16 @@ async def ah_command(ctx: ModuleContext, event: Any, args: list[str]):
             # 未识别子命令时默认走「现价 + 制作利润」综合查询（支持 `/ah 珍珠披风`）
             name, batch, market = _parse_profit_args(raw_args)
             if not name:
-                yield event.plain_result("请提供物品名称，例如：/ah 珍珠披风")
+                yield _report(ctx, event, "请提供物品名称，例如：/ah 珍珠披风")
                 return
             data = await service.get_overview(name, market, batch)
             plain = _render_overview(data)
-        yield (
-            _report(ctx, event, plain) if data.get("ok") else event.plain_result(plain)
-        )
     except MarketAPIError as exc:
         logger.warning("拍卖行指令上游错误: %s", exc)
-        yield event.plain_result(f"❌ 行情接口暂时不可用：{exc}")
+        plain = f"❌ 行情接口暂时不可用：{exc}"
     except ValueError as exc:
-        yield event.plain_result(f"❌ 参数错误：{exc}")
+        plain = f"❌ 参数错误：{exc}"
+    yield _report(ctx, event, plain)
 
 
 @command(

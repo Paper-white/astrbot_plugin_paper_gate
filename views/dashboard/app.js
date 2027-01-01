@@ -75,7 +75,7 @@
       scopeOvLoading: false,
       scopeOvSeq: 0,
     },
-    modules: { editor: null },
+    modules: { editor: null, render: new Map() },
     stats: { days: 7, group: '', source: '', model: '', filters: {}, seq: 0 },
     brain: {
       persona: null,
@@ -662,7 +662,7 @@
         await Promise.all([loadRules(false), loadOverview(false)]);
         await fetchRulesScopeOverview();
         renderRulesPanels();
-      } else if (tab === 'modules') {
+      } else if (tab === 'modules' && !state.overview.data) {
         await loadOverview(false);
         renderModulesGrid();
       } else if (tab === 'brain') {
@@ -1887,7 +1887,8 @@
         <div class="card-header" style="margin-bottom:0">
           <div>
             <h3 class="card-title">${icon('grid')} 附属模块生命周期管理</h3>
-            <p class="card-desc">模块由 Paper Gate 内部总控加载与分发，不会注册为独立 AstrBot 插件</p>
+            <p class="card-desc">图片开关只控制本模块的文本回复，不转换普通对话或非文本消息。</p>
+            <p class="card-desc">/help、/stats、/gate 分别由插件配置中的独立开关控制。</p>
           </div>
           <div class="card-actions">
             <button class="btn btn-secondary" data-action="modules-action" data-module-action="reload" data-module="">${icon('refresh')} 重载全部模块</button>
@@ -1928,7 +1929,12 @@
             <div class="small muted mb-8">指令 ${cmds.length} 个 · 监听器 ${esc(m.listener_count ?? 0)} 个</div>
             ${previewCmds ? `<div class="chip-list">${previewCmds}</div>` : ''}
           </div>
-          <div class="form-row" style="border-top:1px solid var(--pg-border);padding-top:12px;justify-content:flex-end">
+          <button type="button" class="module-render" role="switch" aria-checked="false" disabled
+            aria-label="${esc(name)} 文本转图片" data-action="module-render" data-module="${esc(name)}">
+            <span>文本转图片</span><span class="small" aria-live="polite">读取中…</span>
+            <span class="switch" aria-hidden="true"><span class="switch-slider"></span></span>
+          </button>
+          <div class="form-row" style="justify-content:flex-end">
             <button class="btn btn-sm btn-soft" data-action="settings-open" data-module="${esc(name)}" style="margin-right:auto">模块配置</button>
             <button class="btn btn-sm btn-secondary" data-action="modules-action" data-module-action="reload" data-module="${esc(name)}">${icon('refresh')} 重载</button>
             <button class="btn btn-sm btn-danger-soft" data-action="modules-unload" data-module="${esc(name)}">卸载</button>
@@ -1953,13 +1959,91 @@
     wrap.innerHTML = (cards.length || failedCards.length)
       ? `<div class="grid-modules">${cards.join('')}${failedCards.join('')}</div>`
       : `<div class="card">${emptyBlock('当前未加载任何附属模块，可点击右上角「全部重载并扫描新模块」扫描 modules/ 目录')}</div>`;
+    if (mods.length) loadRenderSettings();
+  }
+
+  // 卡片只持有已确认的快照；刷新不覆盖进行中的保存，也不触碰弹窗草稿。
+  function syncRenderSettings() {
+    const { render, editor } = state.modules;
+    for (const btn of $$('[data-action="module-render"]')) {
+      const name = btn.dataset.module;
+      const item = render.get(name);
+      const enabled = item?.row?.values?.render_markdown;
+      const ready = typeof enabled === 'boolean' && typeof item.row.revision === 'string' && item.row.revision.trim();
+      btn.disabled = !ready || item.loading || item.saving || item.stale || editor?.name === name;
+      btn.setAttribute('aria-checked', String(enabled === true));
+      btn.querySelector('.small').textContent = item?.saving ? '保存中…' : item?.loading ? '读取中…'
+        : !ready ? '未读取，请刷新' : item.stale ? '待刷新' : enabled ? '已开启' : '已关闭';
+      const settings = btn.parentElement.querySelector('[data-action="settings-open"]');
+      settings.disabled = !!item?.saving;
+      const fields = item?.row?.fields;
+      settings.hidden = !!item?.loading || (Array.isArray(fields) && fields.length === 1 && fields[0].key === 'render_markdown');
+    }
+  }
+
+  async function loadRenderSettings() {
+    const { render } = state.modules;
+    const pending = new Map();
+    for (const btn of $$('[data-action="module-render"]')) {
+      const name = btn.dataset.module;
+      if (render.get(name)?.saving) continue;
+      const item = { loading: true };
+      render.set(name, item);
+      pending.set(name, item);
+    }
+    syncRenderSettings();
+    if (!pending.size) return;
+    try {
+      const data = await apiGet('modules/config');
+      for (const row of data.modules) {
+        const item = pending.get(row.name);
+        if (item) item.row = row;
+      }
+    } catch (err) {
+      showToast(`图片配置读取失败：${errText(err)}`, 'error');
+    } finally {
+      for (const item of pending.values()) item.loading = false;
+      syncRenderSettings();
+    }
+  }
+
+  async function toggleModuleRender(btn) {
+    const name = btn.dataset.module;
+    const item = state.modules.render.get(name);
+    const { revision, values } = item.row;
+    item.saving = true;
+    syncRenderSettings();
+    try {
+      const result = await apiPost('modules/config', {
+        name, revision, values: { render_markdown: !values.render_markdown },
+      });
+      if (result?.name !== name || !result.revision || typeof result.values?.render_markdown !== 'boolean') {
+        throw new Error('未收到新版配置');
+      }
+      item.row = result;
+    } catch (err) {
+      showToast(`${name} 图片配置保存失败：${errText(err)}`, 'error');
+      // 校验失败和版本冲突共用错误信封，重新读取，不自动重放修改。
+      try {
+        const data = await apiGet('modules/config');
+        item.row = data.modules.find(m => m.name === name);
+      } catch (readErr) {
+        item.stale = true;
+        showToast(`无法确认最新配置，请刷新：${errText(readErr)}`, 'error');
+      }
+    } finally {
+      item.saving = false;
+      syncRenderSettings();
+      if (document.activeElement === document.body && btn.isConnected) btn.focus({ preventScroll: true });
+    }
   }
 
   // 配置表单置于页面容器外，刷新列表不会替换正在编辑的字段。
   async function openSettings(name) {
-    if (state.modules.editor) return;
+    if (state.modules.editor || state.modules.render.get(name)?.saving) return;
     const editor = { name, dirty: false, saving: false };
     state.modules.editor = editor;
+    syncRenderSettings();
     const fields = $('#settings-fields');
     fields.disabled = false;
     fields.innerHTML = loadingBlock('正在读取模块配置…');
@@ -1972,6 +2056,8 @@
       const data = await apiGet('modules/config');
       if (state.modules.editor !== editor) return;
       const row = data.modules.find(m => m.name === name);
+      state.modules.render.set(name, { row });
+      syncRenderSettings();
       if (!row) {
         fields.innerHTML = `<p>这个模块没有可配置的参数，或配置暂时无法读取。</p>
           <button type="button" class="btn btn-secondary" data-action="settings-retry">重新检查</button>`;
@@ -1979,13 +2065,14 @@
       }
       if (!Array.isArray(row.fields)) throw new Error('模块配置格式不正确');
       $('#settings-title').textContent = `${row.display_name || name} · 模块配置`;
-      if (!row.fields.length) {
-        fields.textContent = '这个模块没有可配置的参数。';
+      const editable = row.fields.filter(field => field.key !== 'render_markdown');
+      if (!editable.length) {
+        fields.textContent = '这个模块没有可配置的其他参数。';
         return;
       }
       if (!row.revision || !row.values) throw new Error('配置不完整，无法安全保存');
-      fields.replaceChildren(...row.fields.map(field => settingsField(field, row.values[field.key] ?? field.default)));
-      editor.row = row;
+      fields.replaceChildren(...editable.map(field => settingsField(field, row.values[field.key] ?? field.default)));
+      editor.row = { ...row, fields: editable };
       $('#settings-save').disabled = true;
       $('#settings-save').hidden = false;
       $('#settings-status').textContent = '配置对整个模块生效，不会修改群门禁规则。';
@@ -2053,6 +2140,7 @@
       return;
     }
     state.modules.editor = null;
+    syncRenderSettings();
     $('#module-settings').close();
     $('#settings-fields').replaceChildren();
   }
@@ -2094,6 +2182,7 @@
     try {
       const result = await apiPost('modules/config', { name, values, revision: row.revision });
       if (result?.name !== name || !result.revision) throw new Error('没有收到新版配置，请重新打开确认');
+      state.modules.render.set(name, { row: result });
       if (name === 'air_reader') {
         // 丢弃旧面板离开前尚未返回的轮询结果。
         state.air.seq++;
@@ -2104,6 +2193,7 @@
       showToast('模块配置已保存');
     } catch (err) {
       status.textContent = `保存失败：${errText(err)}。修改已保留。如果配置已变更，请先复制修改，再关闭并重新打开。`;
+      loadRenderSettings();
     } finally {
       editor.saving = false;
       $('#settings-fields').disabled = false;
@@ -3805,6 +3895,8 @@
         return loadStats();
       case 'stats-retry':
         return loadStats();
+      case 'module-render':
+        return toggleModuleRender(btn);
       case 'settings-open':
         return openSettings(btn.dataset.module);
       case 'settings-retry': {
